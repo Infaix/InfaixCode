@@ -1,0 +1,14 @@
+node_modules/
+dist/
+target/
+.turbo/
+coverage/
+spikes/**/node_modules/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db
