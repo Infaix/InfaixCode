@@ -1,0 +1,143 @@
+{
+ "nodeModules": {
+  "files": 4000,
+  "MB": 31.3,
+  "genMs": 3096
+ },
+ "tracked": 5,
+ "worktreeAddMs": {
+  "t1": 133.7,
+  "t2": 137.3,
+  "t3": 148.3,
+  "t4": 125.4
+ },
+ "isolation": {
+  "t2_sees_t1_edit": false,
+  "mainCheckout_a_unchanged": true,
+  "statusMainClean": true
+ },
+ "queue": [
+  {
+   "k": "t1",
+   "result": "MERGED"
+  },
+  {
+   "k": "t2",
+   "result": "MERGED"
+  },
+  {
+   "k": "t3",
+   "result": "CONFLICT",
+   "conflicts": [
+    "a.txt"
+   ],
+   "markersBeforeAbort": true,
+   "headUnchanged": true,
+   "treeClean": true
+  },
+  {
+   "k": "t4",
+   "result": "VALIDATION_FAILED",
+   "exit": 1,
+   "headUnchanged": true
+  }
+ ],
+ "integrationLog": [
+  "*   9be968a merge t2",
+  "|\\  ",
+  "| * 87a31f2 t2",
+  "* |   023bfce merge t1",
+  "|\\ \\  ",
+  "| |/  ",
+  "|/|   ",
+  "| * 54a8ca4 t1",
+  "|/  ",
+  "* 65f5dde base"
+ ],
+ "integrationFinal": {
+  "a": "line1-T1\nline2\nline3\n",
+  "b": "b1\nb2\nT2 edit\n"
+ },
+ "ffMain": true,
+ "longPath": {
+  "relLen": 365,
+  "fullLen": 381,
+  "nodeFsWrite": "ok",
+  "longpathsFalse": {
+   "add": "ok",
+   "commit": "FAIL: warning: could not open directory 'dddddddddddddddddddddddddddddddddddddddddddddddddd/dddddddddddddddddddddddddddddddddddddddddddddddddd/dddddddddddddddddddddddddddddddddddddddddddddddddd/dddddddddddddddddddddddddddddddddddddddddddddddddd/dddddddddddddddddddddddddddddddddddddddddddddddddd/': Filename too long"
+  },
+  "longpathsTrue": {
+   "add": "ok",
+   "commit": "ok"
+  },
+  "worktreeAdd_false": "FAIL: Preparing worktree (detached HEAD fbd9f03)",
+  "worktreeAdd_true": "ok, file present"
+ },
+ "lock": {
+  "outcomes": [
+   "WON",
+   "LOST",
+   "LOST",
+   "LOST"
+  ],
+  "winners": 1,
+  "expiredTakeoverChanges": 1,
+  "liveLockStealChanges": 0,
+  "finalOwner": "taker"
+ },
+ "depStrategy": {
+  "junction": {
+   "ms": 1.5,
+   "extraDiskMB": 0,
+   "gitStatusClean": true,
+   "readThrough": true
+  },
+  "symlinkDir": {
+   "error": "EPERM"
+  },
+  "copy": {
+   "ms": 3391.5,
+   "extraDisk": {
+    "files": 4000,
+    "MB": 31.3
+   },
+   "gitStatusClean": true
+  },
+  "hardlinkTree": {
+   "ms": 1685.7,
+   "gitStatusClean": true
+  },
+  "removeWorktreeWithJunction": {
+   "ok": true,
+   "targetFilesBefore": 4000,
+   "targetFilesAfter": 4000,
+   "worktreeDirExists": true
+  },
+  "cleanFdxWithJunction": {
+   "ok": true,
+   "out": "Removing node_modules/",
+   "targetFilesAfter": 4000,
+   "linkStillExists": false
+  },
+  "rmSyncRecursiveWithJunction": {
+   "targetFilesBefore": 4000,
+   "targetFilesAfter": 4000
+  },
+  "reinstall": "not run (pnpm not installed; network installs out of scope)"
+ },
+ "cleanup": {
+  "removeAllMs": 2646.5,
+  "worktreeListLines": 1,
+  "nodeModulesFiles": 4000,
+  "leftoverDirs": [
+   "dep1"
+  ]
+ },
+ "env": {
+  "node": "v24.19.0",
+  "git": "git version 2.54.0.windows.1",
+  "root": "C:\\ix\\p14",
+  "os": "win32 10.0.26300"
+ }
+}

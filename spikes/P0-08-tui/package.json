@@ -1,0 +1,1 @@
+{"name":"p0-08-tui","private":true,"type":"module","dependencies":{"@earendil-works/pi-tui":"1.10.0","@xterm/headless":"5.5.0","ink":"8.0.0","react":"19.3.0","string-width":"8.3.0"}}

@@ -1,0 +1,17 @@
+[
+{"q":"q01","project":"planet-0","profile":"roblox-studio","text":"my Studio playtest runs old code after I changed a script","expect":["n01","n02"],"kind":"near-duplicate pair"},
+{"q":"q02","project":"planet-0","profile":"roblox-studio","text":"DataStore requests throttled when saving player profiles","expect":["n04"],"kind":"direct"},
+{"q":"q03","project":"planet-0","profile":"roblox-studio","text":"players can duplicate items by spamming the trade button","expect":["n11","n06"],"kind":"paraphrase"},
+{"q":"q04","project":"planet-0","profile":"roblox-studio","text":"how should the server check data a client sends through a RemoteEvent","expect":["n06"],"kind":"direct"},
+{"q":"q05","project":"shatter-wild","profile":"coder","text":"player node is null when I read it in the constructor","expect":["n15","n24"],"kind":"near-duplicate pair"},
+{"q":"q06","project":"shatter-wild","profile":"coder","text":"fast bullets pass straight through walls","expect":["n17"],"kind":"hard paraphrase"},
+{"q":"q07","project":"shatter-wild","profile":"coder","text":"how do I run the tests in CI without a window","expect":["n23"],"kind":"paraphrase"},
+{"q":"q08","project":"shatter-wild","profile":"coder","text":"TileMap node is deprecated, what replaces it","expect":["n18"],"kind":"direct"},
+{"q":"q09","project":"shatter-wild","profile":"coder","text":"my game will not export to an exe","expect":["n19"],"kind":"hard paraphrase"},
+{"q":"q10","project":"planet-0","profile":"roblox-studio","text":"checkout fails on deep folders on Windows","expect":["n28"],"kind":"paraphrase"},
+{"q":"q11","project":"planet-0","profile":"roblox-studio","text":"git complains about line endings differing between machines","expect":["n29"],"kind":"hard paraphrase"},
+{"q":"q12","project":"shatter-wild","profile":"coder","text":"agent followed instructions embedded in a web page it fetched","expect":["n35"],"kind":"paraphrase"},
+{"q":"q13","project":"shatter-wild","profile":"coder","text":"a symlink lets the file tool write outside the worktree","expect":["n34"],"kind":"direct"},
+{"q":"q14","project":"planet-0","profile":"roblox-studio","text":"retry after a timeout charged us twice","expect":["n39"],"kind":"hard paraphrase"},
+{"q":"q15","project":"shatter-wild","profile":"coder","text":"&& is not recognized in powershell","expect":["n44"],"kind":"direct"}
+]
