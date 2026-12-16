@@ -1,0 +1,522 @@
+import fs from "node:fs";
+import path from "node:path";
+import { timingSafeEqual } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { ApiError, ErrorCodes, createEvent, errorBody } from "#contracts";
+import type { InfaixEvent, RunRequest, Settings } from "#contracts";
+import {
+  appendEvent,
+  createProject,
+  createSession,
+  findProjectByRoot,
+  getApproval,
+  getProject,
+  getSession,
+  getSettings,
+  listApprovals,
+  listEvents,
+  listProjects,
+  listSessions,
+  putSettings,
+  renameSession,
+} from "#store";
+import type { Db } from "#store";
+import { redactSecrets } from "#security";
+import { dataPath } from "#platform";
+import { abortRun, decideToolApproval, getRun, startRun, type SupervisorDeps } from "./supervisor.ts";
+import { loadInstructions } from "./instructions.ts";
+
+const VERSION = "0.1.0";
+const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
+const STATIC_FILES: Record<string, { file: string; type: string }> = {
+  "/": { file: "index.html", type: "text/html; charset=utf-8" },
+  "/app": { file: "index.html", type: "text/html; charset=utf-8" },
+  "/app/": { file: "index.html", type: "text/html; charset=utf-8" },
+  "/app.js": { file: "app.js", type: "text/javascript; charset=utf-8" },
+  "/style.css": { file: "style.css", type: "text/css; charset=utf-8" },
+};
+
+const COMMANDS = [
+  { name: "/help", description: "List commands" },
+  { name: "/new", description: "Start a new session" },
+  { name: "/sessions", description: "List sessions" },
+  { name: "/model <route>", description: "Switch model route" },
+  { name: "/mode <mode>", description: "default | accept-edits | plan | bypass" },
+  { name: "/cost", description: "Show usage for this session" },
+  { name: "/context", description: "Show model and mode" },
+  { name: "/clear", description: "Clear the screen" },
+  { name: "/exit", description: "Quit" },
+];
+
+export interface EngineState {
+  db: Db;
+  token: string;
+  port: number;
+  version: string;
+  startedAt: number;
+  gateUrl: string;
+  gateAdminToken: string;
+  listeners: Set<(event: InfaixEvent) => void>;
+  broadcast: (event: InfaixEvent) => void;
+}
+
+function safeEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) });
+  res.end(text);
+}
+
+function bearer(req: IncomingMessage): string {
+  const header = req.headers.authorization ?? "";
+  return header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+}
+
+async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = chunk as Buffer;
+    size += buffer.length;
+    if (size > 5 * 1024 * 1024) throw new ApiError(ErrorCodes.BAD_REQUEST, "request body too large", 413);
+    chunks.push(buffer);
+  }
+  if (chunks.length === 0) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+  } catch {
+    throw new ApiError(ErrorCodes.BAD_REQUEST, "invalid JSON body");
+  }
+}
+
+function checkHostAndOrigin(req: IncomingMessage, port: number): void {
+  const host = req.headers.host ?? "";
+  const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+  if (host && !allowedHosts.has(host)) {
+    throw new ApiError(ErrorCodes.FORBIDDEN_ORIGIN, `foreign Host header: ${host}`, 403);
+  }
+  const origin = req.headers.origin;
+  if (origin) {
+    const allowedOrigins = new Set([
+      `http://127.0.0.1:${port}`,
+      `http://localhost:${port}`,
+      "tauri://localhost",
+      "http://tauri.localhost",
+    ]);
+    if (!allowedOrigins.has(origin)) throw new ApiError(ErrorCodes.FORBIDDEN_ORIGIN, `foreign Origin: ${origin}`, 403);
+  }
+}
+
+async function gateAdmin<T>(
+  state: EngineState,
+  pathname: string,
+  init: { method?: string; body?: string } = {},
+): Promise<T> {
+  const response = await fetch(`${state.gateUrl}/admin${pathname}`, {
+    method: init.method ?? "GET",
+    headers: { authorization: `Bearer ${state.gateAdminToken}`, "content-type": "application/json" },
+    body: init.body,
+  });
+  const text = await response.text();
+  if (!response.ok) {
+    let message = text.slice(0, 400);
+    let code: string = ErrorCodes.PROVIDER_ERROR;
+    try {
+      const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+      if (parsed.error?.code) code = parsed.error.code;
+      if (parsed.error?.message) message = parsed.error.message;
+    } catch {
+      // plain text
+    }
+    throw new ApiError(code, message, response.status);
+  }
+  return (text ? JSON.parse(text) : {}) as T;
+}
+
+async function gateUp(state: EngineState): Promise<boolean> {
+  try {
+    const response = await fetch(`${state.gateUrl}/health`, { signal: AbortSignal.timeout(1200) });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+function historyFor(db: Db, sessionId: string): Array<{ role: string; content: string }> {
+  const history: Array<{ role: string; content: string }> = [];
+  for (const event of listEvents(db, { sessionId, limit: 2000 })) {
+    const payload = event.payload as Record<string, unknown>;
+    if (event.type === "message.user") {
+      const text = String(payload.text ?? "");
+      if (text) history.push({ role: "user", content: text });
+    } else if (event.type === "message.assistant.final") {
+      const content = String(payload.content ?? "");
+      if (content) history.push({ role: "assistant", content });
+    }
+  }
+  return history;
+}
+
+function serveStatic(pathname: string, res: ServerResponse): boolean {
+  const entry = STATIC_FILES[pathname];
+  if (!entry) return false;
+  try {
+    const content = fs.readFileSync(path.join(PUBLIC_DIR, entry.file));
+    res.writeHead(200, { "content-type": entry.type, "cache-control": "no-store" });
+    res.end(content);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function depsFor(state: EngineState): SupervisorDeps {
+  return {
+    db: state.db,
+    broadcast: state.broadcast,
+    gateUrl: state.gateUrl,
+    revokeRoute: async (token: string) => {
+      try {
+        await fetch(`${state.gateUrl}/admin/routes/${encodeURIComponent(token)}`, {
+          method: "DELETE",
+          headers: { authorization: `Bearer ${state.gateAdminToken}` },
+        });
+      } catch {
+        // gate gone
+      }
+    },
+  };
+}
+
+export function createHandler(state: EngineState) {
+  return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      const url = new URL(req.url ?? "/", `http://127.0.0.1:${state.port}`);
+      const pathname = url.pathname;
+      checkHostAndOrigin(req, state.port);
+
+      if (req.method === "GET" && (pathname === "/" || pathname === "/app" || pathname === "/app.js" || pathname === "/style.css")) {
+        if (serveStatic(pathname, res)) return;
+      }
+      if (pathname === "/health") {
+        sendJson(res, 200, { ok: true, service: "infaix-engine", version: VERSION });
+        return;
+      }
+      if (!pathname.startsWith("/v1")) {
+        throw new ApiError(ErrorCodes.NOT_FOUND, "not found", 404);
+      }
+
+      const provided = bearer(req) || (pathname === "/v1/events" ? (url.searchParams.get("token") ?? "") : "");
+      if (!safeEqual(provided, state.token)) {
+        throw new ApiError(ErrorCodes.UNAUTHORIZED, "engine token required", 401);
+      }
+
+      if (pathname === "/v1/health" && req.method === "GET") {
+        sendJson(res, 200, {
+          ok: true,
+          version: VERSION,
+          uptimeMs: Date.now() - state.startedAt,
+          gate: (await gateUp(state)) ? "up" : "down",
+          home: dataPath(),
+        });
+        return;
+      }
+
+      if (pathname === "/v1/events" && req.method === "GET") {
+        const since = url.searchParams.get("since") ?? (typeof req.headers["last-event-id"] === "string" ? req.headers["last-event-id"] : undefined);
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        });
+        res.write(": connected\n\n");
+        let closed = false;
+        const write = (event: InfaixEvent) => {
+          if (closed) return;
+          try {
+            res.write(`id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`);
+          } catch {
+            closed = true;
+          }
+        };
+        for (const event of listEvents(state.db, { since, limit: 1000 })) write(event);
+        state.listeners.add(write);
+        const ping = setInterval(() => {
+          if (!closed) {
+            try {
+              res.write(": ping\n\n");
+            } catch {
+              closed = true;
+            }
+          }
+        }, 15_000);
+        req.on("close", () => {
+          closed = true;
+          clearInterval(ping);
+          state.listeners.delete(write);
+        });
+        return;
+      }
+
+      if (pathname === "/v1/projects" && req.method === "GET") {
+        sendJson(res, 200, listProjects(state.db));
+        return;
+      }
+      if (pathname === "/v1/projects" && req.method === "POST") {
+        const body = await readBody(req);
+        const rootPath = typeof body.rootPath === "string" && body.rootPath ? body.rootPath : process.cwd();
+        const existing = findProjectByRoot(state.db, rootPath);
+        if (existing) {
+          sendJson(res, 200, existing);
+          return;
+        }
+        const project = createProject(state.db, {
+          name: typeof body.name === "string" ? body.name : path.basename(rootPath) || rootPath,
+          rootPath,
+          defaultProfile: typeof body.defaultProfile === "string" ? body.defaultProfile : undefined,
+        });
+        sendJson(res, 201, project);
+        return;
+      }
+
+      if (pathname === "/v1/sessions" && req.method === "GET") {
+        const projectId = url.searchParams.get("projectId") ?? undefined;
+        sendJson(res, 200, listSessions(state.db, projectId));
+        return;
+      }
+      if (pathname === "/v1/sessions" && req.method === "POST") {
+        const body = await readBody(req);
+        const rootPath = typeof body.projectRoot === "string" && body.projectRoot ? body.projectRoot : process.cwd();
+        let projectId = typeof body.projectId === "string" ? body.projectId : undefined;
+        if (!projectId) {
+          const existing = findProjectByRoot(state.db, rootPath);
+          projectId = (existing ?? createProject(state.db, { name: path.basename(rootPath) || rootPath, rootPath })).id;
+        }
+        const session = createSession(state.db, {
+          projectId,
+          title: typeof body.title === "string" ? body.title : "New session",
+          profile: typeof body.profile === "string" ? body.profile : undefined,
+        });
+        state.broadcast(createEvent("session.created", session, { sessionId: session.id, projectId }));
+        sendJson(res, 201, session);
+        return;
+      }
+
+      const sessionMatch = /^\/v1\/sessions\/([^/]+)(?:\/(messages|abort|transcript))?$/.exec(pathname);
+      if (sessionMatch) {
+        const sessionId = decodeURIComponent(sessionMatch[1]);
+        const action = sessionMatch[2] ?? "";
+        const session = getSession(state.db, sessionId);
+        if (!session) throw new ApiError(ErrorCodes.NOT_FOUND, "session not found", 404);
+
+        if (!action && req.method === "GET") {
+          sendJson(res, 200, session);
+          return;
+        }
+        if (action === "transcript" && req.method === "GET") {
+          const cursor = url.searchParams.get("cursor") ?? undefined;
+          const events = listEvents(state.db, { sessionId, since: cursor, limit: 2000 });
+          sendJson(res, 200, { session, events });
+          return;
+        }
+        if (action === "abort" && req.method === "POST") {
+          const aborted = abortRun(depsFor(state), sessionId);
+          sendJson(res, 200, { ok: true, aborted });
+          return;
+        }
+        if (action === "messages" && req.method === "POST") {
+          if (getRun(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+          const body = await readBody(req);
+          const text = typeof body.text === "string" ? body.text.trim() : "";
+          if (!text) throw new ApiError(ErrorCodes.BAD_REQUEST, "'text' is required");
+          const project = session.projectId ? getProject(state.db, session.projectId) : undefined;
+          const projectRoot = project?.rootPath ?? process.cwd();
+          const settings = getSettings(state.db);
+          const modes = ["default", "accept-edits", "plan", "bypass"];
+          const mode = typeof body.mode === "string" && modes.includes(body.mode) ? (body.mode as Settings["mode"]) : settings.mode;
+          const model = typeof body.model === "string" && body.model ? body.model : settings.model;
+          const maxTurns =
+            typeof body.maxTurns === "number" ? Math.min(Math.max(Math.floor(body.maxTurns), 1), 50) : settings.maxTurns;
+          const history = historyFor(state.db, sessionId);
+
+          state.broadcast(
+            createEvent("message.user", { text }, { sessionId, projectId: project?.id }),
+          );
+          if (session.title === "New session") renameSession(state.db, sessionId, text.slice(0, 60));
+
+          const route = await gateAdmin<{ token: string }>(state, "/routes", {
+            method: "POST",
+            body: JSON.stringify({ sessionId }),
+          });
+          const request: RunRequest = {
+            type: "run",
+            sessionId,
+            projectId: project?.id,
+            projectRoot,
+            text,
+            history,
+            model,
+            mode,
+            maxTurns,
+            gateUrl: state.gateUrl,
+            routeToken: route.token,
+            instructions: settings.instructions ? loadInstructions(projectRoot) : "",
+          };
+          if (!startRun(depsFor(state), request)) {
+            throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+          }
+          sendJson(res, 202, { sessionId, accepted: true });
+          return;
+        }
+      }
+
+      if (pathname === "/v1/approvals" && req.method === "GET") {
+        const status = url.searchParams.get("status") as "pending" | "approved" | "denied" | "expired" | null;
+        sendJson(res, 200, listApprovals(state.db, status ?? undefined));
+        return;
+      }
+      const approvalMatch = /^\/v1\/approvals\/([^/]+)\/decide$/.exec(pathname);
+      if (approvalMatch && req.method === "POST") {
+        const body = await readBody(req);
+        const approved = Boolean(body.approved);
+        const id = decodeURIComponent(approvalMatch[1]);
+        const decided = decideToolApproval(depsFor(state), id, approved);
+        if (!decided) throw new ApiError(ErrorCodes.NOT_FOUND, "approval not found", 404);
+        sendJson(res, 200, { ok: true, approval: getApproval(state.db, id) });
+        return;
+      }
+
+      if (pathname === "/v1/models" && req.method === "GET") {
+        const rows = await gateAdmin<Array<Record<string, unknown>>>(state, "/models");
+        sendJson(
+          res,
+          200,
+          rows.map((row) => ({
+            provider: row.kind,
+            providerName: row.provider_name,
+            providerId: row.provider_id,
+            model: row.model,
+            route: `${row.kind}/${row.model}`,
+            free: Boolean(row.free),
+            classification: row.classification,
+            priceIn: row.price_in,
+            priceOut: row.price_out,
+            verifiedAt: row.verified_at,
+          })),
+        );
+        return;
+      }
+      if (pathname === "/v1/models/sync" && req.method === "POST") {
+        const body = await readBody(req);
+        if (typeof body.providerId === "string") {
+          const result = await gateAdmin<Record<string, unknown>>(state, `/providers/${body.providerId}/sync`, { method: "POST" });
+          sendJson(res, 200, result);
+          return;
+        }
+        const providers = await gateAdmin<Array<{ id: string; kind: string }>>(state, "/providers");
+        const results: Array<Record<string, unknown>> = [];
+        for (const provider of providers) {
+          try {
+            const result = await gateAdmin<Record<string, unknown>>(state, `/providers/${provider.id}/sync`, { method: "POST" });
+            results.push({ provider: provider.kind, ...result });
+          } catch (err) {
+            results.push({ provider: provider.kind, error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+        sendJson(res, 200, { results });
+        return;
+      }
+
+      if (pathname === "/v1/providers" && req.method === "GET") {
+        sendJson(res, 200, await gateAdmin(state, "/providers"));
+        return;
+      }
+      if (pathname === "/v1/providers" && req.method === "POST") {
+        const body = await readBody(req);
+        const result = await gateAdmin(state, "/providers", { method: "POST", body: JSON.stringify(body) });
+        sendJson(res, 201, result);
+        return;
+      }
+      const providerMatch = /^\/v1\/providers\/([^/]+)$/.exec(pathname);
+      if (providerMatch && req.method === "DELETE") {
+        await gateAdmin(state, `/providers/${encodeURIComponent(providerMatch[1])}`, { method: "DELETE" });
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (pathname === "/v1/usage" && req.method === "GET") {
+        const sessionId = url.searchParams.get("sessionId");
+        const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
+        sendJson(res, 200, await gateAdmin(state, `/usage${query}`));
+        return;
+      }
+
+      if (pathname === "/v1/settings" && req.method === "GET") {
+        sendJson(res, 200, getSettings(state.db));
+        return;
+      }
+      if (pathname === "/v1/settings" && req.method === "PUT") {
+        const body = await readBody(req);
+        const patch: Partial<Settings> = {};
+        if (typeof body.model === "string" && body.model) patch.model = body.model;
+        if (typeof body.mode === "string" && ["default", "accept-edits", "plan", "bypass"].includes(body.mode)) {
+          patch.mode = body.mode as Settings["mode"];
+        }
+        if (typeof body.maxTurns === "number") patch.maxTurns = Math.min(Math.max(Math.floor(body.maxTurns), 1), 50);
+        if (typeof body.instructions === "boolean") patch.instructions = body.instructions;
+        sendJson(res, 200, putSettings(state.db, patch));
+        return;
+      }
+
+      if (pathname === "/v1/status" && req.method === "GET") {
+        sendJson(res, 200, {
+          ok: true,
+          version: VERSION,
+          port: state.port,
+          home: dataPath(),
+          gate: (await gateUp(state)) ? "up" : "down",
+          settings: getSettings(state.db),
+          uptimeMs: Date.now() - state.startedAt,
+        });
+        return;
+      }
+      if (pathname === "/v1/commands" && req.method === "GET") {
+        sendJson(res, 200, COMMANDS);
+        return;
+      }
+      if (pathname === "/v1/doctor" && req.method === "GET") {
+        const up = await gateUp(state);
+        let providers: Array<Record<string, unknown>> = [];
+        let models: Array<Record<string, unknown>> = [];
+        try {
+          providers = await gateAdmin(state, "/providers");
+          models = await gateAdmin(state, "/models");
+        } catch {
+          // gate down
+        }
+        const checks = [
+          { name: "node", ok: Number(process.versions.node.split(".")[0]) >= 24, detail: process.version },
+          { name: "home", ok: fs.existsSync(dataPath()), detail: dataPath() },
+          { name: "gate", ok: up, detail: state.gateUrl },
+          { name: "providers", ok: providers.length > 0, detail: `${providers.length} provider(s)` },
+          { name: "models", ok: models.length > 0, detail: `${models.length} model(s)` },
+        ];
+        sendJson(res, 200, { ok: checks.every((check) => check.ok), checks });
+        return;
+      }
+
+      throw new ApiError(ErrorCodes.NOT_FOUND, "not found", 404);
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : 500;
+      const body = errorBody(err);
+      if (body.error.message) body.error.message = redactSecrets(body.error.message);
+      sendJson(res, status, body);
+    }
+  };
+}

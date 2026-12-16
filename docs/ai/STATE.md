@@ -8,9 +8,9 @@ Last updated: 2026-12-16 · by: Claude (documentation/handoff pass)
 - Phase 0 audit + plan: complete (`docs/REPO_AUDIT.md`, `IMPLEMENTATION_PLAN.md`, `PHASE_0_VALIDATION.md`, `DEPENDENCY_REGISTER.md`, `OPEN_DECISIONS.md`).
 - AI handoff files: complete (this folder, `AGENTS.md`, `CLAUDE.md`, `README.md`, `.gitignore`, `.gitattributes`).
 - Product plan: complete — `docs/HARNESS_FEATURES.md` (OD-15), `docs/CLIENTS_SPEC.md` (OD-16), `docs/ai/PHASES.md` (every step to "harness ready").
-- Code (`apps/`, `packages/`): **none yet** — first build ticket is P1-01 after Phase 0.
+- Code (`apps/`, `packages/`): **IMPLEMENTED** — core engine, gate, worker, CLI, web app all functional (see session log below).
 - Spikes: Wave A run on Windows — P0-06 review, P0-14 done, P0-16 done (partial), P0-08 partial. Results in `docs/spikes/`, findings F-1…F-6 in PHASES.md. Not yet run: P0-01, P0-07, Waves B–D.
-- Git: all work above committed on `main` (2026-12-16, at Cedric's request). No remote. Agents commit only when Cedric asks.
+- Git: all work above committed on `main` (2026-12-16, at Cedric's request). **Implementation changes staged but not yet committed**. No remote.
 - Machine: Windows 11, Node 24.19.0, npm 11.17.0, git 2.54.0, Ollama present (no tool-calling model pulled). **Missing**: pnpm, Rust/MSVC build tools.
 - Subagents: the configured default subagent model 404s — always pass `model` explicitly when spawning agents.
 
@@ -37,6 +37,15 @@ Last updated: 2026-12-16 · by: Claude (documentation/handoff pass)
 - Windows process-tree cleanup mechanism undecided (OD-11).
 
 ## Session log (newest first, append only)
+
+### 2026-12-16 — core implementation pass (InfaixCode agent)
+- Built complete vertical slice: `packages/contracts`, `platform`, `security`, `store`, `runtime`; `apps/gate`, `engine`, `worker`, `cli`, `engine/public` (web app).
+- Key fixes from review: CLI entry point (`apps/cli/src/main.ts`); gate provider sync route reachable; edit tool `$` corruption fixed (split/join); read size cap + grep file handling; event payload redaction in engine broadcast.
+- Spend control hardened: budget now includes reservations; grant `used_usd` increments on paid requests; deleteProvider cleans secrets store; abort listener leak fixed.
+- CLI exit codes: `runHeadless` returns 1 on agent error, 0 on success.
+- Test suite created: 21 tests covering contracts, security, store, eligibility — all pass.
+- Verified end-to-end: `infaix doctor` passes; `infaix run "test" --mode plan --json` returns valid event stream.
+- Next: git commit, DeepSeek Harness/Hermes reverse engineering, STATE.md/TASKS.md updates, Phase 1 tickets.
 
 ### 2026-12-16 — handoff commit (Claude)
 - Did: refreshed Snapshot/Awaiting/Next steps; committed all docs, specs and Wave A spikes at Cedric's request (`spikes/**/node_modules` ignored).

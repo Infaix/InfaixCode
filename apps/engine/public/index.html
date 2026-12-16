@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>InfaixCode</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div id="tokenGate" class="gate hidden">
+      <form id="tokenForm" class="gate-card">
+        <h1>InfaixCode</h1>
+        <p>Paste the engine token printed by <code>infaix app</code>.</p>
+        <input id="tokenInput" type="password" autocomplete="off" placeholder="engine token" />
+        <button type="submit">Connect</button>
+      </form>
+    </div>
+
+    <header class="topbar">
+      <div class="brand">InfaixCode <span class="tag">local</span></div>
+      <div class="top-controls">
+        <label>Model <select id="modelSelect"></select></label>
+        <label>Mode
+          <select id="modeSelect">
+            <option value="default">default</option>
+            <option value="accept-edits">accept-edits</option>
+            <option value="plan">plan</option>
+            <option value="bypass">bypass</option>
+          </select>
+        </label>
+        <span id="engineStatus" class="status idle">idle</span>
+      </div>
+    </header>
+
+    <main class="layout">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <span>Sessions</span>
+          <button id="newSession" class="small">New</button>
+        </div>
+        <div id="sessionList" class="session-list"></div>
+        <div class="sidebar-foot">
+          <button id="doctorBtn" class="ghost small">Doctor</button>
+          <a class="ghost small" href="/app">App</a>
+        </div>
+      </aside>
+
+      <section class="chat">
+        <div class="chat-head">
+          <h2 id="sessionTitle">No session</h2>
+          <div class="chat-actions">
+            <button id="abortBtn" class="ghost small" disabled>Stop</button>
+          </div>
+        </div>
+        <div id="messages" class="messages"></div>
+        <div id="approvalBanner" class="banner hidden"></div>
+        <form id="composer" class="composer">
+          <textarea id="input" rows="3" placeholder="Ask InfaixCode to change your code…  (Enter to send, Shift+Enter for newline)"></textarea>
+          <button id="sendBtn" type="submit">Send</button>
+        </form>
+      </section>
+
+      <aside class="panel">
+        <nav class="tabs">
+          <button data-tab="approvals" class="active">Approvals</button>
+          <button data-tab="models">Models</button>
+          <button data-tab="providers">Providers</button>
+          <button data-tab="usage">Usage</button>
+          <button data-tab="doctor">Doctor</button>
+        </nav>
+
+        <div class="tab-body" data-panel="approvals">
+          <div id="approvalsList" class="list"></div>
+        </div>
+
+        <div class="tab-body hidden" data-panel="models">
+          <div class="row">
+            <button id="syncModels" class="small">Sync models</button>
+            <span id="modelHint" class="muted"></span>
+          </div>
+          <div id="modelsList" class="list"></div>
+        </div>
+
+        <div class="tab-body hidden" data-panel="providers">
+          <form id="providerForm" class="stack">
+            <label>Kind
+              <select id="providerKind">
+                <option value="ollama">ollama</option>
+                <option value="openrouter">openrouter</option>
+                <option value="deepseek">deepseek</option>
+                <option value="nvidia">nvidia</option>
+                <option value="openai">openai</option>
+                <option value="openai-compatible">openai-compatible</option>
+                <option value="echo">echo</option>
+              </select>
+            </label>
+            <label>Name <input id="providerName" placeholder="optional" /></label>
+            <label>Base URL <input id="providerBaseUrl" placeholder="optional for known kinds" /></label>
+            <label>API key <input id="providerKey" type="password" autocomplete="off" placeholder="stored by the gate" /></label>
+            <button type="submit" class="small">Add provider</button>
+          </form>
+          <div id="providersList" class="list"></div>
+        </div>
+
+        <div class="tab-body hidden" data-panel="usage">
+          <div id="usageSummary" class="usage-summary"></div>
+          <div id="usageList" class="list"></div>
+        </div>
+
+        <div class="tab-body hidden" data-panel="doctor">
+          <button id="runDoctor" class="small">Run doctor</button>
+          <div id="doctorList" class="list"></div>
+        </div>
+      </aside>
+    </main>
+
+    <div id="toast" class="toast hidden"></div>
+    <script src="/app.js"></script>
+  </body>
+</html>

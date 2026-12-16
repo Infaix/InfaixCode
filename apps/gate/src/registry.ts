@@ -1,0 +1,239 @@
+import { DatabaseSync } from "node:sqlite";
+import path from "node:path";
+import { gateDbPath, ensureDir } from "#platform";
+import { ulid } from "#contracts";
+import type { ProviderModel } from "./providers.ts";
+
+export interface ProviderRow {
+  id: string;
+  kind: string;
+  name: string;
+  base_url: string;
+  key_ref: string | null;
+  created_at: string;
+}
+
+export interface ModelRow {
+  provider_id: string;
+  model: string;
+  price_in: number | null;
+  price_out: number | null;
+  free: number;
+  classification: string;
+  verified_at: string | null;
+  updated_at: string | null;
+}
+
+export interface RouteRow extends ModelRow {
+  kind: string;
+  name: string;
+  base_url: string;
+  key_ref: string | null;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS providers (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL DEFAULT '',
+  key_ref TEXT, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS models (
+  provider_id TEXT NOT NULL, model TEXT NOT NULL, price_in REAL, price_out REAL,
+  free INTEGER NOT NULL DEFAULT 0, classification TEXT NOT NULL DEFAULT 'unclassified',
+  verified_at TEXT, updated_at TEXT, PRIMARY KEY (provider_id, model)
+);
+CREATE TABLE IF NOT EXISTS route_tokens (
+  token TEXT PRIMARY KEY, session_id TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage (
+  id TEXT PRIMARY KEY, ts TEXT NOT NULL, session_id TEXT, provider TEXT, model TEXT,
+  input_tokens INTEGER, output_tokens INTEGER, cost_usd REAL, estimated INTEGER
+);
+CREATE TABLE IF NOT EXISTS reservations (
+  id TEXT PRIMARY KEY, session_id TEXT, model TEXT, est_cost REAL, created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS grants (
+  id TEXT PRIMARY KEY, scope_json TEXT, routes_json TEXT, max_usd REAL, used_usd REAL,
+  expires_at TEXT, evidence_json TEXT, created_at TEXT
+);
+`;
+
+export function openGateDb(file: string = gateDbPath()): DatabaseSync {
+  if (file !== ":memory:") ensureDir(path.dirname(file));
+  const db = new DatabaseSync(file);
+  db.exec("PRAGMA journal_mode=WAL");
+  db.exec("PRAGMA busy_timeout=5000");
+  db.exec(SCHEMA);
+  db.prepare("DELETE FROM reservations WHERE created_at < ?").run(new Date(Date.now() - 3_600_000).toISOString());
+  seedEcho(db);
+  return db;
+}
+
+function seedEcho(db: DatabaseSync): void {
+  const existing = db.prepare("SELECT COUNT(*) AS count FROM providers").get() as { count: number };
+  if (existing.count > 0) return;
+  const now = new Date().toISOString();
+  db.prepare("INSERT INTO providers (id, kind, name, base_url, key_ref, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
+    "echo",
+    "echo",
+    "Echo (offline demo)",
+    "",
+    null,
+    now,
+  );
+  db.prepare(
+    "INSERT INTO models (provider_id, model, price_in, price_out, free, classification, verified_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run("echo", "echo", 0, 0, 1, "local", now, now);
+}
+
+export function listProviders(db: DatabaseSync): ProviderRow[] {
+  return db.prepare("SELECT * FROM providers ORDER BY created_at ASC").all() as unknown as ProviderRow[];
+}
+
+export function getProvider(db: DatabaseSync, id: string): ProviderRow | undefined {
+  return db.prepare("SELECT * FROM providers WHERE id = ?").get(id) as unknown as ProviderRow | undefined;
+}
+
+export function addProvider(
+  db: DatabaseSync,
+  input: { kind: string; name?: string; baseUrl: string; keyRef?: string | null },
+): ProviderRow {
+  const provider: ProviderRow = {
+    id: ulid(),
+    kind: input.kind,
+    name: input.name ?? input.kind,
+    base_url: input.baseUrl,
+    key_ref: input.keyRef ?? null,
+    created_at: new Date().toISOString(),
+  };
+  db.prepare("INSERT INTO providers (id, kind, name, base_url, key_ref, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
+    provider.id,
+    provider.kind,
+    provider.name,
+    provider.base_url,
+    provider.key_ref,
+    provider.created_at,
+  );
+  return provider;
+}
+
+export function deleteProvider(db: DatabaseSync, id: string): void {
+  const provider = getProvider(db, id);
+  if (provider?.key_ref) {
+    const { deleteSecret } = await import("#platform");
+    deleteSecret(provider.key_ref);
+  }
+  db.prepare("DELETE FROM models WHERE provider_id = ?").run(id);
+  db.prepare("DELETE FROM providers WHERE id = ?").run(id);
+}
+
+export function upsertModels(db: DatabaseSync, providerId: string, models: ProviderModel[]): number {
+  const now = new Date().toISOString();
+  const statement = db.prepare(
+    "INSERT INTO models (provider_id, model, price_in, price_out, free, classification, verified_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(provider_id, model) DO UPDATE SET price_in=excluded.price_in, price_out=excluded.price_out, free=excluded.free, classification=excluded.classification, verified_at=excluded.verified_at, updated_at=excluded.updated_at",
+  );
+  db.exec("BEGIN");
+  try {
+    for (const model of models) {
+      statement.run(providerId, model.model, model.priceIn, model.priceOut, model.free ? 1 : 0, model.classification, now, now);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return models.length;
+}
+
+export function listModels(db: DatabaseSync): Array<ModelRow & { kind: string; provider_name: string }> {
+  return db
+    .prepare(
+      "SELECT m.*, p.kind AS kind, p.name AS provider_name FROM models m JOIN providers p ON p.id = m.provider_id ORDER BY p.kind, m.model",
+    )
+    .all() as unknown as Array<ModelRow & { kind: string; provider_name: string }>;
+}
+
+export function resolveRoute(db: DatabaseSync, model: string): RouteRow | undefined {
+  const rows = db
+    .prepare("SELECT m.*, p.kind AS kind, p.name AS name, p.base_url AS base_url, p.key_ref AS key_ref FROM models m JOIN providers p ON p.id = m.provider_id")
+    .all() as unknown as RouteRow[];
+  if (model.includes("/")) {
+    const slash = model.indexOf("/");
+    const head = model.slice(0, slash);
+    const name = model.slice(slash + 1);
+    return (
+      rows.find((row) => row.model === name && (row.provider_id === head || row.kind === head || row.name === head)) ??
+      rows.find((row) => `${row.kind}/${row.model}` === model)
+    );
+  }
+  return rows.find((row) => row.model === model) ?? rows.find((row) => `${row.kind}/${row.model}` === model);
+}
+
+export function createRouteToken(db: DatabaseSync, sessionId: string, token: string): void {
+  db.prepare("INSERT INTO route_tokens (token, session_id, created_at) VALUES (?, ?, ?)").run(token, sessionId, new Date().toISOString());
+}
+
+export function lookupRouteToken(db: DatabaseSync, token: string): { session_id: string } | undefined {
+  return db.prepare("SELECT session_id FROM route_tokens WHERE token = ?").get(token) as { session_id: string } | undefined;
+}
+
+export function revokeRouteToken(db: DatabaseSync, token: string): void {
+  db.prepare("DELETE FROM route_tokens WHERE token = ?").run(token);
+}
+
+export function listUsage(db: DatabaseSync, sessionId?: string): unknown[] {
+  return sessionId
+    ? db.prepare("SELECT * FROM usage WHERE session_id = ? ORDER BY ts DESC LIMIT 500").all(sessionId)
+    : db.prepare("SELECT * FROM usage ORDER BY ts DESC LIMIT 500").all();
+}
+
+export interface StoredGrant {
+  id: string;
+  routes: Array<{ provider?: string; model: string }>;
+  maxUsd: number;
+  usedUsd: number;
+  expiresAt: string;
+}
+
+export function listGrants(db: DatabaseSync): StoredGrant[] {
+  const rows = db.prepare("SELECT * FROM grants WHERE expires_at > ?").all(new Date().toISOString()) as unknown as Array<{
+    id: string;
+    routes_json: string;
+    max_usd: number;
+    used_usd: number;
+    expires_at: string;
+  }>;
+  return rows.map((row) => ({
+    id: row.id,
+    routes: JSON.parse(row.routes_json) as Array<{ provider?: string; model: string }>,
+    maxUsd: row.max_usd,
+    usedUsd: row.used_usd,
+    expiresAt: row.expires_at,
+  }));
+}
+
+export function createGrant(
+  db: DatabaseSync,
+  input: { routes: Array<{ provider?: string; model: string }>; maxUsd: number; expiresAt: string; evidence?: unknown },
+): StoredGrant {
+  const grant: StoredGrant = {
+    id: ulid(),
+    routes: input.routes,
+    maxUsd: input.maxUsd,
+    usedUsd: 0,
+    expiresAt: input.expiresAt,
+  };
+  db.prepare(
+    "INSERT INTO grants (id, scope_json, routes_json, max_usd, used_usd, expires_at, evidence_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run(
+    grant.id,
+    JSON.stringify({ kind: "session" }),
+    JSON.stringify(grant.routes),
+    grant.maxUsd,
+    0,
+    grant.expiresAt,
+    JSON.stringify(input.evidence ?? {}),
+    new Date().toISOString(),
+  );
+  return grant;
+}

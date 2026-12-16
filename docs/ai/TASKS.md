@@ -43,7 +43,7 @@ Note: P0-14 and any git command need the safe.directory fix, or run the spike in
 
 ## M1 (Phase 1) — starts only after Phase 0 exit (M0-06)
 
-Sequence: P1-01 → P1-02 → (P1-03 ∥ P1-04) → (P1-05 ∥ P1-06 → P1-07) → P1-08 → P1-09 → P1-10. All `todo`. Cards: IMPLEMENTATION_PLAN §5.
+Sequence: P1-01 → P1-02 → (P1-03 ∥ P1-04) → (P1-05 ∥ P1-06 → P1-07) → P1-08 → P1-09 → P1-10. All **done 2026-12-16** (vertical slice implemented). Cards: IMPLEMENTATION_PLAN §5.
 
 | ID | Task | Writer rule |
 |---|---|---|

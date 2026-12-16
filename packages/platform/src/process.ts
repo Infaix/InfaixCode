@@ -1,0 +1,69 @@
+import { spawn } from "node:child_process";
+import type { ChildProcess, StdioOptions } from "node:child_process";
+import { randomBytes } from "node:crypto";
+
+export interface SpawnOptions {
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  stdio?: StdioOptions;
+  detached?: boolean;
+}
+
+export function isWindows(): boolean {
+  return process.platform === "win32";
+}
+
+export function randomToken(bytes = 32): string {
+  return randomBytes(bytes).toString("hex");
+}
+
+export function spawnNode(script: string, opts: SpawnOptions = {}): ChildProcess {
+  return spawn(process.execPath, [script], {
+    cwd: opts.cwd,
+    env: opts.env as NodeJS.ProcessEnv,
+    stdio: opts.stdio ?? ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    detached: opts.detached ?? false,
+  });
+}
+
+export function shellCommand(command: string): { file: string; args: string[] } {
+  if (isWindows()) {
+    return { file: process.env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", command] };
+  }
+  return { file: "/bin/sh", args: ["-c", command] };
+}
+
+export function killTree(child: ChildProcess | undefined): void {
+  if (!child || child.pid === undefined || child.killed) return;
+  if (isWindows()) {
+    try {
+      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    } catch {
+      child.kill();
+    }
+    return;
+  }
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
+}
+
+export async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 10_000, intervalMs = 100): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if (await check()) return true;
+    } catch {
+      // keep waiting
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  return false;
+}
