@@ -14,6 +14,12 @@ Location: `../InfaixCode-Architecture-v2/InfaixCode-docs/` (will move to `docs/a
 | 4 | 06 Implementation Roadmap | Ticket IDs and phase order |
 | 5 | 02 Repository Research Report | Evidence only |
 
+## Product features (2026-12-16)
+
+[HARNESS_FEATURES.md](HARNESS_FEATURES.md) — the Claude Code–style daily-driver features (HF-01…HF-16), lineage (DeepSeek Harness, Hermes, Qwen Code, OpenCode, Pi), new tickets. Normative, same rank as Docs 03–05 until folded in (OD-15).
+
+[CLIENTS_SPEC.md](CLIENTS_SPEC.md) — desktop app and CLI: layouts, views, keybindings, parity matrix, P2-12/P2-13 (OD-16).
+
 ## Phase 0 audit set (2026-12-07)
 
 | File | Purpose |
@@ -30,6 +36,7 @@ Location: `../InfaixCode-Architecture-v2/InfaixCode-docs/` (will move to `docs/a
 |---|---|
 | [ai/STATE.md](ai/STATE.md) | Current status, awaiting-approval list, session log. **Update at the end of every session** |
 | [ai/TASKS.md](ai/TASKS.md) | Ticket board with status, owner, dependencies, spike cards ready to run |
+| [ai/PHASES.md](ai/PHASES.md) | Every step from today to a ready harness: Phase 0 remainder, Phase 1–7 task cards, Wave A findings, "harness ready" definition |
 | [ai/WORKING_DECISIONS.md](ai/WORKING_DECISIONS.md) | Recommended decisions agents may assume until Cedric decides |
 | [ai/CONVENTIONS.md](ai/CONVENTIONS.md) | Code, test, naming, commit and spike conventions |
 | [ai/AGENT_PROMPTS.md](ai/AGENT_PROMPTS.md) | Copy-paste prompts for spike, build, review and doc agents |

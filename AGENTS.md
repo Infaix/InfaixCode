@@ -5,9 +5,9 @@ InfaixCode is Cedric's own AI coding harness (engine + spend gate + worker-per-a
 ## 1. Read order (stop when you have enough for your ticket)
 
 1. `docs/ai/STATE.md` — what is done, what is next, what is blocked.
-2. `docs/ai/TASKS.md` — ticket board. Pick or confirm your ticket here.
+2. `docs/ai/TASKS.md` — ticket board. Pick or confirm your ticket here. Its card is in `docs/ai/PHASES.md` (Phase 1–2 full cards also in `docs/IMPLEMENTATION_PLAN.md`).
 3. `docs/ai/WORKING_DECISIONS.md` — recommended-but-unapproved decisions you may assume, labelled.
-4. The architecture doc sections your ticket cites (index: `docs/README.md`).
+4. The architecture doc sections your ticket cites (index: `docs/README.md`). For HF tickets, `docs/HARNESS_FEATURES.md` (same rank as Docs 03–05; Doc 04 wins on security).
 5. `docs/OPEN_DECISIONS.md` only if your ticket is blocked by an `OD-xx` / ADR.
 
 ## 2. Document precedence (when documents disagree)

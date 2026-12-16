@@ -27,7 +27,7 @@ Binding for all agents. Where the architecture docs are more specific, they win.
 ## Docs
 - Link documents by file name and section number (`Doc 03 §5.1`), not by path.
 - Tags from the architecture set stay: `[V]` verified, `[R]` decision, `[A]` assumption, `[POC]`.
-- Put new decisions in `docs/OPEN_DECISIONS.md` as `OD-xx` (next free: **OD-15**) with issue, options, recommendation, what it blocks.
+- Put new decisions in `docs/OPEN_DECISIONS.md` as `OD-xx` (next free: **OD-17**) with issue, options, recommendation, what it blocks.
 
 ## Windows notes
 - Primary shells: PowerShell and Git Bash. Use short worktree roots (e.g. `C:\ix\wt\`) and `core.longpaths` for worktree spikes.

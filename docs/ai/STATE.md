@@ -7,25 +7,27 @@ Last updated: 2026-12-16 · by: Claude (documentation/handoff pass)
 - Architecture v2: complete, 8 docs, agreed by Cedric (formal "Accepted" marking pending OD-01).
 - Phase 0 audit + plan: complete (`docs/REPO_AUDIT.md`, `IMPLEMENTATION_PLAN.md`, `PHASE_0_VALIDATION.md`, `DEPENDENCY_REGISTER.md`, `OPEN_DECISIONS.md`).
 - AI handoff files: complete (this folder, `AGENTS.md`, `CLAUDE.md`, `README.md`, `.gitignore`, `.gitattributes`).
-- Code: **none**. Spikes: **none run**. `spikes/` does not exist yet.
-- Git: a `.git` directory exists (created after the audit), **no commits made by agents**. On this machine git reports "dubious ownership" for the folder, so git commands fail until Cedric runs `git config --global --add safe.directory D:/Infaix/Infaix-Projects/InfaixCode`. Agents must not run that themselves.
-- Machine (audit, 2026-12-07): Node 24.19.0, npm 11.17.0, git 2.54.0. **Missing**: pnpm, Rust/MSVC build tools, Ollama (confirm). See DEPENDENCY_REGISTER.
+- Product plan: complete — `docs/HARNESS_FEATURES.md` (OD-15), `docs/CLIENTS_SPEC.md` (OD-16), `docs/ai/PHASES.md` (every step to "harness ready").
+- Code (`apps/`, `packages/`): **none yet** — first build ticket is P1-01 after Phase 0.
+- Spikes: Wave A run on Windows — P0-06 review, P0-14 done, P0-16 done (partial), P0-08 partial. Results in `docs/spikes/`, findings F-1…F-6 in PHASES.md. Not yet run: P0-01, P0-07, Waves B–D.
+- Git: all work above committed on `main` (2026-12-16, at Cedric's request). No remote. Agents commit only when Cedric asks.
+- Machine: Windows 11, Node 24.19.0, npm 11.17.0, git 2.54.0, Ollama present (no tool-calling model pulled). **Missing**: pnpm, Rust/MSVC build tools.
+- Subagents: the configured default subagent model 404s — always pass `model` explicitly when spawning agents.
 
 ## Awaiting Cedric's approval (agents must not act on these as decided)
 
-1. Baseline commit (OD-12) and the git safe.directory fix above.
-2. Move architecture docs to `docs/architecture/` (OD-02).
-3. Mark Doc 1 "Accepted (v2)" (OD-01).
-4. The recommended decisions OD-03…OD-10, OD-13, OD-14 — until approved they are only **working assumptions** (`WORKING_DECISIONS.md`).
-5. Toolchain installs for Phase 0: pnpm (corepack), Rust + MSVC build tools, Ollama + one small tool-calling model.
+1. Move architecture docs to `docs/architecture/` (OD-02).
+2. Mark Doc 1 "Accepted (v2)" (OD-01).
+3. The recommended decisions OD-03…OD-10, OD-13, OD-14 — until approved they are only **working assumptions** (`WORKING_DECISIONS.md`).
+4. Toolchain for Phase 0: `ollama pull` one small tool-calling model (e.g. `qwen3:4b`), pnpm via corepack, Rust + MSVC build tools.
 
-## Recommended next steps (in order)
+## Recommended next steps (in order) — follow PHASES.md "Phase 0 — finish validation"
 
-1. Cedric: approve §Awaiting list (or edit `WORKING_DECISIONS.md`).
-2. Install toolchain (task M0-04).
-3. Run Phase 0 **Wave A** in parallel agents: P0-01, P0-06, P0-07, P0-14, P0-16, P0-08. Spike cards: `docs/ai/TASKS.md`.
-4. Waves B, C, then D (see `PHASE_0_VALIDATION.md` §4).
-5. Single-writer doc update (M0-06) folding results into Docs 1–7; then P1-01.
+1. Cedric: §Awaiting items, and the 2-minute real-terminal check for P0-08 (step 0.2).
+2. Step 0.3 P0-01 (Pi worker) and 0.4 P0-07 (provider probes) — need the Ollama model / free keys.
+3. Steps 0.5–0.7: Waves B, C, cross-OS reruns.
+4. Step 0.8 M0-06 single-writer doc fold-in (incl. HF/CLIENTS specs, DEPENDENCY_REGISTER versions); 0.9 doc move.
+5. Phase 1 starts at P1-01 (see PHASES.md §Phase 1 and `AGENT_PROMPTS.md` prompt B).
 
 ## Blockers / risks to keep in view
 
@@ -36,8 +38,52 @@ Last updated: 2026-12-16 · by: Claude (documentation/handoff pass)
 
 ## Session log (newest first, append only)
 
+### 2026-12-16 — handoff commit (Claude)
+- Did: refreshed Snapshot/Awaiting/Next steps; committed all docs, specs and Wave A spikes at Cedric's request (`spikes/**/node_modules` ignored).
+- Next: §Recommended next steps.
+
+### 2026-12-16 — clients spec (Claude)
+- Did: `docs/CLIENTS_SPEC.md` (desktop layout + 15 views, CLI modes + TUI layout + keys, parity matrix); OD-16 decided; tickets P2-12 parity suite, P2-13 design system added to PHASES/TASKS.
+
+### 2026-12-16 — harness feature gap fixed (Claude)
+- Cedric asked that InfaixCode be his own Claude Code–style harness built from DeepSeek Harness, Hermes and Qwen Code. Gap found: Docs 01–07 lacked the daily-driver features.
+- Did: wrote `docs/HARNESS_FEATURES.md` (HF-01…HF-16, lineage, interfaces, security rules, acceptance); OD-15 decided; added tickets P1-11…15, P2-08…11, P3-09, P3-10, P7-08, P7-09 (optional own loop) to PHASES.md and TASKS.md; updated README, docs/README, AGENTS.md.
+- Next: M0-06 folds HF §4 into Doc 03 and tickets into Doc 06.
+
+### 2026-12-16 — full phase plan (Claude)
+- Did: wrote `docs/ai/PHASES.md` (harness-ready definition, phase map, Phase 0 remaining steps, Wave A findings F-1…F-6, step tables for Phases 1–2, task cards for every ticket P3-01…P7-07); linked it from TASKS.md, docs/README.md, AGENTS.md.
+- Did not: edit architecture docs (F-1…F-6 wait for M0-06), commit.
+- Next: Cedric decisions in "Awaiting approval"; then Phase 0 steps 0.1–0.8 in PHASES.md.
+
+### 2026-12-16 — P0-08 TUI spike, pi-tui vs Ink 8 (Claude)
+- Did: built `spikes/P0-08-tui/` (same chat log + status + input in both, fake 50 ev/s source, fake terminal/xterm-headless sink); wrote `docs/spikes/P0-08.md`; set P0-08 partial in TASKS.
+- Evidence (Windows 11, Node 24.19.0; pi-tui 1.10.0, ink 8.0.0, react 19.3.0): 30 s CPU pi-tui 2.2-2.8%, Ink 15-18% (41% with uncapped log); pi-tui 1 full redraw, differential; CJK width correct in both, 0 overwidth rows; Enter/typed CJK input works in both.
+- Verdict: partial. Not verified: flicker, Windows Terminal/macOS/Linux, emoji width (emulator limitation). Recommend keeping pi-tui for ADR-011, not marking Accepted until a manual real-terminal check.
+- Note: DEPENDENCY_REGISTER D-04 says pi-tui 1.8.0, npm current is 1.10.0. `npm install` here is very slow (Ink's es-toolkit); do not run overlapping installs in the spike folder.
+- Did not: touch apps/, packages/, architecture docs, Doc 07; commit; global installs.
+- Next: Cedric/agent does 2-min manual run in real terminals (doc §Open questions 1).
+
+### 2026-12-16 — P0-14 worktrees/integrator spike, Windows (Claude)
+- Did: `spikes/P0-14-worktrees/run.mjs` on temp repo `C:\ix\p14` (deleted after): 4 worktrees, sequential merge queue (clean, clean, conflict detected+aborted, validation fail aborted), `core.longpaths`, 4-process SQLite lock contention, junction/copy/hardlink dependency strategies. Note: `docs/spikes/P0-14.md`; TASKS P0-14 set done.
+- Evidence: `node run.mjs` (git 2.54.0.windows.1, Node 24.19.0) -> all pass criteria met; junction 1.5 ms vs copy 3.4 s for 31 MB; deep paths fail commit/worktree-add without longpaths. `results.json` alongside.
+- Findings for the doc pass: junction (Windows) with copy fallback; set `core.longpaths=true` per command; unlink junction before `worktree remove` (dir otherwise left behind); shared deps need `deps:<project>` lock for install tasks.
+- Not done: macOS/Linux, real-size deps, rebase integration, pnpm reinstall timing. No commits, no global config, no installs.
+
+### 2026-12-16 — P0-06 SQLite spike, Windows part (Claude)
+- Did: `spikes/P0-06-sqlite/` (own package.json; deps `@napi-rs/keyring@2.1.2`, `better-sqlite3@13.2.0` local only) and `docs/spikes/P0-06.md`. TASKS row P0-06 -> review.
+- Evidence: `node run.mjs` x3 on Node 24.19.0 / SQLite 3.53.3: 3 writer processes, 0 busy errors at busy_timeout=5000, 4500/4500 rows and FTS hits; control with busy_timeout=0 gave ~400 lock errors. `node probe.mjs`: keyring roundtrip true; better-sqlite3 installs from prebuilds, FTS5 ok.
+- Not run: macOS, Linux, headless-Linux keyring fallback. Verdict Windows pass, overall partial.
+- Next: run the two scripts on macOS/Linux; then settle ADR-007 at M0-06 (single writer). Store code must use `BEGIN IMMEDIATE` for writes.
+
 ### 2026-12-16 — documentation and handoff pass (Claude)
 - Did: read all Phase 0 audit docs; created `AGENTS.md`, `CLAUDE.md`, root `README.md`, `.gitignore`, `.gitattributes`, `docs/README.md`, `docs/spikes/TEMPLATE.md`, and `docs/ai/{STATE,TASKS,WORKING_DECISIONS,CONVENTIONS,AGENT_PROMPTS}.md`.
 - Did not: edit architecture docs, run spikes, install software, commit, change git config.
 - Evidence: files exist on disk; no tests apply (docs only).
 - Next: see "Recommended next steps".
+
+### 2026-12-16 — P0-16 Brain retrieval smoke (Claude, spike agent)
+- Did: built `spikes/P0-16-retrieval/` (50 synthetic notes in Doc 5 §3 format, node:sqlite FTS5 indexer, Doc 5 §4.4 re-rank, 15 queries). Result note: `docs/spikes/P0-16.md`. Set P0-16 done in TASKS.md.
+- Evidence (Windows 11, Node 24.19.0, SQLite 3.53.3): `node --no-warnings run.mjs` -> recall@5 = 14/15 = 0.933; B-01 delete-db-and-rebuild gives identical results (sha256 match); cross-project and non-active filters OK. One miss (q11, line-endings vs CRLF/LF vocabulary mismatch). Extra zero-overlap probe (exploratory, 6 queries): 3/6.
+- Verdict: partial pass. ADR-017 holds as early signal only; query set mostly shares vocabulary with notes, so real gate is the Doc 5 §7.2 eval set. Suggested follow-up (for Doc owner, not edited): note-writer should add user-phrasing keywords/tags; query expansion before embeddings.
+- Did not: touch apps/, packages/, architecture docs; commit; install anything.
+- Next: rerun on a real vault once it exists; fold into M0-06.

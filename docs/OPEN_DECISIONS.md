@@ -103,3 +103,15 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Issue:** Cedric's priority list includes concurrency, spend-gate retries/subagents, worktree isolation and memory retrieval, which the roadmap's P0 list covers only partly (C-14).
 - **Recommendation:** add P0-13 (concurrent sessions), P0-14 (worktree isolation + integrator), P0-15 (spend gate under retries, compaction and parallel workers), P0-16 (memory retrieval smoke). Keep P0-10/P0-11/P0-12 but schedule them after the core ten (they gate Phase 3/6, not Phase 1).
 - **Blocks:** Phase 0 plan. **Status:** recommended.
+
+### OD-15 — Coding-agent experience features (Claude Code–style daily driver)
+- **Issue:** Docs 01–07 specify engine, gate, orchestration, memory and learning, but not the everyday harness features: instruction files, settings hierarchy, slash/custom commands, user hooks, checkpoints/rewind, permission modes incl. plan mode, resume/fork, headless JSON, subagent tool, IDE bridge.
+- **Decision (Cedric, 2026-12-16):** InfaixCode must be a complete Claude Code–style harness of his own. `docs/HARNESS_FEATURES.md` (HF-01…HF-16) is adopted; new tickets P1-11…P1-15, P2-08…P2-11, P3-09, P3-10, P7-08, optional P7-09. v1 includes HF-01…HF-15.
+- **Follow-up:** fold HF §4 interfaces into Doc 03 and the tickets into Doc 06 at M0-06 (single writer).
+- **Status:** decided.
+
+### OD-16 — Desktop app and CLI as equal, fully specified clients
+- **Issue:** Doc 01 §8–9 and Doc 03 §9–10 describe the clients only at overview level.
+- **Decision (Cedric, 2026-12-16):** InfaixCode ships both a desktop app and a CLI with feature parity. `docs/CLIENTS_SPEC.md` adopted (layouts, views, keybindings, parity matrix); new tickets P2-12 (parity suite) and P2-13 (design system).
+- **Follow-up:** fold into Doc 01 §8–9 and Doc 03 §9–10 at M0-06.
+- **Status:** decided.

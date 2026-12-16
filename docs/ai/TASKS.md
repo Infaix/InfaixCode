@@ -21,11 +21,11 @@ Status: `todo` · `ready` (all deps met, can start now) · `blocked` · `doing` 
 | ID | Wave | Spike | Folder | Needs | Status |
 |---|---|---|---|---|---|
 | P0-01 | A | Pi SDK in worker child process; 50-cycle cancel/orphan test; Windows cleanup options (OD-11) | `spikes/P0-01-pi-worker` | Node, Ollama | blocked (M0-04) |
-| P0-06 | A | `node:sqlite` FTS5 + WAL, 3 concurrent writers, 3 OSes; keyring headless Linux | `spikes/P0-06-sqlite` | Node | **ready** (Windows part) |
+| P0-06 | A | `node:sqlite` FTS5 + WAL, 3 concurrent writers, 3 OSes; keyring headless Linux | `spikes/P0-06-sqlite` | Node | **review** 2026-12-16: Windows pass; macOS/Linux not run (see `docs/spikes/P0-06.md`) |
 | P0-07 | A | Provider probes → redacted fixtures; models.dev licence | `spikes/P0-07-providers` | free keys from Cedric (via env, never committed) | blocked (keys) |
-| P0-14 | A | Worktrees + sequential integrator + locks | `spikes/P0-14-worktrees` | git | **ready** |
-| P0-16 | A | Brain retrieval smoke (50 notes, 15 queries, recall@5) | `spikes/P0-16-retrieval` | Node | **ready** |
-| P0-08 | A | TUI: pi-tui vs Ink 8 | `spikes/P0-08-tui` | Node | **ready** |
+| P0-14 | A | Worktrees + sequential integrator + locks | `spikes/P0-14-worktrees` | git | **done** 2026-12-16 (Windows pass; see docs/spikes/P0-14.md) |
+| P0-16 | A | Brain retrieval smoke (50 notes, 15 queries, recall@5) | `spikes/P0-16-retrieval` | Node | **done 2026-12-16 (partial pass: recall@5 14/15, B-01 identical; see docs/spikes/P0-16.md)** |
+| P0-08 | A | TUI: pi-tui vs Ink 8 | `spikes/P0-08-tui` | Node | partial 2026-12-16 (CPU/width done on fake terminal; flicker + real terminals not verified; see `docs/spikes/P0-08.md`) |
 | P0-02 | B | Minimal Hono gate (OpenAI Chat inbound, token auth, deny unknown price) | `spikes/P0-02-gate` | P0-01 worker | todo |
 | P0-03 | B | sandbox-runtime on macOS/Linux | `spikes/P0-03-srt-posix` | P0-01, mac/Linux machine | todo |
 | P0-05 | B | Windows sandbox reality check (+ file-tool traversal test) | `spikes/P0-05-srt-windows` | P0-01 | todo |
@@ -57,10 +57,26 @@ Sequence: P1-01 → P1-02 → (P1-03 ∥ P1-04) → (P1-05 ∥ P1-06 → P1-07) 
 | P1-08 | Runtime + worker | no parallel |
 | P1-09 | Security package | single, security review |
 | P1-10 | Infaix tools | after `host.ts` split by tool |
+| P1-11 | `INFAIX.md` instructions + settings hierarchy (HF-01/02) | single (settings schema) |
+| P1-12 | Extra tools: ls, multi_edit, notebook_edit, todo_write, web_fetch, web_search (HF-03) | split per tool |
+| P1-13 | Context meter + compaction (HF-04) | parallel with P1-12 |
+| P1-14 | Checkpoints + rewind (HF-05) | single (migration) |
+| P1-15 | Session continue/resume/fork (HF-06) | parallel with P1-14 |
 
-## M2–M7
+## Phases 2–7
 
-Work-package level in IMPLEMENTATION_PLAN §6–§7. Expand to full cards at phase entry. All `todo`.
+Cards for every ticket: `docs/ai/PHASES.md` (re-confirm each card at phase entry). All `todo`.
+
+| Phase | Tickets (order; ∥ = parallel) | Single-writer / security review |
+|---|---|---|
+| 2 | P2-13 ∥ P2-01 ∥ P2-03 ∥ P2-05 → P2-04 ∥ P2-02 ∥ P2-07 → P2-08 ∥ P2-10 ∥ P2-11 → P2-09 → P2-06; P2-12 parity suite grows alongside | P2-06, P2-09 single + review; P2-13 single |
+| 3 | P3-01 → P3-02 ∥ P3-03 ∥ P3-06 → P3-04 ∥ P3-05 ∥ P3-07 ∥ P3-09 ∥ P3-10 → P3-08 | P3-01, P3-04, P3-09 single + review; P3-06, P3-10 review |
+| 4 | P4-01 → P4-02 → P4-03 ∥ P4-04 → P4-05 → P4-06 ∥ P4-07 → P4-08 → Planet 0 demo | P4-02, P4-05 single |
+| 5 | P5-01 → P5-02 → P5-03 ∥ P5-06 → P5-04 ∥ P5-05 → P5-07 (v1 needs 01, 02, 03, 05) | P5-01 single (note schema) |
+| 6 | P6-01 ∥ P6-03 → P6-02 → P6-04 → P6-06 → P6-05 | P6-06 single + review; P6-05 single |
+| 7 | P7-01 ∥ P7-02 ∥ P7-03 → P7-04; P7-05 ∥ P7-06 ∥ P7-07 ∥ P7-08; P7-09 optional | P7-04 signing keys single; P7-09 single |
+
+HF tickets (P1-11…15, P2-08…11, P3-09, P3-10, P7-08) come from `docs/HARNESS_FEATURES.md`.
 
 ## How to claim a ticket
 
