@@ -163,13 +163,20 @@ describe("e2e harness", { timeout: 120_000 }, () => {
       path.join(home, "agents", "scout.md"),
       "---\nname: scout\ndescription: Looks things up\nmodel: echo/echo\n---\nYou are a read-only scout.\n",
     );
-    const events = await send(sessionId, `tool task ${JSON.stringify({ subagent: "scout", prompt: "hello from parent" })}`);
+    const events = await send(sessionId, `tool task ${JSON.stringify({ subagent: "scout", prompt: "read a.txt" })}`);
     const finished = events.filter((e) => e.type === "tool.finished").at(-1);
     assert.equal(finished.payload.name, "task");
     assert.equal(finished.payload.ok, true, finished.payload.output);
     assert.match(finished.payload.output, /\[subagent scout result\]/);
     const sessions = (await api("GET", `/v1/sessions?projectId=${projectId}`)).body;
-    assert.ok(sessions.some((s: any) => s.title === "subagent: scout"));
+    const child = sessions.find((s: any) => s.title === "subagent: scout");
+    assert.ok(child);
+    // The parent's trusted PreToolUse hook (blocks read) also guards the subagent.
+    const childEvents = (await api("GET", `/v1/sessions/${child.id}/transcript`)).body.events;
+    const childRead = childEvents.find((e: any) => e.type === "tool.finished" && e.payload.name === "read");
+    assert.ok(childRead, JSON.stringify(childEvents.map((e: any) => e.type)));
+    assert.equal(childRead.payload.ok, false);
+    assert.match(childRead.payload.output, /no reads today/);
   });
 
   it("custom command: $ARGUMENTS, @file and a user-level !`cmd` expand into a turn", async () => {

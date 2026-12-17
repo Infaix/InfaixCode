@@ -354,6 +354,8 @@ export function subagentRunner(
             routeToken,
             instructions: def.systemPrompt,
             policy: parent.policy,
+            // Same (trust-filtered) hooks as the parent, so delegating can't sidestep a PreToolUse guard.
+            hooks: parent.hooks,
             tools,
             // Subagent edits belong to the parent's turn, so rewinding that turn undoes them too.
             checkpoint: parent.checkpoint,
