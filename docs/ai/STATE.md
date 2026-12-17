@@ -1,6 +1,6 @@
 # STATE — read first, update last
 
-Last updated: 2026-12-16 · by: Claude (documentation/handoff pass)
+Last updated: 2026-12-17 · by: Claude (wave 2: P2-08…P2-11 + gaps)
 
 ## Snapshot
 
@@ -8,7 +8,7 @@ Last updated: 2026-12-16 · by: Claude (documentation/handoff pass)
 - Phase 0 audit + plan: complete (`docs/REPO_AUDIT.md`, `IMPLEMENTATION_PLAN.md`, `PHASE_0_VALIDATION.md`, `DEPENDENCY_REGISTER.md`, `OPEN_DECISIONS.md`).
 - AI handoff files: complete (this folder, `AGENTS.md`, `CLAUDE.md`, `README.md`, `.gitignore`, `.gitattributes`).
 - Product plan: complete — `docs/HARNESS_FEATURES.md` (OD-15), `docs/CLIENTS_SPEC.md` (OD-16), `docs/ai/PHASES.md` (every step to "harness ready").
-- Code (`apps/`, `packages/`): **IMPLEMENTED** — core engine, gate, worker, CLI, web app all functional (see session log below).
+- Code (`apps/`, `packages/`): **IMPLEMENTED** — core engine, gate, worker, CLI, web app; Phase 1 HF features P1-11…P1-15 done; P3-09 hooks and P3-10 subagents pulled forward (review). 318/318 tests incl. real-process e2e.
 - Spikes: Wave A run on Windows — P0-06 review, P0-14 done, P0-16 done (partial), P0-08 partial. Results in `docs/spikes/`, findings F-1…F-6 in PHASES.md. Not yet run: P0-01, P0-07, Waves B–D.
 - Git: all work above committed on `main` (2026-12-16, at Cedric's request). **Implementation changes staged but not yet committed**. No remote.
 - Machine: Windows 11, Node 24.19.0, npm 11.17.0, git 2.54.0, Ollama present (no tool-calling model pulled). **Missing**: pnpm, Rust/MSVC build tools.
@@ -37,6 +37,25 @@ Last updated: 2026-12-16 · by: Claude (documentation/handoff pass)
 - Windows process-tree cleanup mechanism undecided (OD-11).
 
 ## Session log (newest first, append only)
+
+### 2026-12-17 — wave 2: P2-08…P2-11, gap closure (Claude Opus + Haiku workers)
+- Built: custom commands + `/init` (`apps/engine/src/commands.ts`, `init.ts`); modes + `exit_plan` + bypass guarded (`harness.ts` assertModeAllowed, `tools.ts`); CLI input UX (`apps/cli/src/input.ts`, `ui.ts`); headless (`apps/cli/src/headless.ts`, `args.ts`); web app: fork/compact/rewind panel, todos, ctx meter, trust toggle, slash palette (`apps/engine/public/*`); routes in `harness.ts`: /v1/commands, /v1/sessions/{id}/command|mode|memory, /v1/init, /v1/hooks, /v1/agents.
+- Gaps closed: Notification hook (approval requests); gate per-route USD cap `route_tokens.budget_usd` (forward-only ALTER) used for subagents; subagent edits recorded under the parent turn's checkpoint; web_fetch connects through a pinned, re-validated DNS lookup (`pinnedFetch`, DNS rebinding); compaction replay keeps the verbatim tail (`context.compacted.kept`).
+- Bugs found and fixed while verifying: `infaix` ignored exit codes (always 0); headless never exited (30-min timer held the loop) and its stream-json input loop was broken; piped stdin prompt never read; web app never set projectRoot (palette, /init, trust dead) and sent the project path as the trust id; todo status mismatch; /init used raw script bodies and listed node_modules.
+- Evidence: `npm test` → 456 pass, 0 fail (Windows 11, Node 24.19.0), incl. 14 real-process e2e cases (commands, untrusted-repo commands, init/memory/hooks/agents, mode persistence + bypass refusal, exit_plan approval, headless -p stream-json/json/stream-json input/exit code 2). Web app checked in a real browser with playwright-cli on an isolated engine: session open, todos, trust toggle, rewind panel (file restored), slash palette.
+- Note: one stray empty "New session" was created in Cedric's real engine DB while import-checking `apps/cli/src/main.ts` (it runs the CLI on import). Harmless; delete it in the app if wanted.
+- Next: Cedric reviews and commits; fresh-session security review of P2-09/P3-09/P3-10; everything else in TASKS "Blocked on Cedric".
+
+### 2026-12-16 — P1-11…P1-15, P3-09, P3-10 (Claude Opus orchestrating Haiku workers)
+- Model note: env `ANTHROPIC_DEFAULT_SONNET_MODEL`/`ANTHROPIC_DEFAULT_OPUS_MODEL`/`CLAUDE_CODE_SUBAGENT_MODEL` point at non-existent free models, so `sonnet`/`opus`/`fable` subagents 404. Only `haiku` works; Opus orchestrated and integrated directly.
+- References: DeepSeek Harness read via `git -C deepseek-harness show HEAD:<path>` (checkout incomplete); Hermes Agent cloned to `hermes-agent/` (both git-excluded locally via .git/info/exclude, not .gitignore).
+- Built: settings hierarchy + untrusted-repo sanitising (`apps/engine/src/settings.ts`); INFAIX.md/AGENTS.md/CLAUDE.md loader with realpath-contained @imports (`instructions.ts`); tools ls/multi_edit/notebook_edit/todo_write/web_fetch (`packages/runtime/src/tools/*`, SSRF-hardened); compaction + live `context.usage` + metered summary through the gate (`compaction.ts`, `loop.ts`); checkpoints/rewind (migration 0002, `packages/store/src/checkpoints.ts`, worker blob snapshots, engine rows); fork/continue (`packages/store/src/fork.ts`); hook waterfall runner (`packages/runtime/src/hooks.ts`); subagents + task tool (`apps/engine/src/subagents.ts`); engine routes in `apps/engine/src/harness.ts` (fork, checkpoints, rewind, compact, todos, project sessions, trust); CLI `-c`, `-r`, `/compact /rewind /fork /resume /todos /trust`.
+- Fixed pre-existing bugs: gate did not load (`await import` in sync `deleteProvider`); `npm test` script did not find tests; Windows `shellCommand` mangled quoted commands (bash tool + hooks) — now `windowsVerbatimArguments`.
+- Security fixes after automated + independent review: web_fetch mandatory DNS check, IPv6 mapped/NAT64/hex forms, *.localhost, redirect re-validation; repo settings can't add hooks/env/allow or loosen mode until `/trust`; dangerous env names dropped; rewind restores only inside project root and only rows from the run's own checkpoint; hooks get an allowlisted env (e2e-verified) and can never grant permission.
+- Echo provider gained a test script `tool <name> <json>` so e2e tests drive any tool without a paid model.
+- Evidence: `npm test` → 318 pass, 0 fail (Windows 11, Node 24.19.0), incl. `tests/e2e-harness.test.ts` (real engine+gate+worker on isolated INFAIX_HOME: write→checkpoint→rewind byte-exact, multi_edit, todos, fork, last-session, manual compact, trusted PreToolUse block, subagent task, plan-mode denial).
+- Not done / known gaps: desktop/web UI for rewind/fork/todos; Notification hook; `/hooks`, `/agents` commands; per-subagent USD cap in the gate (child session cap applies instead); DNS-rebinding pinning in web_fetch; subagent runs with write tools are not checkpointed; compaction replay keeps only the summary (not the verbatim tail).
+- Not committed (AGENTS.md rule 9). Next: Cedric reviews + commits; fresh-session security review of P3-09/P3-10 (prompt C); then Phase 2 (P2-08 command registry, P2-09 modes).
 
 ### 2026-12-16 — core implementation pass (InfaixCode agent)
 - Built complete vertical slice: `packages/contracts`, `platform`, `security`, `store`, `runtime`; `apps/gate`, `engine`, `worker`, `cli`, `engine/public` (web app).

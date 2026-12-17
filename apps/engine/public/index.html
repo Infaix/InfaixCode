@@ -25,9 +25,14 @@
             <option value="default">default</option>
             <option value="accept-edits">accept-edits</option>
             <option value="plan">plan</option>
-            <option value="bypass">bypass</option>
+            <option value="bypass" disabled title="needs sandbox">bypass (needs sandbox)</option>
           </select>
         </label>
+        <label id="trustLabel" class="trust-toggle hidden" title="Trusting runs this repo's hooks, custom commands and subagents">
+          <input id="trustToggle" type="checkbox" />
+          <span>Trust</span>
+        </label>
+        <span id="contextMeter" class="context-meter">ctx —</span>
         <span id="engineStatus" class="status idle">idle</span>
       </div>
     </header>
@@ -49,8 +54,28 @@
         <div class="chat-head">
           <h2 id="sessionTitle">No session</h2>
           <div class="chat-actions">
+            <button id="forkBtn" class="ghost small" disabled title="Fork to new session">Fork</button>
+            <button id="compactBtn" class="ghost small" disabled title="Compact transcript">Compact</button>
+            <button id="rewindBtn" class="ghost small" disabled title="View checkpoints">Rewind</button>
             <button id="abortBtn" class="ghost small" disabled>Stop</button>
           </div>
+        </div>
+        <div id="todoPanel" class="todo-panel hidden">
+          <div class="todo-head">
+            <span>Todos</span>
+            <button class="close-btn" aria-label="Close">×</button>
+          </div>
+          <div id="todoList" class="todo-list"></div>
+        </div>
+        <div id="rewindPanel" class="rewind-panel hidden">
+          <div class="rewind-head">
+            <span>Checkpoints</span>
+            <button class="close-btn" aria-label="Close">×</button>
+          </div>
+          <div id="checkpointList" class="checkpoint-list"></div>
+        </div>
+        <div id="commandPalette" class="command-palette hidden">
+          <div class="command-list" id="commandList"></div>
         </div>
         <div id="messages" class="messages"></div>
         <div id="approvalBanner" class="banner hidden"></div>

@@ -27,11 +27,13 @@ export function spawnNode(script: string, opts: SpawnOptions = {}): ChildProcess
   });
 }
 
-export function shellCommand(command: string): { file: string; args: string[] } {
+/** Spawn args for running a command line through the OS shell. Spread `windowsVerbatimArguments` into spawn options. */
+export function shellCommand(command: string): { file: string; args: string[]; windowsVerbatimArguments: boolean } {
   if (isWindows()) {
-    return { file: process.env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", command] };
+    // cmd /s /c strips one outer quote pair; verbatim args stop Node from re-escaping inner quotes.
+    return { file: process.env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${command}"`], windowsVerbatimArguments: true };
   }
-  return { file: "/bin/sh", args: ["-c", command] };
+  return { file: "/bin/sh", args: ["-c", command], windowsVerbatimArguments: false };
 }
 
 export function killTree(child: ChildProcess | undefined): void {

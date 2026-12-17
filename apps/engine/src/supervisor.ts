@@ -5,9 +5,9 @@ import { fileURLToPath } from "node:url";
 import { createEvent } from "#contracts";
 import type { InfaixEvent, RunRequest, WorkerLine } from "#contracts";
 import { killTree, logPath, spawnNode, ensureDir } from "#platform";
-import { createApproval, decideApproval, mirrorUsage, updateSessionStatus } from "#store";
+import { createApproval, decideApproval, markBashAfter, mirrorUsage, recordCheckpointFile, saveTodos, updateSessionStatus } from "#store";
 import type { Db } from "#store";
-import { redactSecrets } from "#security";
+import { redactSecrets, resolveWithin } from "#security";
 
 const WORKER_PATH = fileURLToPath(new URL("../../worker/src/main.ts", import.meta.url));
 
@@ -16,7 +16,13 @@ export interface SupervisorDeps {
   broadcast: (event: InfaixEvent) => void;
   revokeRoute: (token: string) => Promise<void>;
   gateUrl: string;
+  /** Run a subagent for a worker's task tool call (HF-08). */
+  runTask?: (parent: RunRequest, task: { subagent: string; prompt: string }) => Promise<{ ok: boolean; output: string }>;
+  /** Notification hook point: the agent is waiting on the user (HF-07). */
+  onApprovalRequested?: (request: RunRequest, approval: unknown) => void;
 }
+
+export type RunOutcome = { ok: boolean; text?: string; error?: string; aborted?: boolean };
 
 interface RunState {
   sessionId: string;
@@ -64,7 +70,7 @@ export function getRun(sessionId: string): RunState | undefined {
   return runs.get(sessionId);
 }
 
-export function startRun(deps: SupervisorDeps, request: RunRequest): boolean {
+export function startRun(deps: SupervisorDeps, request: RunRequest, onFinish?: (result: RunOutcome) => void): boolean {
   if (runs.has(request.sessionId)) return false;
 
   const child = spawnNode(WORKER_PATH, {
@@ -75,9 +81,10 @@ export function startRun(deps: SupervisorDeps, request: RunRequest): boolean {
   const run: RunState = { sessionId: request.sessionId, child, routeToken: request.routeToken, finished: false };
   runs.set(request.sessionId, run);
 
-  const finish = (result: { ok: boolean; text?: string; error?: string; aborted?: boolean }) => {
+  const finish = (result: RunOutcome) => {
     if (run.finished) return;
     run.finished = true;
+    onFinish?.(result);
     runs.delete(request.sessionId);
     updateSessionStatus(deps.db, request.sessionId, "idle");
     deps.broadcast(
@@ -108,7 +115,7 @@ export function startRun(deps: SupervisorDeps, request: RunRequest): boolean {
     while (newline >= 0) {
       const line = buffer.slice(0, newline).trim();
       buffer = buffer.slice(newline + 1);
-      if (line) handleLine(deps, request, line, finish);
+      if (line) handleLine(deps, request, line, finish, child);
       newline = buffer.indexOf("\n");
     }
   });
@@ -130,7 +137,8 @@ function handleLine(
   deps: SupervisorDeps,
   request: RunRequest,
   line: string,
-  finish: (result: { ok: boolean; text?: string; error?: string; aborted?: boolean }) => void,
+  finish: (result: RunOutcome) => void,
+  child: ChildProcess,
 ): void {
   let message: WorkerLine;
   try {
@@ -141,6 +149,7 @@ function handleLine(
   }
   if (message.type === "event") {
     deps.broadcast(message.event);
+    recordSideEffects(deps.db, request, message.event);
     if (message.event.type === "usage.recorded") {
       const payload = message.event.payload as Record<string, unknown>;
       mirrorUsage(deps.db, {
@@ -165,6 +174,27 @@ function handleLine(
       request: message.approval.request,
     });
     deps.broadcast(createEvent("approval.requested", approval, { sessionId: request.sessionId }));
+    deps.onApprovalRequested?.(request, approval);
+    return;
+  }
+  if (message.type === "task.request") {
+    const { id, subagent, prompt } = message;
+    const reply = (ok: boolean, output: string) => {
+      try {
+        child.stdin?.write(`${JSON.stringify({ type: "task.result", id, ok, output })}
+`);
+      } catch {
+        // worker gone
+      }
+    };
+    if (!deps.runTask) {
+      reply(false, "subagents are not available");
+      return;
+    }
+    deps.runTask(request, { subagent, prompt }).then(
+      (result) => reply(result.ok, result.output),
+      (err: unknown) => reply(false, err instanceof Error ? err.message : String(err)),
+    );
     return;
   }
   if (message.type === "done") {
@@ -173,6 +203,25 @@ function handleLine(
   }
   if (message.type === "error") {
     finish({ ok: false, error: message.message });
+  }
+}
+
+/** Engine-side bookkeeping for worker events: checkpoint rows, bash side-effect flag, todo list. */
+function recordSideEffects(db: Db, request: RunRequest, event: InfaixEvent): void {
+  const payload = (event.payload ?? {}) as Record<string, unknown>;
+  try {
+    if (event.type === "checkpoint.file") {
+      // Rewind later writes to these paths: only accept this run's checkpoint and paths inside its project.
+      if (payload.checkpointId !== request.checkpoint?.id || typeof payload.path !== "string") return;
+      resolveWithin(request.projectRoot, payload.path);
+      recordCheckpointFile(db, payload.checkpointId, payload.path, (payload.blobSha as string | null) ?? null, Boolean(payload.existed));
+    } else if (event.type === "tool.finished" && payload.name === "bash" && event.sessionId) {
+      markBashAfter(db, event.sessionId);
+    } else if (event.type === "todo.updated" && event.sessionId) {
+      saveTodos(db, event.sessionId, payload.todos);
+    }
+  } catch (err) {
+    logLine(`[supervisor] side effect for ${event.type} failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 

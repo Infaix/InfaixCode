@@ -1,10 +1,13 @@
 import readline from "node:readline";
-import { ulid } from "#contracts";
+import { createEvent, ulid } from "#contracts";
 import type { RunRequest } from "#contracts";
-import { runAgent } from "#runtime";
+import { compactHistory, runAgent, runHooks } from "#runtime";
+import type { AgentRunOptions, ExtraTool, HookConfig, HookEvent, ToolHookOutcome } from "#runtime";
+import { writeBlob } from "#store";
 
 // Worker process: one agent run, JSONL over stdio (Doc 03 §5.2). Never receives provider keys or the engine token.
 const pendingApprovals = new Map<string, (approved: boolean) => void>();
+const pendingTasks = new Map<string, (result: { ok: boolean; output: string }) => void>();
 let activeController: AbortController | undefined;
 
 function send(line: unknown): void {
@@ -30,6 +33,14 @@ rl.on("line", (line) => {
     if (resolve) {
       pendingApprovals.delete(String(message.id));
       resolve(Boolean(message.approved));
+    }
+    return;
+  }
+  if (message.type === "task.result") {
+    const resolve = pendingTasks.get(String(message.id));
+    if (resolve) {
+      pendingTasks.delete(String(message.id));
+      resolve({ ok: Boolean(message.ok), output: String(message.output ?? "") });
     }
     return;
   }
@@ -68,24 +79,96 @@ async function start(req: RunRequest): Promise<void> {
     .filter(Boolean)
     .join("\n\n");
 
-  try {
-    const result = await runAgent({
-      projectRoot: req.projectRoot,
-      sessionId: req.sessionId,
-      agentId,
-      gateUrl: req.gateUrl,
-      routeToken: req.routeToken,
-      model: req.model,
-      mode: req.mode,
-      policy: {},
-      maxTurns: req.maxTurns,
-      systemPrompt,
-      history: req.history,
-      text: req.text,
-      signal,
-      emit,
-      requestApproval,
+  const ctx = { sessionId: req.sessionId, agentId };
+  // Hooks the engine sent are already trust-filtered (HF §5.1).
+  const hooks = req.hooks as HookConfig | undefined;
+  const hook = async (event: HookEvent, payload: Record<string, unknown>) => {
+    const result = await runHooks(event, { sessionId: req.sessionId, ...payload }, hooks, { cwd: req.projectRoot, trusted: true });
+    if (result.ran.length) emit(createEvent("hook.ran", { event, blocked: result.blocked, reason: result.reason, ran: result.ran }, ctx));
+    return result;
+  };
+  const toOutcome = (result: Awaited<ReturnType<typeof hook>>): ToolHookOutcome => ({
+    blocked: result.blocked,
+    reason: result.reason,
+    input: result.input && typeof result.input === "object" ? (result.input as Record<string, unknown>) : undefined,
+    additionalContext: result.additionalContext,
+  });
+
+  const extraTools: ExtraTool[] = [];
+  if (req.subagents?.length) {
+    extraTools.push({
+      spec: {
+        type: "function",
+        function: {
+          name: "task",
+          description: `Delegate a self-contained sub-task to a subagent with its own context and budget. Returns its summary. Available: ${req.subagents
+            .map((a) => `${a.name} (${a.description})`)
+            .join("; ")}`,
+          parameters: {
+            type: "object",
+            properties: {
+              subagent: { type: "string", enum: req.subagents.map((a) => a.name) },
+              prompt: { type: "string", description: "Complete instructions; the subagent cannot see this conversation." },
+              description: { type: "string" },
+            },
+            required: ["subagent", "prompt"],
+          },
+        },
+      },
+      run: (args) =>
+        new Promise((resolve) => {
+          const id = ulid();
+          pendingTasks.set(id, resolve);
+          send({ type: "task.request", id, subagent: String(args.subagent ?? ""), prompt: String(args.prompt ?? "") });
+        }),
     });
+  }
+
+  const options: AgentRunOptions = {
+    projectRoot: req.projectRoot,
+    sessionId: req.sessionId,
+    agentId,
+    gateUrl: req.gateUrl,
+    routeToken: req.routeToken,
+    model: req.model,
+    mode: req.mode,
+    policy: req.policy ?? {},
+    maxTurns: req.maxTurns,
+    systemPrompt,
+    history: req.history,
+    text: req.text,
+    signal,
+    emit,
+    requestApproval,
+    contextLimit: req.contextLimit,
+    allowedTools: req.tools,
+    extraTools,
+    beforeMutation: req.checkpoint
+      ? (absPath) => {
+          const { id, blobDir } = req.checkpoint!;
+          const { blobSha, existed } = writeBlob(blobDir, absPath);
+          emit(createEvent("checkpoint.file", { checkpointId: id, path: absPath, blobSha, existed }, ctx));
+        }
+      : undefined,
+    preToolUse: hooks?.PreToolUse
+      ? async (call) => toOutcome(await hook("PreToolUse", { toolName: call.name, input: call.arguments }))
+      : undefined,
+    postToolUse: hooks?.PostToolUse
+      ? async (call, result) =>
+          toOutcome(await hook("PostToolUse", { toolName: call.name, input: call.arguments, ok: result.ok, output: result.output.slice(0, 8000) }))
+      : undefined,
+    preCompact: hooks?.PreCompact
+      ? async () => (await hook("PreCompact", {})).additionalContext.join("\n") || undefined
+      : undefined,
+  };
+
+  try {
+    if (req.compactOnly) {
+      const compacted = await compactHistory(options, req.compactOnly.focus);
+      send({ type: "done", result: { text: compacted.summary || "Nothing to compact." } });
+      return;
+    }
+    const result = await runAgent(options);
     send({ type: "done", result });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

@@ -22,7 +22,7 @@ export interface EventContext {
 
 /** Deltas and tool output are live-only (Doc 03 §3.2). */
 export function isLiveOnly(type: string): boolean {
-  return type.endsWith(".delta") || type === "tool.output";
+  return type.endsWith(".delta") || type === "tool.output" || type === "context.usage";
 }
 
 export function createEvent<P>(type: string, payload: P, ctx: EventContext = {}): InfaixEvent<P> {

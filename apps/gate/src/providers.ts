@@ -136,6 +136,28 @@ function echoReply(body: Record<string, unknown>): Record<string, unknown> {
     };
   }
 
+  // Test script: "tool <name> <json-args>" makes the echo model call any tool (e2e tests, no paid model).
+  const toolMatch = /^tool\s+(\w+)\s+(\{[\s\S]*\})$/i.exec(text);
+  if (toolMatch) {
+    return {
+      id: "echo",
+      object: "chat.completion",
+      model: "echo",
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: `Calling ${toolMatch[1]}…`,
+            tool_calls: [{ id: "call_tool", type: "function", function: { name: toolMatch[1], arguments: toolMatch[2] } }],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+      usage,
+    };
+  }
+
   const readMatch = /^read\s+(.+)$/i.exec(text);
   if (readMatch) {
     return {

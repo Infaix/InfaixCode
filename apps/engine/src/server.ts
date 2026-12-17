@@ -14,6 +14,7 @@ import {
   getProject,
   getSession,
   getSettings,
+  historyFromEvents,
   listApprovals,
   listEvents,
   listProjects,
@@ -25,7 +26,7 @@ import type { Db } from "#store";
 import { redactSecrets } from "#security";
 import { dataPath } from "#platform";
 import { abortRun, decideToolApproval, getRun, startRun, type SupervisorDeps } from "./supervisor.ts";
-import { loadInstructions } from "./instructions.ts";
+import { assertModeAllowed, checkpointForTurn, engineHook, handleHarnessRoute, isMode, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
 
 const VERSION = "0.1.0";
 const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
@@ -36,18 +37,6 @@ const STATIC_FILES: Record<string, { file: string; type: string }> = {
   "/app.js": { file: "app.js", type: "text/javascript; charset=utf-8" },
   "/style.css": { file: "style.css", type: "text/css; charset=utf-8" },
 };
-
-const COMMANDS = [
-  { name: "/help", description: "List commands" },
-  { name: "/new", description: "Start a new session" },
-  { name: "/sessions", description: "List sessions" },
-  { name: "/model <route>", description: "Switch model route" },
-  { name: "/mode <mode>", description: "default | accept-edits | plan | bypass" },
-  { name: "/cost", description: "Show usage for this session" },
-  { name: "/context", description: "Show model and mode" },
-  { name: "/clear", description: "Clear the screen" },
-  { name: "/exit", description: "Quit" },
-];
 
 export interface EngineState {
   db: Db;
@@ -149,18 +138,12 @@ async function gateUp(state: EngineState): Promise<boolean> {
 }
 
 function historyFor(db: Db, sessionId: string): Array<{ role: string; content: string }> {
-  const history: Array<{ role: string; content: string }> = [];
-  for (const event of listEvents(db, { sessionId, limit: 2000 })) {
-    const payload = event.payload as Record<string, unknown>;
-    if (event.type === "message.user") {
-      const text = String(payload.text ?? "");
-      if (text) history.push({ role: "user", content: text });
-    } else if (event.type === "message.assistant.final") {
-      const content = String(payload.content ?? "");
-      if (content) history.push({ role: "assistant", content });
-    }
-  }
-  return history;
+  return historyFromEvents(listEvents(db, { sessionId, limit: 100_000 }));
+}
+
+async function createRoute(state: EngineState, sessionId: string, budgetUsd?: number): Promise<string> {
+  const route = await gateAdmin<{ token: string }>(state, "/routes", { method: "POST", body: JSON.stringify({ sessionId, budgetUsd }) });
+  return route.token;
 }
 
 function serveStatic(pathname: string, res: ServerResponse): boolean {
@@ -191,7 +174,80 @@ function depsFor(state: EngineState): SupervisorDeps {
         // gate gone
       }
     },
+    onApprovalRequested: (request, approval) =>
+      void engineHook(state.broadcast, "Notification", prepareRun(request.projectRoot, getSettings(state.db)).hooks, request.sessionId, request.projectRoot, {
+        message: "InfaixCode needs your approval",
+        approval,
+      }).catch(() => undefined),
+    runTask: subagentRunner(() => depsFor(state), state.db, (sessionId, budgetUsd) => createRoute(state, sessionId, budgetUsd)),
   };
+}
+
+
+export interface TurnInput {
+  text: string;
+  mode?: unknown;
+  model?: unknown;
+  maxTurns?: unknown;
+  allowedTools?: unknown;
+}
+
+/** Start one agent turn in a session (messages + custom commands). Throws ApiError on refusal. */
+export async function startTurn(state: EngineState, sessionId: string, input: TurnInput): Promise<void> {
+  const session = getSession(state.db, sessionId);
+  if (!session) throw new ApiError(ErrorCodes.NOT_FOUND, "session not found", 404);
+  if (getRun(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+  const text = input.text.trim();
+  if (!text) throw new ApiError(ErrorCodes.BAD_REQUEST, "'text' is required");
+  const project = session.projectId ? getProject(state.db, session.projectId) : undefined;
+  const projectRoot = project?.rootPath ?? process.cwd();
+  const settings = getSettings(state.db);
+  const prepared = prepareRun(projectRoot, settings);
+  const requested = typeof input.mode === "string" ? input.mode : undefined;
+  if (requested !== undefined && !isMode(requested)) throw new ApiError(ErrorCodes.BAD_REQUEST, `unknown mode '${requested}'`);
+  const mode = requested ?? sessionMode(state.db, sessionId) ?? prepared.mode ?? settings.mode;
+  assertModeAllowed(mode);
+  const model = typeof input.model === "string" && input.model ? input.model : (prepared.model ?? settings.model);
+  const maxTurns =
+    typeof input.maxTurns === "number" ? Math.min(Math.max(Math.floor(input.maxTurns), 1), 50) : settings.maxTurns;
+  const allowedTools = Array.isArray(input.allowedTools) ? input.allowedTools.filter((t): t is string => typeof t === "string") : undefined;
+  const history = historyFor(state.db, sessionId);
+  const extraContext: string[] = [];
+  if (history.length === 0) {
+    const started = await engineHook(state.broadcast, "SessionStart", prepared.hooks, sessionId, projectRoot);
+    extraContext.push(...started.additionalContext);
+  }
+  const submit = await engineHook(state.broadcast, "UserPromptSubmit", prepared.hooks, sessionId, projectRoot, { input: text, prompt: text });
+  if (submit.blocked) throw new ApiError(ErrorCodes.BAD_REQUEST, `prompt blocked by hook: ${submit.reason ?? "no reason given"}`);
+  extraContext.push(...submit.additionalContext);
+
+  const userEvent = createEvent("message.user", { text }, { sessionId, projectId: project?.id });
+  state.broadcast(userEvent);
+  if (session.title === "New session") renameSession(state.db, sessionId, text.slice(0, 60));
+
+  const request: RunRequest = {
+    type: "run",
+    sessionId,
+    projectId: project?.id,
+    projectRoot,
+    text,
+    history,
+    model,
+    mode,
+    maxTurns,
+    gateUrl: state.gateUrl,
+    routeToken: await createRoute(state, sessionId),
+    instructions: [prepared.instructions, ...extraContext].filter(Boolean).join("\n\n"),
+    policy: prepared.policy,
+    hooks: prepared.hooks,
+    checkpoint: checkpointForTurn(state.db, sessionId, userEvent.id),
+    subagents: prepared.subagents,
+    tools: allowedTools,
+  };
+  const onFinish = () => void engineHook(state.broadcast, "Stop", prepared.hooks, sessionId, projectRoot).catch(() => undefined);
+  if (!startRun(depsFor(state), request, onFinish)) {
+    throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+  }
 }
 
 export function createHandler(state: EngineState) {
@@ -308,6 +364,40 @@ export function createHandler(state: EngineState) {
         return;
       }
 
+      const harnessCtx = {
+        db: state.db,
+        broadcast: state.broadcast,
+        readBody,
+        sendJson,
+        startTurn: (sessionId: string, input: TurnInput) => startTurn(state, sessionId, input),
+        getSettings: () => getSettings(state.db),
+        startCompaction: async (sessionId: string, focus?: string) => {
+          const session = getSession(state.db, sessionId);
+          const project = session?.projectId ? getProject(state.db, session.projectId) : undefined;
+          const projectRoot = project?.rootPath ?? process.cwd();
+          const settings = getSettings(state.db);
+          const prepared = prepareRun(projectRoot, settings);
+          const request: RunRequest = {
+            type: "run",
+            sessionId,
+            projectId: project?.id,
+            projectRoot,
+            text: "",
+            history: historyFor(state.db, sessionId),
+            model: prepared.model ?? settings.model,
+            mode: settings.mode,
+            maxTurns: 1,
+            gateUrl: state.gateUrl,
+            routeToken: await createRoute(state, sessionId),
+            instructions: prepared.instructions,
+            hooks: prepared.hooks,
+            compactOnly: { focus },
+          };
+          if (!startRun(depsFor(state), request)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+        },
+      };
+      if (await handleHarnessRoute(harnessCtx, req, res, url)) return;
+
       const sessionMatch = /^\/v1\/sessions\/([^/]+)(?:\/(messages|abort|transcript))?$/.exec(pathname);
       if (sessionMatch) {
         const sessionId = decodeURIComponent(sessionMatch[1]);
@@ -331,46 +421,14 @@ export function createHandler(state: EngineState) {
           return;
         }
         if (action === "messages" && req.method === "POST") {
-          if (getRun(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
           const body = await readBody(req);
-          const text = typeof body.text === "string" ? body.text.trim() : "";
-          if (!text) throw new ApiError(ErrorCodes.BAD_REQUEST, "'text' is required");
-          const project = session.projectId ? getProject(state.db, session.projectId) : undefined;
-          const projectRoot = project?.rootPath ?? process.cwd();
-          const settings = getSettings(state.db);
-          const modes = ["default", "accept-edits", "plan", "bypass"];
-          const mode = typeof body.mode === "string" && modes.includes(body.mode) ? (body.mode as Settings["mode"]) : settings.mode;
-          const model = typeof body.model === "string" && body.model ? body.model : settings.model;
-          const maxTurns =
-            typeof body.maxTurns === "number" ? Math.min(Math.max(Math.floor(body.maxTurns), 1), 50) : settings.maxTurns;
-          const history = historyFor(state.db, sessionId);
-
-          state.broadcast(
-            createEvent("message.user", { text }, { sessionId, projectId: project?.id }),
-          );
-          if (session.title === "New session") renameSession(state.db, sessionId, text.slice(0, 60));
-
-          const route = await gateAdmin<{ token: string }>(state, "/routes", {
-            method: "POST",
-            body: JSON.stringify({ sessionId }),
+          await startTurn(state, sessionId, {
+            text: typeof body.text === "string" ? body.text : "",
+            mode: body.mode,
+            model: body.model,
+            maxTurns: body.maxTurns,
+            allowedTools: body.allowedTools,
           });
-          const request: RunRequest = {
-            type: "run",
-            sessionId,
-            projectId: project?.id,
-            projectRoot,
-            text,
-            history,
-            model,
-            mode,
-            maxTurns,
-            gateUrl: state.gateUrl,
-            routeToken: route.token,
-            instructions: settings.instructions ? loadInstructions(projectRoot) : "",
-          };
-          if (!startRun(depsFor(state), request)) {
-            throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
-          }
           sendJson(res, 202, { sessionId, accepted: true });
           return;
         }
@@ -465,8 +523,9 @@ export function createHandler(state: EngineState) {
         const body = await readBody(req);
         const patch: Partial<Settings> = {};
         if (typeof body.model === "string" && body.model) patch.model = body.model;
-        if (typeof body.mode === "string" && ["default", "accept-edits", "plan", "bypass"].includes(body.mode)) {
-          patch.mode = body.mode as Settings["mode"];
+        if (isMode(body.mode)) {
+          assertModeAllowed(body.mode);
+          patch.mode = body.mode;
         }
         if (typeof body.maxTurns === "number") patch.maxTurns = Math.min(Math.max(Math.floor(body.maxTurns), 1), 50);
         if (typeof body.instructions === "boolean") patch.instructions = body.instructions;
@@ -484,10 +543,6 @@ export function createHandler(state: EngineState) {
           settings: getSettings(state.db),
           uptimeMs: Date.now() - state.startedAt,
         });
-        return;
-      }
-      if (pathname === "/v1/commands" && req.method === "GET") {
-        sendJson(res, 200, COMMANDS);
         return;
       }
       if (pathname === "/v1/doctor" && req.method === "GET") {

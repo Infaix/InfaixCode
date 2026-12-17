@@ -19,9 +19,20 @@ function sum(db: DatabaseSync, sql: string, ...params: Array<string | number>): 
   return Number(row?.value ?? 0);
 }
 
-export function checkBudget(db: DatabaseSync, sessionId: string, estimatedUsd: number): { allowed: true } | { allowed: false; reason: string } {
+export function checkBudget(
+  db: DatabaseSync,
+  sessionId: string,
+  estimatedUsd: number,
+  routeBudgetUsd?: number | null,
+): { allowed: true } | { allowed: false; reason: string } {
   const policy = loadPolicy();
   if (estimatedUsd > 0) {
+    // A capped route (subagent budget slice) is checked against its own session's spend first; it can only tighten.
+    if (typeof routeBudgetUsd === "number") {
+      const spent = sum(db, "SELECT SUM(cost_usd) AS value FROM usage WHERE session_id = ?", sessionId);
+      const reserved = sum(db, "SELECT SUM(est_cost) AS value FROM reservations WHERE session_id = ?", sessionId);
+      if (spent + reserved + estimatedUsd > routeBudgetUsd) return { allowed: false, reason: "route budget slice would be exceeded" };
+    }
     if (!policy.allowPaid) return { allowed: false, reason: "paid use is disabled in policy.json" };
     const today = new Date().toISOString().slice(0, 10);
     const daySpent = sum(db, "SELECT SUM(cost_usd) AS value FROM usage WHERE ts LIKE ?", `${today}%`);

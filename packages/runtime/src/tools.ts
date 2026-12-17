@@ -5,6 +5,27 @@ import { shellCommand, killTree } from "#platform";
 import { evaluateTool, resolveWithin } from "#security";
 import { createEvent } from "#contracts";
 import type { ToolCallRequest, ToolContext, ToolHost, ToolResult, ToolSpec } from "./types.ts";
+import * as lsTool from "./tools/ls.ts";
+import * as multiEditTool from "./tools/multi-edit.ts";
+import * as notebookEditTool from "./tools/notebook-edit.ts";
+import * as todoWriteTool from "./tools/todo-write.ts";
+import { webFetch, webFetchSpec } from "./tools/web.ts";
+
+const MUTATING_TOOLS = new Set(["write", "edit", "multi_edit", "notebook_edit"]);
+
+const exitPlanSpec: ToolSpec = {
+  type: "function",
+  function: {
+    name: "exit_plan",
+    description:
+      "Plan mode only: present your implementation plan to the user. If they approve, plan mode ends and you may make the changes; if not, revise the plan.",
+    parameters: {
+      type: "object",
+      properties: { plan: { type: "string", description: "The plan, as concise markdown steps." } },
+      required: ["plan"],
+    },
+  },
+};
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".infaix", "dist", "build", "target", ".venv", "venv", "__pycache__"]);
 const MAX_READ_BYTES = 256 * 1024;
@@ -71,14 +92,11 @@ const specs: ToolSpec[] = [
       },
     },
   },
-  {
-    type: "function",
-    function: {
-      name: "ls",
-      description: "List a workspace directory.",
-      parameters: { type: "object", properties: { path: { type: "string" } } },
-    },
-  },
+  lsTool.spec,
+  multiEditTool.spec,
+  notebookEditTool.spec,
+  todoWriteTool.spec,
+  webFetchSpec,
   {
     type: "function",
     function: {
@@ -142,11 +160,14 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
       fs.writeFileSync(file, next, "utf8");
       return { ok: true, output: `edited ${relative(ctx.projectRoot, file)} (${count} occurrence${count === 1 ? "" : "s"})` };
     }
-    case "ls": {
-      const dir = resolveWithin(ctx.projectRoot, asString(args.path) || ".");
-      const entries = fs.readdirSync(dir, { withFileTypes: true }).map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
-      return { ok: true, output: entries.sort().join("\n") };
-    }
+    case "ls":
+      return lsTool.run(args, ctx);
+    case "multi_edit":
+      return multiEditTool.run(args, ctx);
+    case "notebook_edit":
+      return notebookEditTool.run(args, ctx);
+    case "todo_write":
+      return todoWriteTool.run(args, { emit: (type, payload) => ctx.emit(createEvent(type, payload, { sessionId: ctx.sessionId })) });
     case "grep": {
       const pattern = new RegExp(asString(args.pattern), "i");
       const target = args.path ? resolveWithin(ctx.projectRoot, asString(args.path)) : ctx.projectRoot;
@@ -198,7 +219,7 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
 function runBash(command: string, timeoutMs: number, cwd: string, signal: AbortSignal): Promise<ToolResult> {
   return new Promise((resolve) => {
     const shell = shellCommand(command);
-    const child = spawn(shell.file, shell.args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(shell.file, shell.args, { cwd, windowsHide: true, windowsVerbatimArguments: shell.windowsVerbatimArguments, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -234,12 +255,68 @@ function runBash(command: string, timeoutMs: number, cwd: string, signal: AbortS
 
 export function createToolHost(ctx: ToolContext): ToolHost {
   const emit = (type: string, payload: unknown) => ctx.emit(createEvent(type, payload, { sessionId: ctx.sessionId }));
+  const extra = new Map((ctx.extraTools ?? []).map((tool) => [tool.spec.function.name, tool]));
+  const snapshotted = new Set<string>();
+  // Mode can change inside a run only through an approved exit_plan (HF-09).
+  let mode = ctx.mode;
+
+  async function exitPlan(call: ToolCallRequest): Promise<ToolResult> {
+    if (mode !== "plan") return { ok: false, output: "exit_plan is only available in plan mode" };
+    const plan = asString(call.arguments.plan).trim();
+    if (!plan) return { ok: false, output: "exit_plan needs a non-empty plan" };
+    emit("plan.proposed", { id: call.id, plan });
+    const approved = ctx.requestApproval ? await ctx.requestApproval({ tool: "exit_plan", reason: plan }) : false;
+    if (!approved) return { ok: false, output: "The user did not approve the plan. Stay in plan mode and revise it." };
+    mode = "default";
+    emit("mode.changed", { mode, reason: "plan approved" });
+    return { ok: true, output: "Plan approved. Plan mode is over; carry out the plan (edits still follow the default permission rules)." };
+  }
+
+  async function dispatch(call: ToolCallRequest): Promise<ToolResult> {
+    if (call.name === "bash") {
+      const timeoutMs = Math.min(Math.max(Number(call.arguments.timeoutMs ?? 120_000), 1_000), 600_000);
+      // shortcut: commands run unsandboxed in the project cwd; wrap with sandbox-runtime when available.
+      return runBash(asString(call.arguments.command), timeoutMs, ctx.projectRoot, ctx.signal ?? new AbortController().signal);
+    }
+    if (call.name === "web_fetch") {
+      return webFetch({ url: asString(call.arguments.url), maxBytes: Number(call.arguments.maxBytes) || undefined });
+    }
+    const tool = extra.get(call.name);
+    if (tool) return tool.run(call.arguments);
+    if (MUTATING_TOOLS.has(call.name) && ctx.beforeMutation) {
+      const abs = resolveWithin(ctx.projectRoot, asString(call.arguments.path));
+      if (!snapshotted.has(abs)) {
+        snapshotted.add(abs);
+        await ctx.beforeMutation(abs);
+      }
+    }
+    return execute(call, ctx);
+  }
 
   return {
-    specs,
-    async run(call: ToolCallRequest): Promise<ToolResult> {
+    specs: [...specs, ...(ctx.mode === "plan" ? [exitPlanSpec] : []), ...[...extra.values()].map((tool) => tool.spec)].filter(
+      (spec) => !ctx.allowedTools || ctx.allowedTools.includes(spec.function.name),
+    ),
+    async run(original: ToolCallRequest): Promise<ToolResult> {
+      let call = original;
+      if (ctx.allowedTools && !ctx.allowedTools.includes(call.name)) {
+        emit("tool.denied", { id: call.id, name: call.name, reason: "tool not available to this agent" });
+        return { ok: false, output: `denied: tool '${call.name}' is not available to this agent` };
+      }
+      const context: string[] = [];
+      if (ctx.preToolUse) {
+        const pre = await ctx.preToolUse(call);
+        if (pre.blocked) {
+          emit("tool.denied", { id: call.id, name: call.name, reason: `hook: ${pre.reason ?? "blocked"}` });
+          return { ok: false, output: `blocked by hook: ${pre.reason ?? "no reason given"}` };
+        }
+        if (pre.input) call = { ...call, arguments: pre.input };
+        context.push(...(pre.additionalContext ?? []));
+      }
+      if (call.name === "exit_plan") return exitPlan(call);
+      // Permission check runs on the (possibly hook-rewritten) input; hooks can never grant permission.
       const request = { tool: call.name, path: asString(call.arguments.path), command: asString(call.arguments.command) };
-      const verdict = evaluateTool(request, { mode: ctx.mode, policy: ctx.policy });
+      const verdict = evaluateTool(request, { mode, policy: ctx.policy });
       if (verdict.decision === "deny") {
         emit("tool.denied", { id: call.id, name: call.name, reason: verdict.reason });
         return { ok: false, output: `denied: ${verdict.reason}` };
@@ -254,16 +331,17 @@ export function createToolHost(ctx: ToolContext): ToolHost {
         }
         emit("tool.approved", { id: call.id, name: call.name });
       }
-      if (call.name === "bash") {
-        const timeoutMs = Math.min(Math.max(Number(call.arguments.timeoutMs ?? 120_000), 1_000), 600_000);
-        // shortcut: commands run unsandboxed in the project cwd; wrap with sandbox-runtime when available.
-        return runBash(asString(call.arguments.command), timeoutMs, ctx.projectRoot, ctx.signal ?? new AbortController().signal);
-      }
+      let result: ToolResult;
       try {
-        return execute(call, ctx);
+        result = await dispatch(call);
       } catch (err) {
-        return { ok: false, output: err instanceof Error ? err.message : String(err) };
+        result = { ok: false, output: err instanceof Error ? err.message : String(err) };
       }
+      if (ctx.postToolUse) {
+        const post = await ctx.postToolUse(call, result);
+        context.push(...(post.additionalContext ?? []));
+      }
+      return context.length ? { ...result, output: `${result.output}\n\n[hook context]\n${context.join("\n")}` } : result;
     },
   };
 }

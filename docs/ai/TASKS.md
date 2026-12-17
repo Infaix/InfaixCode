@@ -57,11 +57,11 @@ Sequence: P1-01 → P1-02 → (P1-03 ∥ P1-04) → (P1-05 ∥ P1-06 → P1-07) 
 | P1-08 | Runtime + worker | no parallel |
 | P1-09 | Security package | single, security review |
 | P1-10 | Infaix tools | after `host.ts` split by tool |
-| P1-11 | `INFAIX.md` instructions + settings hierarchy (HF-01/02) | single (settings schema) |
-| P1-12 | Extra tools: ls, multi_edit, notebook_edit, todo_write, web_fetch, web_search (HF-03) | split per tool |
-| P1-13 | Context meter + compaction (HF-04) | parallel with P1-12 |
-| P1-14 | Checkpoints + rewind (HF-05) | single (migration) |
-| P1-15 | Session continue/resume/fork (HF-06) | parallel with P1-14 |
+| P1-11 | `INFAIX.md` instructions + settings hierarchy (HF-01/02) — **done 2026-12-16** | single (settings schema) |
+| P1-12 | Extra tools: ls, multi_edit, notebook_edit, todo_write, web_fetch, web_search (HF-03) — **done 2026-12-16** (web_search hidden: no backend configured) | split per tool |
+| P1-13 | Context meter + compaction (HF-04) — **done 2026-12-16** | parallel with P1-12 |
+| P1-14 | Checkpoints + rewind (HF-05) — **done 2026-12-16** (engine + CLI; desktop/web UI not yet) | single (migration) |
+| P1-15 | Session continue/resume/fork (HF-06) — **done 2026-12-16** (engine + CLI `-c`/`-r`/`/fork`) | parallel with P1-14 |
 
 ## Phases 2–7
 
@@ -77,6 +77,19 @@ Cards for every ticket: `docs/ai/PHASES.md` (re-confirm each card at phase entry
 | 7 | P7-01 ∥ P7-02 ∥ P7-03 → P7-04; P7-05 ∥ P7-06 ∥ P7-07 ∥ P7-08; P7-09 optional | P7-04 signing keys single; P7-09 single |
 
 HF tickets (P1-11…15, P2-08…11, P3-09, P3-10, P7-08) come from `docs/HARNESS_FEATURES.md`.
+
+Pulled forward 2026-12-16/17 (status **review** = built and tested, needs Cedric's look; security-relevant ones need a fresh-session review, AGENTS.md rule 7):
+
+| ID | Status | What exists | Not done |
+|---|---|---|---|
+| P2-08 | review | Command registry: built-ins + custom `.infaix/commands` / `<home>/commands` (`$ARGUMENTS`, `$1..$9`, `@file`, permission-checked `!\`cmd\``), `/init` (deterministic INFAIX.md draft), `infaix doctor`; CLI + web palette | desktop palette (no desktop yet) |
+| P2-09 | review (security) | Modes default/accept-edits/plan; `exit_plan` tool needs user approval to leave plan mode; `PUT /sessions/{id}/mode`; **bypass refused** everywhere while no sandbox exists (guarded mode) | bypass inside sandbox (needs P0-05/sandbox-runtime) |
+| P2-10 | review | CLI: `@` path completion (git-aware), `!cmd`, `# note` → INFAIX.md, multiline, persisted history, Esc abort, Esc Esc rewind, Shift+Tab modes | image paste (no vision route yet), desktop composer |
+| P2-11 | review | `infaix -p` / `run`, `--output-format text|json|stream-json`, `--input-format stream-json`, piped stdin prompt, `--max-turns --allowed-tools --permission-mode -c --resume`, exit codes 0/1/2/3/130 | publishing `packages/client` as SDK (package doesn't exist yet) |
+| P3-09 | review (security) | Hook runner for all 8 events incl. Notification; `/hooks` | — |
+| P3-10 | review (security) | Subagent defs, `task` tool, child worker with own route token and a **gate-enforced USD cap** (`budget_usd`), subagent edits join the parent turn's checkpoint; `/agents` list + create | — |
+
+Blocked on Cedric (installs/keys/decisions): P2-01 pi-tui CLI core, P2-03/P2-04/P2-05 Tauri desktop + terminal (Rust/node-pty), P2-06 local-confirm + spend grants (security single-writer, after OD-06), P2-07 desktop models UI, P2-12 parity suite and P2-13 design system (need the desktop client); Phase 0 spikes P0-01/P0-07/Waves B–D (Ollama model, free keys, macOS/Linux machines); Phase 3+ entry (OD-04/05/08).
 
 ## How to claim a ticket
 

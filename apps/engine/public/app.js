@@ -18,6 +18,12 @@ const state = {
   source: null,
   live: null,
   running: false,
+  todos: [],
+  contextPct: null,
+  commands: [],
+  paletteOpen: false,
+  paletteFocused: -1,
+  projectRoot: "",
 };
 
 function tokenFromUrl() {
@@ -241,6 +247,179 @@ function appendToolCard(name, output, ok) {
   $("#messages").scrollTop = $("#messages").scrollHeight;
 }
 
+function renderTodos() {
+  const list = $("#todoList");
+  list.replaceChildren();
+  for (const todo of state.todos) {
+    const item = el("div", "todo-item");
+    const checkbox = el("span", "todo-checkbox");
+    if (todo.status === "completed") checkbox.textContent = "✓";
+    else if (todo.status === "in_progress") checkbox.textContent = "◐";
+    else checkbox.textContent = "[ ]";
+    item.append(checkbox);
+    item.append(el("div", "todo-content", todo.content || ""));
+    list.append(item);
+  }
+}
+
+function updateContextMeter() {
+  const meter = $("#contextMeter");
+  if (state.contextPct !== null) {
+    meter.textContent = `ctx ${Math.round(state.contextPct)}%`;
+    meter.classList.toggle("warning", state.contextPct >= 85);
+  } else {
+    meter.textContent = "ctx —";
+    meter.classList.remove("warning");
+  }
+}
+
+async function loadCommands() {
+  try {
+    const url = new URL(location.origin + "/v1/commands");
+    if (state.projectRoot) url.searchParams.set("projectRoot", state.projectRoot);
+    // The API names commands "/name"; the palette works with bare names.
+    state.commands = (await req(url.pathname + url.search)).map((cmd) => ({ ...cmd, name: cmd.name.replace(/^\//, "") }));
+  } catch {
+    state.commands = [];
+  }
+}
+
+function showCommandPalette(prefix) {
+  if (!state.commands.length) return;
+  const filtered = state.commands.filter((cmd) => cmd.name.startsWith(prefix.toLowerCase()));
+  const list = $("#commandList");
+  list.replaceChildren();
+  for (let i = 0; i < filtered.length; i++) {
+    const cmd = filtered[i];
+    const item = el("div", "command-item");
+    item.append(el("div", "command-name", `/${cmd.name}`));
+    if (cmd.argumentHint) item.append(el("div", "command-hint", cmd.argumentHint));
+    if (cmd.description) item.append(el("div", "command-desc", cmd.description));
+    item.dataset.index = i;
+    item.dataset.name = cmd.name;
+    item.onclick = () => selectCommand(cmd.name, filtered);
+    list.append(item);
+  }
+  state.paletteOpen = !!filtered.length;
+  state.paletteFocused = 0;
+  $("#commandPalette").classList.toggle("hidden", !state.paletteOpen);
+  if (state.paletteOpen) list.children[0]?.classList.add("active");
+}
+
+async function selectCommand(cmdName, filtered) {
+  const cmd = filtered.find((c) => c.name === cmdName);
+  if (!cmd || !state.current) return;
+  if (cmd.source === "builtin") {
+    if (cmdName === "compact") {
+      void handleCompact();
+    } else if (cmdName === "rewind") {
+      void handleRewind();
+    } else if (cmdName === "fork") {
+      void handleFork();
+    } else if (cmdName === "todos") {
+      $("#todoPanel").classList.toggle("hidden");
+    } else if (cmdName === "trust") {
+      $("#trustLabel").classList.toggle("hidden");
+    } else if (cmdName === "mode") {
+      $("#modeSelect").focus();
+    } else if (cmdName === "init") {
+      void handleInit();
+    }
+  } else {
+    const args = $("#input").value.slice(1 + cmdName.length).trim();
+    try {
+      await req(`/v1/sessions/${state.current.id}/command`, {
+        method: "POST",
+        body: JSON.stringify({ name: cmdName, args }),
+      });
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+  $("#input").value = "";
+  state.paletteOpen = false;
+  $("#commandPalette").classList.add("hidden");
+  $("#input").focus();
+}
+
+async function handleFork() {
+  if (!state.current) return;
+  try {
+    const session = await req(`/v1/sessions/${state.current.id}/fork`, { method: "POST", body: JSON.stringify({}) });
+    await refreshSessions();
+    await openSession(session.id);
+    toast("forked");
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function handleCompact() {
+  if (!state.current) return;
+  const focus = prompt("Compact with optional focus (press Enter for none):", "");
+  if (focus === null) return;
+  try {
+    await req(`/v1/sessions/${state.current.id}/compact`, {
+      method: "POST",
+      body: JSON.stringify({ focus: focus || undefined }),
+    });
+    toast("compacting…");
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function handleRewind() {
+  if (!state.current) return;
+  try {
+    const checkpoints = await req(`/v1/sessions/${state.current.id}/checkpoints`);
+    const list = $("#checkpointList");
+    list.replaceChildren();
+    for (const cp of checkpoints) {
+      const item = el("div", "checkpoint-item");
+      const info = el("div", "checkpoint-info");
+      info.append(el("span", null, new Date(cp.createdAt).toLocaleString()));
+      info.append(el("span", null, `${cp.files || 0} files`));
+      if (cp.bashSideEffects) info.append(el("span", null, "⚠ side effects"));
+      item.append(info);
+      const buttons = el("div", "checkpoint-buttons");
+      for (const scope of ["code", "conversation", "both"]) {
+        const btn = el("button", "small", scope);
+        btn.onclick = async () => {
+          if (!confirm(`Rewind to ${new Date(cp.createdAt).toLocaleString()}?`)) return;
+          try {
+            const result = await req(`/v1/sessions/${state.current.id}/rewind`, {
+              method: "POST",
+              body: JSON.stringify({ checkpointId: cp.id, scope }),
+            });
+            toast(result.note || `rewound: ${result.eventsRemoved} events`);
+            await openSession(state.current.id);
+            $("#rewindPanel").classList.add("hidden");
+          } catch (err) {
+            toast(err.message, true);
+          }
+        };
+        buttons.append(btn);
+      }
+      item.append(buttons);
+      list.append(item);
+    }
+    $("#rewindPanel").classList.toggle("hidden", !checkpoints.length);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function handleInit() {
+  if (!state.projectRoot) return;
+  try {
+    const result = await req("/v1/init", { method: "POST", body: JSON.stringify({ projectRoot: state.projectRoot }) });
+    toast(result.written ? "INFAIX.md created" : "INFAIX.md already exists");
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
 function renderTranscript(events) {
   $("#messages").replaceChildren();
   state.live = null;
@@ -254,6 +433,24 @@ function renderTranscript(events) {
       appendToolCard(payload.name || "tool", payload.output || "", payload.ok);
     } else if (event.type === "agent.settled" && payload.error) {
       appendMessage("assistant", `Run failed: ${payload.error}`);
+    } else if (event.type === "hook.ran") {
+      const status = payload.blocked ? `blocked — ${payload.reason || ""}` : "ran";
+      appendMessage("assistant", `hook ${payload.event}: ${status}`);
+    } else if (event.type === "context.compacted") {
+      appendMessage("assistant", `context compacted: ${payload.before || 0}→${payload.after || 0} tokens`);
+    } else if (event.type === "session.rewound") {
+      appendMessage("assistant", `rewound to checkpoint`);
+    } else if (event.type === "session.forked") {
+      appendMessage("assistant", `forked from session ${payload.fromSessionId || "..."}`);
+    } else if (event.type === "plan.proposed") {
+      const wrap = el("div", "message assistant");
+      wrap.append(el("div", "role", "plan"));
+      const body = el("div", "body");
+      body.textContent = JSON.stringify(payload.plan || {}, null, 2);
+      wrap.append(body);
+      $("#messages").append(wrap);
+    } else if (event.type === "mode.changed") {
+      appendMessage("assistant", `mode → ${payload.mode || "?"}`);
     }
   }
 }
@@ -264,6 +461,41 @@ async function openSession(id) {
   $("#sessionTitle").textContent = data.session.title || "Session";
   renderTranscript(data.events || []);
   await refreshSessions();
+  
+  // Project of this session: root for /commands and /init, id for trust.
+  state.projectId = data.session.projectId || "";
+  state.projectRoot = "";
+  if (state.projectId) {
+    try {
+      const projects = await req("/v1/projects");
+      state.projectRoot = (projects.find((p) => p.id === state.projectId) || {}).rootPath || "";
+      const trust = await req(`/v1/projects/${state.projectId}/trust`);
+      $("#trustToggle").checked = Boolean(trust.trusted);
+      $("#trustLabel").classList.remove("hidden");
+    } catch {
+      $("#trustLabel").classList.add("hidden");
+    }
+  } else {
+    $("#trustLabel").classList.add("hidden");
+  }
+
+  void loadCommands();
+
+  // Enable session-specific actions
+  $("#forkBtn").disabled = false;
+  $("#compactBtn").disabled = false;
+  $("#rewindBtn").disabled = false;
+  
+  // Load todos
+  try {
+    state.todos = await req(`/v1/sessions/${id}/todos`);
+    renderTodos();
+    $("#todoPanel").classList.toggle("hidden", !state.todos.length);
+  } catch {
+    state.todos = [];
+    $("#todoPanel").classList.add("hidden");
+  }
+  
   setStatus("idle", "idle");
 }
 
@@ -297,6 +529,28 @@ function handleEvent(event) {
     void refreshSessions();
     return;
   }
+  
+  if (event.type === "context.usage") {
+    state.contextPct = payload.pct;
+    updateContextMeter();
+    return;
+  }
+  
+  if (event.type === "todo.updated") {
+    state.todos = payload.todos || [];
+    renderTodos();
+    $("#todoPanel").classList.toggle("hidden", !state.todos.length);
+    return;
+  }
+  
+  if (event.type === "mode.changed") {
+    if (forCurrent) {
+      $("#modeSelect").value = payload.mode || "default";
+      appendMessage("assistant", `mode → ${payload.mode || "?"}`);
+    }
+    return;
+  }
+  
   if (!forCurrent) return;
 
   if (event.type === "message.user") {
@@ -336,6 +590,33 @@ function handleEvent(event) {
   }
   if (event.type === "tool.denied") {
     appendToolCard(payload.name || "tool", `denied: ${payload.reason || ""}`, false);
+    return;
+  }
+  if (event.type === "hook.ran") {
+    const status = payload.blocked ? `blocked — ${payload.reason || ""}` : "ran";
+    appendMessage("assistant", `hook ${payload.event}: ${status}`);
+    return;
+  }
+  if (event.type === "context.compacted") {
+    appendMessage("assistant", `context compacted: ${payload.before || 0}→${payload.after || 0} tokens`);
+    return;
+  }
+  if (event.type === "session.rewound") {
+    appendMessage("assistant", `rewound to checkpoint`);
+    return;
+  }
+  if (event.type === "session.forked") {
+    appendMessage("assistant", `forked from session ${payload.fromSessionId || "..."}`);
+    return;
+  }
+  if (event.type === "plan.proposed") {
+    const wrap = el("div", "message assistant");
+    wrap.append(el("div", "role", "plan"));
+    const body = el("div", "body");
+    body.textContent = JSON.stringify(payload.plan || {}, null, 2);
+    wrap.append(body);
+    $("#messages").append(wrap);
+    $("#messages").scrollTop = $("#messages").scrollHeight;
     return;
   }
   if (event.type === "approval.requested") {
@@ -411,7 +692,39 @@ function wire() {
   $("#input").addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      $("#composer").requestSubmit();
+      if (state.paletteOpen) {
+        const active = $("#commandList .command-item.active");
+        if (active) {
+          void selectCommand(active.dataset.name, state.commands);
+        }
+      } else {
+        $("#composer").requestSubmit();
+      }
+    } else if (event.key === "ArrowDown" && state.paletteOpen) {
+      event.preventDefault();
+      const items = document.querySelectorAll(".command-item");
+      state.paletteFocused = Math.min(state.paletteFocused + 1, items.length - 1);
+      items.forEach((item, i) => item.classList.toggle("active", i === state.paletteFocused));
+    } else if (event.key === "ArrowUp" && state.paletteOpen) {
+      event.preventDefault();
+      const items = document.querySelectorAll(".command-item");
+      state.paletteFocused = Math.max(state.paletteFocused - 1, 0);
+      items.forEach((item, i) => item.classList.toggle("active", i === state.paletteFocused));
+    } else if (event.key === "Escape") {
+      state.paletteOpen = false;
+      $("#commandPalette").classList.add("hidden");
+    }
+  });
+
+  $("#input").addEventListener("input", (event) => {
+    const text = event.target.value;
+    if (text.startsWith("/") && !text.includes(" ")) {
+      const prefix = text.slice(1);
+      void loadCommands();
+      showCommandPalette(prefix);
+    } else {
+      state.paletteOpen = false;
+      $("#commandPalette").classList.add("hidden");
     }
   });
 
@@ -429,8 +742,46 @@ function wire() {
     try {
       await req("/v1/settings", { method: "PUT", body: JSON.stringify({ mode: event.target.value }) });
       state.settings.mode = event.target.value;
+      if (state.current) {
+        await req(`/v1/sessions/${state.current.id}/mode`, {
+          method: "PUT",
+          body: JSON.stringify({ mode: event.target.value }),
+        });
+      }
       toast(`mode → ${event.target.value}`);
     } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("#forkBtn").onclick = () => void handleFork().catch((err) => toast(err.message, true));
+  $("#compactBtn").onclick = () => void handleCompact().catch((err) => toast(err.message, true));
+  $("#rewindBtn").onclick = () => void handleRewind().catch((err) => toast(err.message, true));
+
+  document.getElementById("todoPanel").querySelector(".close-btn").onclick = () => {
+    $("#todoPanel").classList.add("hidden");
+  };
+  document.getElementById("rewindPanel").querySelector(".close-btn").onclick = () => {
+    $("#rewindPanel").classList.add("hidden");
+  };
+
+  $("#trustToggle").addEventListener("change", async (event) => {
+    if (!state.projectId) return;
+    if (
+      event.target.checked &&
+      !confirm("Trusting runs this repo's hooks, custom commands and subagents. Trust this project?")
+    ) {
+      event.target.checked = false;
+      return;
+    }
+    try {
+      await req(`/v1/projects/${state.projectId}/trust`, {
+        method: "PUT",
+        body: JSON.stringify({ trusted: event.target.checked }),
+      });
+      toast(event.target.checked ? "trusted" : "untrusted");
+    } catch (err) {
+      event.target.checked = !event.target.checked;
       toast(err.message, true);
     }
   });

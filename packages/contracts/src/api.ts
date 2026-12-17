@@ -80,6 +80,19 @@ export interface RunRequest {
   gateUrl: string;
   routeToken: string;
   instructions: string;
+  /** Tightened tool policy from settings (HF-02). */
+  policy?: { allow?: string[]; deny?: string[] };
+  /** Trusted hook config only (HF-07); the engine strips untrusted repo hooks. */
+  hooks?: Record<string, Array<{ matcher?: string; command: string; timeoutMs?: number }>>;
+  contextLimit?: number;
+  /** Checkpoint for this turn (HF-05): worker snapshots files into blobDir before mutating. */
+  checkpoint?: { id: string; blobDir: string };
+  /** Manual /compact (HF-04): summarise history, no agent turn. */
+  compactOnly?: { focus?: string };
+  /** Subagents the main agent may delegate to via the task tool (HF-08). */
+  subagents?: Array<{ name: string; description: string }>;
+  /** Restrict the tool set (subagent child runs). */
+  tools?: string[];
 }
 
 export interface WorkerEventLine {
@@ -102,4 +115,12 @@ export interface WorkerErrorLine {
   message: string;
 }
 
-export type WorkerLine = WorkerEventLine | WorkerApprovalLine | WorkerDoneLine | WorkerErrorLine;
+/** Worker asks the engine to run a subagent as a child worker (HF-08). Engine answers with {type:"task.result", id, ok, output}. */
+export interface WorkerTaskLine {
+  type: "task.request";
+  id: string;
+  subagent: string;
+  prompt: string;
+}
+
+export type WorkerLine = WorkerEventLine | WorkerApprovalLine | WorkerDoneLine | WorkerErrorLine | WorkerTaskLine;

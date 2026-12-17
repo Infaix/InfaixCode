@@ -24,6 +24,9 @@ export interface PolicyResult {
 
 const READ_TOOLS = new Set(["read", "ls", "grep", "glob"]);
 const EDIT_TOOLS = new Set(["write", "edit", "multi_edit", "notebook_edit"]);
+// No workspace or network side effects: todo list state, read-only subagent delegation (budget enforced by the gate).
+const SAFE_TOOLS = new Set(["todo_write", "task"]);
+const NETWORK_TOOLS = new Set(["web_fetch", "web_search"]);
 
 // Hardline: always denied, in every mode, even bypass (Doc 04 §6.1).
 const HARDLINE: Array<{ re: RegExp; reason: string }> = [
@@ -56,6 +59,9 @@ export function evaluateTool(request: ToolRequest, context: PolicyContext): Poli
   if (deny.includes(request.tool)) {
     return { decision: "deny", reason: `tool '${request.tool}' is on the deny list` };
   }
+  if (SAFE_TOOLS.has(request.tool)) {
+    return { decision: "allow", reason: "no side effects" };
+  }
   if (context.mode === "plan" && !READ_TOOLS.has(request.tool)) {
     return { decision: "deny", reason: "plan mode is read-only" };
   }
@@ -76,6 +82,9 @@ export function evaluateTool(request: ToolRequest, context: PolicyContext): Poli
   }
   if (EDIT_TOOLS.has(request.tool)) {
     return { decision: "ask", reason: "file mutation needs approval" };
+  }
+  if (NETWORK_TOOLS.has(request.tool)) {
+    return { decision: "ask", reason: "network egress needs approval" };
   }
   return { decision: "ask", reason: `unknown tool '${request.tool}'` };
 }

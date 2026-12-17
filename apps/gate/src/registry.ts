@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
-import { gateDbPath, ensureDir } from "#platform";
+import { gateDbPath, ensureDir, deleteSecret } from "#platform";
 import { ulid } from "#contracts";
 import type { ProviderModel } from "./providers.ts";
 
@@ -63,6 +63,9 @@ export function openGateDb(file: string = gateDbPath()): DatabaseSync {
   db.exec("PRAGMA journal_mode=WAL");
   db.exec("PRAGMA busy_timeout=5000");
   db.exec(SCHEMA);
+  // Forward-only column add for existing gate DBs: per-route USD cap (subagent budget slices, HF-08).
+  const routeCols = db.prepare("PRAGMA table_info(route_tokens)").all() as Array<{ name: string }>;
+  if (!routeCols.some((c) => c.name === "budget_usd")) db.exec("ALTER TABLE route_tokens ADD COLUMN budget_usd REAL");
   db.prepare("DELETE FROM reservations WHERE created_at < ?").run(new Date(Date.now() - 3_600_000).toISOString());
   seedEcho(db);
   return db;
@@ -119,7 +122,6 @@ export function addProvider(
 export function deleteProvider(db: DatabaseSync, id: string): void {
   const provider = getProvider(db, id);
   if (provider?.key_ref) {
-    const { deleteSecret } = await import("#platform");
     deleteSecret(provider.key_ref);
   }
   db.prepare("DELETE FROM models WHERE provider_id = ?").run(id);
@@ -169,12 +171,19 @@ export function resolveRoute(db: DatabaseSync, model: string): RouteRow | undefi
   return rows.find((row) => row.model === model) ?? rows.find((row) => `${row.kind}/${row.model}` === model);
 }
 
-export function createRouteToken(db: DatabaseSync, sessionId: string, token: string): void {
-  db.prepare("INSERT INTO route_tokens (token, session_id, created_at) VALUES (?, ?, ?)").run(token, sessionId, new Date().toISOString());
+export function createRouteToken(db: DatabaseSync, sessionId: string, token: string, budgetUsd?: number): void {
+  db.prepare("INSERT INTO route_tokens (token, session_id, created_at, budget_usd) VALUES (?, ?, ?, ?)").run(
+    token,
+    sessionId,
+    new Date().toISOString(),
+    budgetUsd ?? null,
+  );
 }
 
-export function lookupRouteToken(db: DatabaseSync, token: string): { session_id: string } | undefined {
-  return db.prepare("SELECT session_id FROM route_tokens WHERE token = ?").get(token) as { session_id: string } | undefined;
+export function lookupRouteToken(db: DatabaseSync, token: string): { session_id: string; budget_usd: number | null } | undefined {
+  return db.prepare("SELECT session_id, budget_usd FROM route_tokens WHERE token = ?").get(token) as
+    | { session_id: string; budget_usd: number | null }
+    | undefined;
 }
 
 export function revokeRouteToken(db: DatabaseSync, token: string): void {

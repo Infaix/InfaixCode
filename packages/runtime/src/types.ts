@@ -34,6 +34,28 @@ export interface ToolContext {
   signal?: AbortSignal;
   emit: (event: InfaixEvent) => void;
   requestApproval?: (request: { tool: string; path?: string; command?: string; reason: string }) => Promise<boolean>;
+  /** Called once per file before a tool mutates it (checkpoints, HF-05). */
+  beforeMutation?: (absPath: string) => void | Promise<void>;
+  /** PreToolUse hooks (HF-07): may block or rewrite arguments; never grant permission. */
+  preToolUse?: (call: ToolCallRequest) => Promise<ToolHookOutcome>;
+  /** PostToolUse hooks (HF-07): may add context for the model. */
+  postToolUse?: (call: ToolCallRequest, result: ToolResult) => Promise<ToolHookOutcome>;
+  /** Extra tools supplied by the host process (task, web_search with a backend). */
+  extraTools?: ExtraTool[];
+  /** When set, only these tool names are offered and runnable (subagents, --allowed-tools). */
+  allowedTools?: string[];
+}
+
+export interface ToolHookOutcome {
+  blocked?: boolean;
+  reason?: string;
+  input?: Record<string, unknown>;
+  additionalContext?: string[];
+}
+
+export interface ExtraTool {
+  spec: ToolSpec;
+  run(args: Record<string, unknown>): Promise<ToolResult>;
 }
 
 export interface AgentRunOptions {
@@ -52,4 +74,14 @@ export interface AgentRunOptions {
   signal: AbortSignal;
   emit: (event: InfaixEvent) => void;
   requestApproval?: ToolContext["requestApproval"];
+  beforeMutation?: ToolContext["beforeMutation"];
+  preToolUse?: ToolContext["preToolUse"];
+  postToolUse?: ToolContext["postToolUse"];
+  extraTools?: ToolContext["extraTools"];
+  allowedTools?: ToolContext["allowedTools"];
+  /** Model context window in tokens (default 32k) and auto-compaction threshold (default 0.85), HF-04. */
+  contextLimit?: number;
+  compactThreshold?: number;
+  /** PreCompact hook: returned text is appended to the summary prompt. */
+  preCompact?: () => Promise<string | void>;
 }

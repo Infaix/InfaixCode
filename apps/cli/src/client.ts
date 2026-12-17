@@ -122,4 +122,96 @@ export class EngineClient {
       }
     }
   }
+
+  async lastSessionForProject(projectRoot: string): Promise<{ id: string } | null> {
+    const projectId = this.encodeId(projectRoot);
+    return this.api<{ id: string } | null>(`/v1/projects/${projectId}/sessions?last=1`);
+  }
+
+  async listSessionsForProject(projectRoot: string, limit = 20): Promise<Array<{ id: string; status: string; title: string }>> {
+    const projectId = this.encodeId(projectRoot);
+    return this.api<Array<{ id: string; status: string; title: string }>>(`/v1/projects/${projectId}/sessions?limit=${limit}`);
+  }
+
+  async forkSession(sessionId: string, fromEventId?: string): Promise<{ id: string }> {
+    return this.api<{ id: string }>(`/v1/sessions/${sessionId}/fork`, { method: "POST", body: { fromEventId } });
+  }
+
+  async listCheckpoints(sessionId: string): Promise<Array<{ id: string; eventId: string; createdAt: string; label?: string; bashSideEffects?: boolean; files?: string[] }>> {
+    return this.api<Array<{ id: string; eventId: string; createdAt: string; label?: string; bashSideEffects?: boolean; files?: string[] }>>(`/v1/sessions/${sessionId}/checkpoints`);
+  }
+
+  async rewind(sessionId: string, checkpointId: string, scope: "code" | "conversation" | "both"): Promise<{ restored: string[]; deleted: string[]; eventsRemoved: number; bashSideEffects?: boolean; note?: string }> {
+    return this.api<{ restored: string[]; deleted: string[]; eventsRemoved: number; bashSideEffects?: boolean; note?: string }>(`/v1/sessions/${sessionId}/rewind`, { method: "POST", body: { checkpointId, scope } });
+  }
+
+  async compact(sessionId: string, focus?: string): Promise<{ sessionId: string; accepted: boolean }> {
+    return this.api<{ sessionId: string; accepted: boolean }>(`/v1/sessions/${sessionId}/compact`, { method: "POST", body: { focus } });
+  }
+
+  async listTodos(sessionId: string): Promise<Array<{ id: string; text: string; done: boolean }>> {
+    return this.api<Array<{ id: string; text: string; done: boolean }>>(`/v1/sessions/${sessionId}/todos`);
+  }
+
+  async getTrust(projectRoot: string): Promise<{ trusted: boolean }> {
+    const projectId = this.encodeId(projectRoot);
+    return this.api<{ trusted: boolean }>(`/v1/projects/${projectId}/trust`);
+  }
+
+  async setTrust(projectRoot: string, trusted: boolean): Promise<{ trusted: boolean }> {
+    const projectId = this.encodeId(projectRoot);
+    return this.api<{ trusted: boolean }>(`/v1/projects/${projectId}/trust`, { method: "PUT", body: { trusted } });
+  }
+
+  async getCommands(projectRoot: string): Promise<Array<{ name: string; description?: string; argumentHint?: string; source: "builtin" | "project" | "user" }>> {
+    return this.api<Array<{ name: string; description?: string; argumentHint?: string; source: "builtin" | "project" | "user" }>>(`/v1/commands?projectRoot=${encodeURIComponent(projectRoot)}`);
+  }
+
+  async sendCommand(sessionId: string, name: string, args: string): Promise<{ sessionId: string; accepted: boolean; text: string }> {
+    return this.api<{ sessionId: string; accepted: boolean; text: string }>(`/v1/sessions/${sessionId}/command`, { method: "POST", body: { name, args } });
+  }
+
+  async init(projectRoot: string): Promise<{ path: string; content: string; written: boolean }> {
+    return this.api<{ path: string; content: string; written: boolean }>(`/v1/init`, { method: "POST", body: { projectRoot } });
+  }
+
+  async appendMemory(sessionId: string, line: string): Promise<{ path: string }> {
+    return this.api<{ path: string }>(`/v1/sessions/${sessionId}/memory`, { method: "POST", body: { line } });
+  }
+
+  async getHooks(projectRoot: string): Promise<{ trusted: boolean; hooks: Record<string, Array<{ matcher?: string; command: string; timeoutMs?: number }>> }> {
+    return this.api<{ trusted: boolean; hooks: Record<string, Array<{ matcher?: string; command: string; timeoutMs?: number }>> }>(`/v1/hooks?projectRoot=${encodeURIComponent(projectRoot)}`);
+  }
+
+  async getAgents(projectRoot: string): Promise<Array<{ name: string; description?: string; model?: string; tools?: string[]; scope: "project" | "user"; source: string }>> {
+    return this.api<Array<{ name: string; description?: string; model?: string; tools?: string[]; scope: "project" | "user"; source: string }>>(`/v1/agents?projectRoot=${encodeURIComponent(projectRoot)}`);
+  }
+
+  async createAgent(projectRoot: string, scope: "project" | "user", name: string, description: string, tools?: string[], model?: string, prompt?: string): Promise<{ path: string }> {
+    return this.api<{ path: string }>(`/v1/agents`, { method: "POST", body: { projectRoot, scope, name, description, tools, model, prompt } });
+  }
+
+  async setMode(sessionId: string, mode: "default" | "accept-edits" | "plan" | "bypass"): Promise<{ mode: string }> {
+    return this.api<{ mode: string }>(`/v1/sessions/${sessionId}/mode`, { method: "PUT", body: { mode } });
+  }
+
+  async abort(sessionId: string): Promise<void> {
+    await this.api<void>(`/v1/sessions/${sessionId}/abort`, { method: "POST" });
+  }
+
+  async getSettings(): Promise<{ model: string; mode: "default" | "accept-edits" | "plan" | "bypass" }> {
+    return this.api<{ model: string; mode: "default" | "accept-edits" | "plan" | "bypass" }>("/v1/settings");
+  }
+
+  async putSettings(updates: { model?: string; mode?: "default" | "accept-edits" | "plan" | "bypass" }): Promise<{ model: string; mode: "default" | "accept-edits" | "plan" | "bypass" }> {
+    return this.api<{ model: string; mode: "default" | "accept-edits" | "plan" | "bypass" }>("/v1/settings", { method: "PUT", body: updates });
+  }
+
+  async getDoctor(): Promise<Record<string, unknown>> {
+    return this.api<Record<string, unknown>>("/v1/doctor");
+  }
+
+  private encodeId(id: string): string {
+    return encodeURIComponent(id);
+  }
 }

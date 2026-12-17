@@ -1,5 +1,6 @@
 import { createEvent } from "#contracts";
 import { createToolHost } from "./tools.ts";
+import { compactMessages, contextUsage, shouldCompact } from "./compaction.ts";
 import type { AgentRunOptions, ToolCallRequest } from "./types.ts";
 
 interface ChatMessage {
@@ -124,6 +125,59 @@ async function callGate(opts: AgentRunOptions, messages: ChatMessage[], tools: u
   return turn;
 }
 
+/** Summarise older messages through the gate (metered like any request, OD-10) and replace them in place. */
+async function compactInPlace(
+  opts: AgentRunOptions,
+  messages: ChatMessage[],
+  focus?: string,
+  keepLast?: number,
+): Promise<{ summary: string; costUsd: number }> {
+  let costUsd = 0;
+  const result = await compactMessages(messages, {
+    keepLast,
+    focus,
+    preCompact: opts.preCompact,
+    summarize: async (prompt, transcript) => {
+      const turn = await callGate(opts, [{ role: "system", content: prompt }, { role: "user", content: transcript }], []);
+      costUsd += turn.usage.costUsd;
+      opts.emit(
+        createEvent(
+          "usage.recorded",
+          { ...turn.usage, purpose: "compaction" },
+          { sessionId: opts.sessionId, agentId: opts.agentId },
+        ),
+      );
+      return turn.content;
+    },
+  });
+  if (result.summary) {
+    messages.splice(0, messages.length, ...(result.messages as ChatMessage[]));
+    opts.emit(
+      createEvent(
+        "context.compacted",
+        {
+          before: result.before,
+          after: result.after,
+          summary: result.summary,
+          // Plain user/assistant turns kept verbatim, so a replayed history matches what the model saw.
+          kept: result.messages
+            .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && !m.content.startsWith("[Conversation summary]"))
+            .map((m) => ({ role: m.role, content: m.content })),
+        },
+        { sessionId: opts.sessionId, agentId: opts.agentId },
+      ),
+    );
+  }
+  return { summary: result.summary, costUsd };
+}
+
+/** Manual /compact: summarise the whole stored history except the last exchange. */
+export async function compactHistory(opts: AgentRunOptions, focus?: string): Promise<{ summary: string; costUsd: number }> {
+  const messages: ChatMessage[] = [{ role: "system", content: opts.systemPrompt }];
+  for (const item of opts.history) messages.push({ role: item.role, content: item.content });
+  return compactInPlace(opts, messages, focus, 2);
+}
+
 export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
   const host = createToolHost({
     projectRoot: opts.projectRoot,
@@ -133,6 +187,11 @@ export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
     signal: opts.signal,
     emit: opts.emit,
     requestApproval: opts.requestApproval,
+    beforeMutation: opts.beforeMutation,
+    preToolUse: opts.preToolUse,
+    postToolUse: opts.postToolUse,
+    extraTools: opts.extraTools,
+    allowedTools: opts.allowedTools,
   });
 
   const messages: ChatMessage[] = [{ role: "system", content: opts.systemPrompt }];
@@ -146,6 +205,14 @@ export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
   while (turns < opts.maxTurns) {
     if (opts.signal.aborted) throw new Error("aborted");
     turns += 1;
+    const limit = opts.contextLimit ?? 32_000;
+    let usage = contextUsage(messages, limit);
+    if (shouldCompact(usage, opts.compactThreshold ?? 0.85)) {
+      const compacted = await compactInPlace(opts, messages);
+      total.costUsd += compacted.costUsd;
+      usage = contextUsage(messages, limit);
+    }
+    opts.emit(createEvent("context.usage", usage, { sessionId: opts.sessionId, agentId: opts.agentId }));
     const turn = await callGate(opts, messages, host.specs);
 
     if (!turn.usage.estimated) {

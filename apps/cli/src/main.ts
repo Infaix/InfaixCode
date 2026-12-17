@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import process from "node:process";
+import readline from "node:readline";
 import { ensureEngine, EngineClient } from "./client.ts";
-import { runRepl, runHeadless } from "./ui.ts";
+import { runRepl } from "./ui.ts";
+import { runHeadless } from "./headless.ts";
+import { parseSessionArgs, parseHeadlessArgs } from "./args.ts";
 
 function parseFlags(args: string[]): { flags: Record<string, string | boolean>; positional: string[] } {
   const flags: Record<string, string | boolean> = {};
@@ -32,10 +35,84 @@ async function promptHidden(question: string): Promise<string> {
 }
 
 async function main(argv: string[]): Promise<number> {
-  if (argv.length === 0 || argv[0] === "chat") {
+  // Handle --help first, before starting engine
+  if (argv.length > 0 && (argv[0] === "help" || argv[0] === "--help" || argv[0] === "-h")) {
+    console.log(`InfaixCode CLI
+
+Usage:
+  infaix                       Start interactive REPL
+  infaix -c, --continue        Continue last session for this project
+  infaix -r [id], --resume [id] Resume a session (with id) or pick from list
+  infaix run "<task>"          Headless run with text output
+  infaix -p "<task>"           Headless run with text output (alternative)
+
+Headless options:
+  --output-format text|json|stream-json  Output format (default: text)
+  --input-format text|stream-json        Input format (default: text)
+  --json                                 Alias for --output-format json
+  --max-turns N                          Maximum turns
+  --allowed-tools a,b,c                  Restrict tools
+  --permission-mode MODE                 Permission mode (default|accept-edits|plan|bypass)
+  --model ROUTE                          Model route
+  --project <dir>                        Project directory
+
+  infaix sessions              Session management
+  infaix models                Model registry
+  infaix providers             Provider accounts
+  infaix approvals             Tool/spend approvals
+  infaix usage                 Usage report
+  infaix doctor                Diagnostics
+  infaix engine                Engine control
+  infaix app                   Print web app URL
+  infaix help                  This help
+  infaix version               Version`);
+    return 0;
+  }
+
+  // Check for headless mode (-p flag)
+  if (argv.length > 0 && (argv[0] === "-p" || argv[0] === "--print")) {
     const discovery = await ensureEngine();
     const client = new EngineClient(discovery);
-    await runRepl(client);
+    const result = parseHeadlessArgs(argv);
+    if ("error" in result) {
+      console.error(`infaix: ${result.error}`);
+      return 2;
+    }
+    return runHeadless(client, result);
+  }
+
+  if (argv.length === 0 || argv[0] === "chat") {
+    const sessionArgs = parseSessionArgs(argv);
+    const discovery = await ensureEngine();
+    const client = new EngineClient(discovery);
+    let sessionId: string | undefined;
+    if (sessionArgs.mode === "continue") {
+      const last = await client.lastSessionForProject(process.cwd());
+      sessionId = last?.id;
+    } else if (sessionArgs.mode === "resume") {
+      if (sessionArgs.sessionId) {
+        sessionId = sessionArgs.sessionId;
+      } else {
+        const sessions = await client.listSessionsForProject(process.cwd(), 20);
+        if (sessions.length === 0) {
+          console.log("no sessions found");
+          return 1;
+        }
+        for (let i = 0; i < sessions.length; i++) {
+          console.log(`${i + 1}: ${sessions[i].id}  ${sessions[i].status.padEnd(6)}  ${sessions[i].title}`);
+        }
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        const choice = await new Promise<string>((resolve) => rl.question("choose session (number): ", resolve));
+        rl.close();
+        const idx = parseInt(choice, 10) - 1;
+        if (idx < 0 || idx >= sessions.length) {
+          console.error("invalid choice");
+          return 1;
+        }
+        sessionId = sessions[idx].id;
+      }
+    }
+    await runRepl(client, { sessionId });
     return 0;
   }
 
@@ -47,19 +124,12 @@ async function main(argv: string[]): Promise<number> {
 
   switch (command) {
     case "run": {
-      const { flags, positional } = parseFlags(rest);
-      if (positional.length === 0) {
-        console.error("infaix run: missing prompt");
-        return 1;
+      const result = parseHeadlessArgs(rest);
+      if ("error" in result) {
+        console.error(`infaix run: ${result.error}`);
+        return 2;
       }
-      const prompt = positional.join(" ");
-      return runHeadless(client, prompt, {
-        json: Boolean(flags.json),
-        model: typeof flags.model === "string" ? flags.model : undefined,
-        mode: typeof flags.mode === "string" ? flags.mode : undefined,
-        maxTurns: typeof flags.maxTurns === "string" ? parseInt(flags.maxTurns, 10) : undefined,
-        projectRoot: typeof flags.project === "string" ? flags.project : undefined,
-      });
+      return runHeadless(client, result);
     }
     case "sessions": {
       const sub = rest[0] ?? "ls";
@@ -213,26 +283,7 @@ async function main(argv: string[]): Promise<number> {
       console.log(`${client.baseUrl}/app?token=${encodeURIComponent(discovery.token)}`);
       return 0;
     }
-    case "help":
-    case "--help":
-    case "-h": {
-      console.log(`InfaixCode CLI
 
-Usage:
-  infaix                    Start interactive REPL
-  infaix run "<task>"       Headless run (flags: --json --model --mode --max-turns --project)
-  infaix sessions           Session management
-  infaix models             Model registry
-  infaix providers          Provider accounts
-  infaix approvals          Tool/spend approvals
-  infaix usage              Usage report
-  infaix doctor             Diagnostics
-  infaix engine             Engine control
-  infaix app                Print web app URL
-  infaix help               This help
-  infaix version            Version`);
-      return 0;
-    }
     case "version": {
       console.log("0.1.0");
       return 0;
@@ -244,7 +295,7 @@ Usage:
   }
 }
 
-main(process.argv.slice(2)).catch((err) => {
+main(process.argv.slice(2)).then((code) => process.exit(code ?? 0)).catch((err) => {
   console.error(`infaix: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 });

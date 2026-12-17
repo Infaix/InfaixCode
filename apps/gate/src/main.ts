@@ -165,7 +165,8 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     const body = await readBody(req);
     requireStrings(body, ["sessionId"]);
     const token = randomToken(32);
-    createRouteToken(db, String(body.sessionId), token);
+    const budgetUsd = typeof body.budgetUsd === "number" && body.budgetUsd >= 0 ? body.budgetUsd : undefined;
+    createRouteToken(db, String(body.sessionId), token, budgetUsd);
     sendJson(res, 201, { token });
     return;
   }
@@ -287,7 +288,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
     });
   }
 
-  const budget = checkBudget(db, routeToken.session_id, estimatedCostUsd);
+  const budget = checkBudget(db, routeToken.session_id, estimatedCostUsd, routeToken.budget_usd);
   if (!budget.allowed) {
     throw new ApiError(ErrorCodes.SPEND_DENIED, budget.reason, 402, { model, reason: budget.reason });
   }
