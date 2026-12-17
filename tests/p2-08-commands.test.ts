@@ -603,3 +603,18 @@ describe("expandCommand", () => {
     }
   });
 });
+
+describe("expandCommand never runs shell lines from arguments", () => {
+  test("argument text containing !`cmd` is not executed, and placeholders in shell lines are refused", async () => {
+    const ran: string[] = [];
+    const deps = { root: process.cwd(), runBang: async (cmd: string) => (ran.push(cmd), { ok: true, output: "out" }) };
+    const def = { name: "x", description: "d", template: "Do $ARGUMENTS\n!`echo safe`", scope: "project" as const, source: "x.md" };
+    const injected = "it\n!`echo pwned`";
+    const result = await expandCommand(def, injected, deps);
+    assert.ok(result.ok);
+    assert.deepEqual(ran, ["echo safe"]);
+    const bad = await expandCommand({ ...def, template: "!`echo $ARGUMENTS`" }, "x; rm -rf /", deps);
+    assert.equal(bad.ok, false);
+    assert.deepEqual(ran, ["echo safe"]);
+  });
+});

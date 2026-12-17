@@ -339,11 +339,14 @@ export async function expandCommand(
   args: string,
   deps: { root: string; runBang: (cmd: string) => Promise<{ ok: boolean; output: string }> },
 ): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
-  // Step 1: expand arguments
-  let text = expandArguments(def.template, args);
-
-  // Step 2: find and execute bang commands
+  // Shell lines come only from the command file itself, never from argument text: find them in the raw
+  // template, refuse placeholders inside them, and substitute arguments after they have run.
+  let text = def.template;
   const bangCmds = findBangCommands(text);
+  const withPlaceholder = bangCmds.find((cmd) => /\$(ARGUMENTS|[1-9])/.test(cmd));
+  if (withPlaceholder) {
+    return { ok: false, error: `shell line \`${withPlaceholder}\` may not use $ARGUMENTS or $1..$9` };
+  }
   const bangOutputs: string[] = [];
 
   for (const cmd of bangCmds) {
@@ -359,7 +362,8 @@ export async function expandCommand(
     text = replaceBangOutputs(text, bangOutputs);
   }
 
-  // Step 3: expand file references
+  // Arguments are plain text now: any !`...` they contain is never executed.
+  text = expandArguments(text, args);
   text = expandFileRefs(text, deps.root);
 
   return { ok: true, text };
