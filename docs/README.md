@@ -34,6 +34,7 @@ Location: `../InfaixCode-Architecture-v2/InfaixCode-docs/` (will move to `docs/a
 
 | File | Purpose |
 |---|---|
+| [ai/HANDOFF.md](ai/HANDOFF.md) | **Start here (agents):** first 10 minutes, plan-vs-reality (OD-17…22), traps, definition of done, next work per phase |
 | [ai/STATE.md](ai/STATE.md) | Current status, awaiting-approval list, session log. **Update at the end of every session** |
 | [ai/TASKS.md](ai/TASKS.md) | Ticket board with status, owner, dependencies, spike cards ready to run |
 | [ai/PHASES.md](ai/PHASES.md) | Every step from today to a ready harness: Phase 0 remainder, Phase 1–7 task cards, Wave A findings, "harness ready" definition |

@@ -4,25 +4,29 @@ Cedric's own AI coding harness, designed from the OpenCode and DeepSeek Harness 
 
 **What it becomes:** your own Claude Code–style coding agent under the InfaixCode name. It covers `INFAIX.md` instructions, slash and custom commands, hooks, checkpoints/rewind, plan mode, subagents, MCP and headless JSON output. On top of that it adds a free-first multi-provider spend gate, desktop + CLI on one live session, parallel agents in worktrees, domain profiles, and long-term memory. It is built from DeepSeek Harness patterns, Hermes memory/skills ideas and the Qwen Code subagent format; the Pi SDK is a replaceable loop library. Nothing is copied from Claude Code. Feature spec: [`docs/HARNESS_FEATURES.md`](docs/HARNESS_FEATURES.md).
 
-**Status (2026-12-16):** architecture v2 complete; Phase 0 audit and validation plan written; **no code yet**. Next step is Phase 0 spikes, after Cedric approves `docs/ai/STATE.md` §"Awaiting approval".
+**Status (2026-12-17):** architecture v2 complete; Phase 0 partly validated; **working code** — engine, gate, worker, CLI and web app with the Phase 1 harness features and most Phase 2 CLI features (457 tests, Windows). Built ahead of the Phase 0 exit with recorded deviations (OD-17…OD-22). Run it: `npm run infaix` (REPL) or `npm run infaix -- -p "<task>"`; test: `npm test`.
 
 ## Start here
 
 | You are… | Read |
 |---|---|
-| An AI agent | [`AGENTS.md`](AGENTS.md) → [`docs/ai/STATE.md`](docs/ai/STATE.md) → [`docs/ai/TASKS.md`](docs/ai/TASKS.md) |
+| An AI agent | [`AGENTS.md`](AGENTS.md) → [`docs/ai/HANDOFF.md`](docs/ai/HANDOFF.md) → [`docs/ai/STATE.md`](docs/ai/STATE.md) → [`docs/ai/TASKS.md`](docs/ai/TASKS.md) |
 | Cedric / a reviewer | [`docs/README.md`](docs/README.md) (document index) and [`docs/OPEN_DECISIONS.md`](docs/OPEN_DECISIONS.md) |
 | Looking for the design | [`InfaixCode-Architecture-v2/InfaixCode-docs/`](InfaixCode-Architecture-v2/InfaixCode-docs/README.md) (moves to `docs/architecture/` once OD-02 is approved) |
 
 ## Layout today
 
 ```text
-AGENTS.md  CLAUDE.md  README.md  .gitignore  .gitattributes
-docs/                      audit, plan, Phase 0 validation, decisions, dependencies
-docs/ai/                   state, task board, working decisions, conventions, agent prompts
-docs/spikes/               result notes per Phase 0 spike (template inside)
+AGENTS.md  CLAUDE.md  README.md  package.json (imports aliases, npm scripts; no dependencies)
+apps/engine/      HTTP API + SSE, supervisor, settings, commands, hooks wiring; public/ = web app
+apps/gate/        spend gate (only holder of provider keys), own SQLite DB
+apps/worker/      one process per agent run (JSONL over stdio)
+apps/cli/         infaix CLI: REPL, headless -p, engine client
+packages/         contracts, platform, security, store (+ migrations), runtime (agent loop, tools, compaction, hooks)
+tests/            node:test suites incl. tests/e2e-harness.test.ts (real processes)
+docs/             audit, plan, decisions, HARNESS_FEATURES, CLIENTS_SPEC; docs/ai/ = agent working files
+docs/spikes/      Phase 0 result notes          spikes/  throwaway Phase 0 experiments
 InfaixCode-Architecture-v2/InfaixCode-docs/   eight architecture documents (authoritative)
-spikes/                    (created by the first spike) throwaway Phase 0 experiments
 ```
 
-Target monorepo layout after P1-01: see `docs/REPO_AUDIT.md` §8.2.
+Planned monorepo layout (pnpm workspace, P1-01): `docs/REPO_AUDIT.md` §8.2 — not adopted yet (OD-18).

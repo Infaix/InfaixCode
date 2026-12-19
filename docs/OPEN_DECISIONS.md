@@ -115,3 +115,39 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Decision (Cedric, 2026-12-16):** InfaixCode ships both a desktop app and a CLI with feature parity. `docs/CLIENTS_SPEC.md` adopted (layouts, views, keybindings, parity matrix); new tickets P2-12 (parity suite) and P2-13 (design system).
 - **Follow-up:** fold into Doc 01 §8–9 and Doc 03 §9–10 at M0-06.
 - **Status:** decided.
+
+### OD-17 — Phase 1–3 code was built before the Phase 0 exit
+- **Issue:** the plan gates Phase 1 on M0-06 (Phase 0 exit). On 2026-12-16/17, at Cedric's request to "continue the code", P1-01…P1-15, P2-08…P2-11, P3-09 and P3-10 were built while P0-01, P0-07 and Waves B–D are still open. Spike results may now contradict code that already exists.
+- **Options:** (a) keep the code; run the remaining spikes as validation of it and change the code where a spike disagrees; (b) freeze feature work until Phase 0 exits, then reconcile; (c) treat the code as a prototype and rebuild per plan.
+- **Recommendation:** (a) — the code has 457 passing tests incl. real-process e2e; record each spike-vs-code conflict as its own OD at M0-06.
+- **Blocks:** M0-06 wording; whether new feature tickets may start before Phase 0 exits. **Status:** open — Cedric decides.
+
+### OD-18 — Build tooling and package boundaries differ from P1-01
+- **Issue:** P1-01 specifies a pnpm workspace, turbo, `tsconfig` strict, dependency-cruiser, lint and 3-OS CI. The code uses one root `package.json` with `imports` aliases (`#contracts`, `#platform`, `#store`, `#security`, `#runtime`, `#gate`), runs TypeScript through Node's type stripping and has zero npm dependencies. There is **no typecheck, lint, depcruise or CI**, so types are never checked. Boundary drift found: the CLI imports `#platform`; the worker imports `#store` (`writeBlob`); the typed client lives in `apps/cli/src/client.ts`, not `packages/client`.
+- **Options:** (a) do P1-01 as planned (needs pnpm + dev deps: TypeScript, dependency-cruiser, a linter) and fix the type errors it will surface; (b) keep zero-dep, add only `typescript` as a dev dependency for `tsc --noEmit` plus a small script enforcing import direction; (c) keep as is.
+- **Recommendation:** (b) now (smallest change that makes types and boundaries checked), (a) when packaging (Phase 7) needs workspaces. Either way, add CI.
+- **Blocks:** reliable refactoring; AGENTS.md §4 "CI-equivalent checks". **Status:** open — needs Cedric (installs).
+
+### OD-19 — Agent runtime is an own loop, not the Pi SDK
+- **Issue:** ADR-002 (POC-gated, P0-01 not run) and P1-08 specify the Pi SDK behind an `AgentRuntime` interface with a fake-runtime contract suite. The code has its own OpenAI-Chat-compatible loop (`packages/runtime/src/loop.ts`) calling the gate, i.e. close to the optional P7-09 contingency; there is no `AgentRuntime` interface and no contract suite.
+- **Options:** (a) keep the own loop and formally adopt P7-09 as the v1 runtime; (b) run P0-01 and switch to Pi behind an `AgentRuntime` interface; (c) introduce the `AgentRuntime` interface now with the own loop as the first implementation, decide Pi after P0-01.
+- **Recommendation:** (c) — the interface costs little and keeps ADR-002 open honestly.
+- **Blocks:** P1-08 acceptance, ADR-002, P0-01 scope. **Status:** open.
+
+### OD-20 — Schemas are hand-written validators, not Zod 4
+- **Issue:** CONVENTIONS and Doc 03 say Zod 4 in `packages/contracts`; the code validates by hand (settings, subagent/command frontmatter, API bodies) because no dependencies are installed.
+- **Options:** (a) adopt Zod 4 together with OD-18; (b) keep hand-written validation and amend CONVENTIONS.
+- **Recommendation:** decide together with OD-18; until then keep validating at every trust boundary by hand.
+- **Blocks:** P1-02 acceptance (generated client/OpenAPI). **Status:** open.
+
+### OD-21 — No sandbox: bash runs unsandboxed after approval; bypass disabled
+- **Issue:** P1-09 expects sandbox-runtime or a defined guarded mode (Doc 04). No sandbox exists; `bash` runs in the project directory after a per-call approval (or automatically in `accept-edits` only for file edits, never for bash). HF-09 allows `bypass` only inside the sandbox, so the engine refuses `bypass` everywhere (`sandboxAvailable()` returns false in `apps/engine/src/harness.ts`).
+- **Options:** (a) run P0-05 (Windows) / P0-03 (macOS/Linux) and wire sandbox-runtime; (b) define "guarded mode" formally in Doc 04 as the v1 posture (approval per shell call, hardline blocklist, worktree containment for file tools) and keep bypass off.
+- **Recommendation:** (b) for now, written into Doc 04 at M0-06; (a) before bypass is ever enabled.
+- **Blocks:** HF-09 bypass, P1-09 acceptance. **Status:** open.
+
+### OD-22 — Provider keys are stored in a file, not the OS keyring
+- **Issue:** AGENTS.md rule 4 and Doc 04 say provider keys are read only by the gate, from the OS keyring. `packages/platform/src/secrets.ts` stores them in `<data>/secrets.json` with mode 0600, which is advisory on Windows (any process running as the user can read it). Only the gate reads it (gate-only holds), but at-rest protection is weaker than specified. P0-06 verified `@napi-rs/keyring@2.1.2` works on Windows.
+- **Options:** (a) switch to `@napi-rs/keyring` (exact pin, OD-13) with the file as an explicit, warned fallback for headless Linux; (b) keep the file and amend Doc 04.
+- **Recommendation:** (a), together with the OD-18 dependency decision; security-reviewed (prompt C) as a credentials change.
+- **Blocks:** Doc 04 compliance for P1-06; any real provider key use. **Status:** open.

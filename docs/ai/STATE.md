@@ -4,39 +4,46 @@ Last updated: 2026-12-17 · by: Claude (wave 2: P2-08…P2-11 + gaps)
 
 ## Snapshot
 
+New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first 10 minutes, plan-vs-reality, traps, next work per phase).
+
 - Architecture v2: complete, 8 docs, agreed by Cedric (formal "Accepted" marking pending OD-01).
-- Phase 0 audit + plan: complete (`docs/REPO_AUDIT.md`, `IMPLEMENTATION_PLAN.md`, `PHASE_0_VALIDATION.md`, `DEPENDENCY_REGISTER.md`, `OPEN_DECISIONS.md`).
-- AI handoff files: complete (this folder, `AGENTS.md`, `CLAUDE.md`, `README.md`, `.gitignore`, `.gitattributes`).
-- Product plan: complete — `docs/HARNESS_FEATURES.md` (OD-15), `docs/CLIENTS_SPEC.md` (OD-16), `docs/ai/PHASES.md` (every step to "harness ready").
-- Code (`apps/`, `packages/`): **IMPLEMENTED** — core engine, gate, worker, CLI, web app; Phase 1 HF features P1-11…P1-15 done; P3-09 hooks and P3-10 subagents pulled forward (review). 318/318 tests incl. real-process e2e.
-- Spikes: Wave A run on Windows — P0-06 review, P0-14 done, P0-16 done (partial), P0-08 partial. Results in `docs/spikes/`, findings F-1…F-6 in PHASES.md. Not yet run: P0-01, P0-07, Waves B–D.
-- Git: all work above committed on `main` (2026-12-16, at Cedric's request). **Implementation changes staged but not yet committed**. No remote.
-- Machine: Windows 11, Node 24.19.0, npm 11.17.0, git 2.54.0, Ollama present (no tool-calling model pulled). **Missing**: pnpm, Rust/MSVC build tools.
-- Subagents: the configured default subagent model 404s — always pass `model` explicitly when spawning agents.
+- Plan: `docs/ai/PHASES.md` (every step to "harness ready"), `docs/HARNESS_FEATURES.md` (HF-01…16), `docs/CLIENTS_SPEC.md`.
+- Code: engine, gate, worker, CLI, web app. Built: P1-01…P1-15 (reduced form, see OD-17…OD-22), P2-08…P2-11, P3-09, P3-10 (these six in `review`). `npm test` → 457 pass, 0 fail, incl. real-process e2e (Windows 11, Node 24.19.0).
+- Plan deviations (open, Cedric decides): OD-17 built before Phase 0 exit · OD-18 no pnpm/tsconfig/typecheck/lint/depcruise/CI, zero deps · OD-19 own agent loop instead of Pi SDK · OD-20 no Zod · OD-21 no sandbox, bypass disabled · OD-22 provider keys in a 0600 file, not the keyring.
+- Spikes: Wave A on Windows — P0-06 review, P0-14 done, P0-16 partial, P0-08 partial. Not run: P0-01, P0-07, Waves B–D, cross-OS.
+- Git: `main` has docs, spikes and the P1-01…P1-10 slice (`0f0f69e`). Branch **`P1-11-P3-10-harness-features`** has the HF build and two security fixes on top of `main` (`git log --oneline main..P1-11-P3-10-harness-features`), **not merged**. No remote.
+- Machine: Windows 11, Node 24.19.0, npm 11.17.0, git 2.54.0, Ollama present (no tool-calling model pulled). **Missing**: pnpm, Rust/MSVC build tools. No `node_modules` in the repo.
+- Subagents: `sonnet`/`opus`/`fable`/default subagent models 404 in this environment (env overrides); pass `model: "haiku"` explicitly and verify every Haiku result yourself.
 
-## Awaiting Cedric's approval (agents must not act on these as decided)
+## Awaiting Cedric (agents must not act on these as decided)
 
-1. Move architecture docs to `docs/architecture/` (OD-02).
-2. Mark Doc 1 "Accepted (v2)" (OD-01).
-3. The recommended decisions OD-03…OD-10, OD-13, OD-14 — until approved they are only **working assumptions** (`WORKING_DECISIONS.md`).
-4. Toolchain for Phase 0: `ollama pull` one small tool-calling model (e.g. `qwen3:4b`), pnpm via corepack, Rust + MSVC build tools.
+1. Merge `P1-11-P3-10-harness-features` into `main`.
+2. OD-17…OD-22 (plan deviations above).
+3. OD-01 (Doc 1 "Accepted"), OD-02 (move docs to `docs/architecture/`), and the recommended OD-03…OD-10, OD-13, OD-14 (working assumptions until approved, `WORKING_DECISIONS.md`).
+4. Installs (M0-04): Ollama tool-calling model (e.g. `qwen3:4b`), pnpm via corepack, Rust + MSVC build tools. Free provider keys via env vars for P0-07.
+5. Phase 3 entry decisions: OD-04, OD-05, OD-08.
 
-## Recommended next steps (in order) — follow PHASES.md "Phase 0 — finish validation"
+## Recommended next steps (in order)
 
-1. Cedric: §Awaiting items, and the 2-minute real-terminal check for P0-08 (step 0.2).
-2. Step 0.3 P0-01 (Pi worker) and 0.4 P0-07 (provider probes) — need the Ollama model / free keys.
-3. Steps 0.5–0.7: Waves B, C, cross-OS reruns.
-4. Step 0.8 M0-06 single-writer doc fold-in (incl. HF/CLIENTS specs, DEPENDENCY_REGISTER versions); 0.9 doc move.
-5. Phase 1 starts at P1-01 (see PHASES.md §Phase 1 and `AGENT_PROMPTS.md` prompt B).
+1. Cedric: items 1–2 above, then 4.
+2. Agents, no approval needed: the list in `docs/ai/HANDOFF.md` §6.1 (security reviews of P2-09/P3-09/P3-10; checkpoint retention; session delete; rewind vs todos; Doc 04 test IDs; P0-09 spike).
+3. After installs/keys: Phase 0 steps 0.3–0.9 in `PHASES.md` (P0-01, P0-07, Waves B–C, cross-OS, M0-06 incl. OD-17…OD-22, doc move).
+4. Then Phase 2 open tickets (P2-01…P2-07, P2-12, P2-13) per `HANDOFF.md` §6.2.
 
 ## Blockers / risks to keep in view
 
-- Pi SDK churns weekly (R-01): exact-pin and contract-test.
-- Windows sandbox is alpha (R-02): decided by P0-05.
-- Spend leakage via runtime retries/compaction (R-03): P0-15.
-- Windows process-tree cleanup mechanism undecided (OD-11).
+- Types are never checked (OD-18): a type error only shows when the code path runs.
+- Pi SDK churns weekly (R-01) — only relevant if OD-19 moves to Pi.
+- Windows sandbox is alpha (R-02): decided by P0-05; until then bypass stays off (OD-21).
+- Spend leakage via runtime retries/compaction (R-03): P0-15; compaction already goes through the gate.
+- Windows process-tree cleanup mechanism undecided (OD-11); code uses `taskkill /T /F`.
 
 ## Session log (newest first, append only)
+
+### 2026-12-17 — handoff for the next agent (Claude)
+- Did: wrote `docs/ai/HANDOFF.md` (start-here: first 10 minutes, plan-vs-reality, traps, definition of done, next work per phase); recorded plan deviations OD-17…OD-22 in `docs/OPEN_DECISIONS.md`; added follow-up tickets FU-01…FU-06 to TASKS; made P1-01…P1-10 status honest ("built in reduced form"); fixed stale statements in AGENTS.md ("no code"), README.md, CONVENTIONS.md (Zod, type stripping, next OD), AGENT_PROMPTS.md (prompt B no longer asks for build/lint/depcruise; new starter prompt E), docs/README.md, PHASES.md (pointer to HANDOFF).
+- Evidence: every file path cited in the edited docs exists; HANDOFF §4.3 isolated-engine recipe run as written (exit 0, engine killed); `npm test` → 457 pass, 0 fail (12 s).
+- Not committed (no request this time). Next: Cedric reviews, commits, merges; then HANDOFF §6.
 
 ### 2026-12-17 — wave 2: P2-08…P2-11, gap closure (Claude Opus + Haiku workers)
 - Built: custom commands + `/init` (`apps/engine/src/commands.ts`, `init.ts`); modes + `exit_plan` + bypass guarded (`harness.ts` assertModeAllowed, `tools.ts`); CLI input UX (`apps/cli/src/input.ts`, `ui.ts`); headless (`apps/cli/src/headless.ts`, `args.ts`); web app: fork/compact/rewind panel, todos, ctx meter, trust toggle, slash palette (`apps/engine/public/*`); routes in `harness.ts`: /v1/commands, /v1/sessions/{id}/command|mode|memory, /v1/init, /v1/hooks, /v1/agents.

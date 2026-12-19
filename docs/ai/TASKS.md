@@ -41,9 +41,9 @@ Parallel-safe: each spike writes only to its own `spikes/P0-NN-*/` and `docs/spi
 Ready now without approvals: P0-06 (Windows), P0-14, P0-16, P0-08 — they need only Node 24 and git (spike dependency installs happen inside the spike folder only).
 Note: P0-14 and any git command need the safe.directory fix, or run the spike in a temp repo outside this folder (recommended).
 
-## M1 (Phase 1) — starts only after Phase 0 exit (M0-06)
+## M1 (Phase 1) — planned to start after Phase 0 exit (M0-06); built early, see OD-17
 
-Sequence: P1-01 → P1-02 → (P1-03 ∥ P1-04) → (P1-05 ∥ P1-06 → P1-07) → P1-08 → P1-09 → P1-10. All **done 2026-12-16** (vertical slice implemented). Cards: IMPLEMENTATION_PLAN §5.
+Sequence: P1-01 → P1-02 → (P1-03 ∥ P1-04) → (P1-05 ∥ P1-06 → P1-07) → P1-08 → P1-09 → P1-10. All **built 2026-12-16 in reduced form** (vertical slice works end to end; 457 tests). Not met as carded: P1-01 tooling/CI (OD-18), P1-02 Zod + generated client (OD-20), P1-08 Pi runtime + contract suite (OD-19), P1-09 sandbox (OD-21), P1-07 real-provider fixtures (P0-07). Built before the Phase 0 exit (OD-17). Cards: IMPLEMENTATION_PLAN §5.
 
 | ID | Task | Writer rule |
 |---|---|---|
@@ -88,6 +88,17 @@ Pulled forward 2026-12-16/17 (status **review** = built and tested, needs Cedric
 | P2-11 | review | `infaix -p` / `run`, `--output-format text|json|stream-json`, `--input-format stream-json`, piped stdin prompt, `--max-turns --allowed-tools --permission-mode -c --resume`, exit codes 0/1/2/3/130 | publishing `packages/client` as SDK (package doesn't exist yet) |
 | P3-09 | review (security) | Hook runner for all 8 events incl. Notification; `/hooks` | — |
 | P3-10 | review (security) | Subagent defs, `task` tool, child worker with own route token and a **gate-enforced USD cap** (`budget_usd`), subagent edits join the parent turn's checkpoint; `/agents` list + create | — |
+
+## Follow-ups ready now (no approval needed) — details in `docs/ai/HANDOFF.md` §6.1
+
+| ID | Task | Status | Writer / review |
+|---|---|---|---|
+| FU-01 | Independent security reviews of P2-09, P3-09, P3-10 → `docs/ai/reviews/<ID>-review.md` (prompt C, one fresh session each) | ready | reviewer ≠ author |
+| FU-02 | HF-05 retention: call `pruneCheckpoints()` at engine start (30 days) and on session delete; test | ready | single (store) |
+| FU-03 | `DELETE /v1/sessions/{id}` (events, checkpoints + blob GC, todos; refuse while running) + CLI + web button; e2e | ready | after FU-02 |
+| FU-04 | Conversation rewind also restores the todo list (last `todo.updated` before the checkpoint); test | ready | single (store) |
+| FU-05 | Name security tests with Doc 04 IDs (S-01…S-12, P-01…P-05); list missing ones as a gap table | ready | test files only |
+| FU-06 | P0-09 two-clients spike, Node only, scoped to what the real engine does not already prove | ready | spike folder only |
 
 Blocked on Cedric (installs/keys/decisions): P2-01 pi-tui CLI core, P2-03/P2-04/P2-05 Tauri desktop + terminal (Rust/node-pty), P2-06 local-confirm + spend grants (security single-writer, after OD-06), P2-07 desktop models UI, P2-12 parity suite and P2-13 design system (need the desktop client); Phase 0 spikes P0-01/P0-07/Waves B–D (Ollama model, free keys, macOS/Linux machines); Phase 3+ entry (OD-04/05/08).
 

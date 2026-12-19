@@ -5,6 +5,8 @@ Sources: Doc 06 (ticket IDs, unchanged), `docs/IMPLEMENTATION_PLAN.md` (full car
 
 **How to use:** pick a ticket whose dependencies are `done` in `docs/ai/TASKS.md`, read its card here, read the spec sections it cites, and use prompt B (or A for spikes) from `AGENT_PROMPTS.md`. Cards after Phase 2 are written now so work can be planned, but **re-confirm each card at phase entry**: Phase 0 evidence may change details. Never change a ticket ID.
 
+**Current code vs these cards (2026-12-17):** Phases 1 and parts of 2–3 are already built, in a reduced form that differs from several cards (tooling, runtime, schemas, sandbox, key storage, sequencing — OD-17…OD-22). Before starting any card, read `docs/ai/HANDOFF.md` §3 and §6: it says which cards are built, which deviate, and what is ready now.
+
 Card fields: **Goal · Files · Needs · Spec · Do · Tests · Accept · Lane**. "Lane" says whether it can run in parallel and whether it is a single-writer or security-review ticket.
 
 ---
