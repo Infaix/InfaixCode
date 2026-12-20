@@ -7,17 +7,20 @@
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
+    <a class="skip-link" href="#input">Skip to composer</a>
+
     <div id="tokenGate" class="gate hidden">
       <form id="tokenForm" class="gate-card">
-        <h1>InfaixCode</h1>
+        <p class="gate-title">InfaixCode</p>
         <p>Paste the engine token printed by <code>infaix app</code>.</p>
+        <label for="tokenInput">Engine token</label>
         <input id="tokenInput" type="password" autocomplete="off" placeholder="engine token" />
         <button type="submit">Connect</button>
       </form>
     </div>
 
     <header class="topbar">
-      <div class="brand">InfaixCode <span class="tag">local</span></div>
+      <h1 class="brand">InfaixCode</h1>
       <div class="top-controls">
         <label>Model <select id="modelSelect"></select></label>
         <label>Mode
@@ -32,114 +35,138 @@
           <input id="trustToggle" type="checkbox" />
           <span>Trust</span>
         </label>
-        <span id="contextMeter" class="context-meter">ctx —</span>
+        <span id="contextMeter" class="context-meter">ctx n/a</span>
         <span id="engineStatus" class="status idle">idle</span>
       </div>
     </header>
 
     <main class="layout">
-      <aside class="sidebar">
+      <aside class="sidebar" aria-label="Sessions">
         <div class="sidebar-head">
-          <span>Sessions</span>
-          <button id="newSession" class="small">New</button>
+          <h2>Sessions</h2>
+          <button id="newSession" class="small" type="button">New</button>
         </div>
-        <div id="sessionList" class="session-list"></div>
+        <div id="sessionList" class="session-list">
+          <p class="empty-state muted">Loading sessions.</p>
+        </div>
         <div class="sidebar-foot">
-          <button id="doctorBtn" class="ghost small">Doctor</button>
+          <button id="doctorBtn" class="ghost small" type="button">Doctor</button>
           <a class="ghost small" href="/app">App</a>
         </div>
       </aside>
 
-      <section class="chat">
+      <section class="chat" aria-label="Conversation">
         <div class="chat-head">
           <h2 id="sessionTitle">No session</h2>
           <div class="chat-actions">
-            <button id="forkBtn" class="ghost small" disabled title="Fork to new session">Fork</button>
-            <button id="compactBtn" class="ghost small" disabled title="Compact transcript">Compact</button>
-            <button id="rewindBtn" class="ghost small" disabled title="View checkpoints">Rewind</button>
-            <button id="abortBtn" class="ghost small" disabled>Stop</button>
+            <button id="forkBtn" class="ghost small" type="button" disabled title="Fork to new session">Fork</button>
+            <button id="compactBtn" class="ghost small" type="button" disabled title="Compact transcript">Compact</button>
+            <button id="rewindBtn" class="ghost small" type="button" disabled title="View checkpoints">Rewind</button>
+            <button id="abortBtn" class="ghost small" type="button" disabled>Stop</button>
           </div>
         </div>
         <div id="todoPanel" class="todo-panel hidden">
           <div class="todo-head">
             <span>Todos</span>
-            <button class="close-btn" aria-label="Close">×</button>
+            <button class="close-btn" type="button" aria-label="Close todos">×</button>
           </div>
           <div id="todoList" class="todo-list"></div>
         </div>
         <div id="rewindPanel" class="rewind-panel hidden">
           <div class="rewind-head">
             <span>Checkpoints</span>
-            <button class="close-btn" aria-label="Close">×</button>
+            <button class="close-btn" type="button" aria-label="Close checkpoints">×</button>
           </div>
           <div id="checkpointList" class="checkpoint-list"></div>
         </div>
-        <div id="commandPalette" class="command-palette hidden">
+        <div id="commandPalette" class="command-palette hidden" role="listbox" aria-label="Slash commands">
           <div class="command-list" id="commandList"></div>
         </div>
-        <div id="messages" class="messages"></div>
-        <div id="approvalBanner" class="banner hidden"></div>
+        <div id="messages" class="messages">
+          <p class="empty-state muted">No messages yet.</p>
+        </div>
+        <button id="approvalBanner" class="banner hidden" type="button"></button>
         <form id="composer" class="composer">
-          <textarea id="input" rows="3" placeholder="Ask InfaixCode to change your code…  (Enter to send, Shift+Enter for newline)"></textarea>
+          <label class="sr-only" for="input">Message</label>
+          <textarea id="input" rows="3" placeholder="Ask InfaixCode to change your code. Enter to send, Shift+Enter for newline"></textarea>
           <button id="sendBtn" type="submit">Send</button>
         </form>
       </section>
 
-      <aside class="panel">
-        <nav class="tabs">
-          <button data-tab="approvals" class="active">Approvals</button>
-          <button data-tab="models">Models</button>
-          <button data-tab="providers">Providers</button>
-          <button data-tab="usage">Usage</button>
-          <button data-tab="doctor">Doctor</button>
+      <aside class="panel" aria-label="Code and tools">
+        <section class="code-pane-wrap" aria-labelledby="codePaneTitle">
+          <div class="code-pane-head">
+            <h2 id="codePaneTitle">Code</h2>
+          </div>
+          <pre id="codePane" class="code-pane is-empty">No file output yet.</pre>
+        </section>
+
+        <nav class="tabs" aria-label="Tool panels">
+          <button type="button" data-tab="approvals" class="active">Approvals</button>
+          <button type="button" data-tab="models">Models</button>
+          <button type="button" data-tab="providers">Providers</button>
+          <button type="button" data-tab="usage">Usage</button>
+          <button type="button" data-tab="doctor">Doctor</button>
         </nav>
 
         <div class="tab-body" data-panel="approvals">
-          <div id="approvalsList" class="list"></div>
+          <div id="approvalsList" class="list">
+            <p class="empty-state muted">Loading approvals.</p>
+          </div>
         </div>
 
         <div class="tab-body hidden" data-panel="models">
           <div class="row">
-            <button id="syncModels" class="small">Sync models</button>
+            <button id="syncModels" class="small" type="button">Sync models</button>
             <span id="modelHint" class="muted"></span>
           </div>
-          <div id="modelsList" class="list"></div>
+          <div id="modelsList" class="list">
+            <p class="empty-state muted">Loading models.</p>
+          </div>
         </div>
 
         <div class="tab-body hidden" data-panel="providers">
-          <form id="providerForm" class="stack">
-            <label>Kind
-              <select id="providerKind">
-                <option value="ollama">ollama</option>
-                <option value="openrouter">openrouter</option>
-                <option value="deepseek">deepseek</option>
-                <option value="nvidia">nvidia</option>
-                <option value="openai">openai</option>
-                <option value="openai-compatible">openai-compatible</option>
-                <option value="echo">echo</option>
-              </select>
-            </label>
-            <label>Name <input id="providerName" placeholder="optional" /></label>
-            <label>Base URL <input id="providerBaseUrl" placeholder="optional for known kinds" /></label>
-            <label>API key <input id="providerKey" type="password" autocomplete="off" placeholder="stored by the gate" /></label>
-            <button type="submit" class="small">Add provider</button>
-          </form>
-          <div id="providersList" class="list"></div>
+          <div id="providersList" class="provider-cards">
+            <p class="empty-state muted">Loading providers.</p>
+          </div>
+          <details id="otherProvider" class="other-provider">
+            <summary>Other provider</summary>
+            <form id="providerForm" class="stack">
+              <label>Kind
+                <select id="providerKind">
+                  <option value="openai">openai</option>
+                  <option value="deepseek">deepseek</option>
+                  <option value="openai-compatible">openai-compatible</option>
+                  <option value="openrouter">openrouter</option>
+                  <option value="nvidia">nvidia</option>
+                  <option value="experiential">experiential</option>
+                  <option value="ollama">ollama</option>
+                  <option value="echo">echo</option>
+                </select>
+              </label>
+              <label>Name <input id="providerName" placeholder="optional" /></label>
+              <label>Base URL <input id="providerBaseUrl" placeholder="optional for known kinds" /></label>
+              <label>API key <input id="providerKey" type="password" autocomplete="off" placeholder="stored by the gate" /></label>
+              <button type="submit" class="small">Add provider</button>
+            </form>
+          </details>
         </div>
 
         <div class="tab-body hidden" data-panel="usage">
-          <div id="usageSummary" class="usage-summary"></div>
+          <div id="usageSummary" class="usage-summary">Loading usage.</div>
           <div id="usageList" class="list"></div>
         </div>
 
         <div class="tab-body hidden" data-panel="doctor">
-          <button id="runDoctor" class="small">Run doctor</button>
-          <div id="doctorList" class="list"></div>
+          <button id="runDoctor" class="small" type="button">Run doctor</button>
+          <div id="doctorList" class="list">
+            <p class="empty-state muted">Run doctor to check this machine.</p>
+          </div>
         </div>
       </aside>
     </main>
 
-    <div id="toast" class="toast hidden"></div>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
     <script src="/app.js"></script>
   </body>
 </html>

@@ -491,6 +491,20 @@ export function createHandler(state: EngineState) {
         return;
       }
 
+      if (pathname === "/v1/providers/catalog" && req.method === "GET") {
+        sendJson(res, 200, await gateAdmin(state, "/catalog"));
+        return;
+      }
+      const providerKeyMatch = /^\/v1\/providers\/([^/]+)\/key$/.exec(pathname);
+      if (providerKeyMatch && req.method === "PUT") {
+        const body = await readBody(req);
+        const result = await gateAdmin(state, `/providers/${encodeURIComponent(providerKeyMatch[1])}/key`, {
+          method: "PUT",
+          body: JSON.stringify(body),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
       if (pathname === "/v1/providers" && req.method === "GET") {
         sendJson(res, 200, await gateAdmin(state, "/providers"));
         return;

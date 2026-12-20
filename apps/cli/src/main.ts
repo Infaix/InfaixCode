@@ -58,7 +58,7 @@ Headless options:
 
   infaix sessions              Session management
   infaix models                Model registry
-  infaix providers             Provider accounts
+  infaix providers             Provider accounts (ls|add <kind>|set-key <kind>|test <id>|rm <id>)
   infaix approvals             Tool/spend approvals
   infaix usage                 Usage report
   infaix doctor                Diagnostics
@@ -198,6 +198,26 @@ Headless options:
         console.log(result.syncError ? `added ${kind}; sync failed: ${result.syncError}` : `added ${kind} (${result.synced ?? 0} models)`);
         return 0;
       }
+      if (sub === "set-key" && rest[1]) {
+        const kind = rest[1];
+        let apiKey = process.env.INFAIX_PROVIDER_KEY;
+        if (!apiKey) apiKey = await promptHidden(`API key for ${kind}: `);
+        if (!apiKey?.trim()) {
+          console.error("API key is required");
+          return 1;
+        }
+        const result = await client.api<{
+          test?: { ok?: boolean; detail?: string };
+          synced?: number;
+        }>(`/v1/providers/${encodeURIComponent(kind)}/key`, {
+          method: "PUT",
+          body: { apiKey },
+        });
+        const test = result.test ?? {};
+        console.log(`${kind}: ${test.ok ? "ok" : "fail"} · ${result.synced ?? 0} models`);
+        if (test.detail) console.log(test.detail);
+        return 0;
+      }
       if (sub === "test" && rest[1]) {
         const result = await client.api<Record<string, unknown>>(`/v1/models/sync`, {
           method: "POST",
@@ -211,7 +231,7 @@ Headless options:
         console.log("removed");
         return 0;
       }
-      console.error("usage: infaix providers [ls|add <kind>|test <id>|rm <id>]");
+      console.error("usage: infaix providers [ls|add <kind>|set-key <kind>|test <id>|rm <id>]");
       return 1;
     }
     case "approvals": {

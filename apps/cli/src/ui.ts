@@ -8,11 +8,77 @@ import type { EngineClient } from "./client.ts";
 import { classifyInput, continueLine, mentionCandidates, trimHistory } from "./input.ts";
 import { infaixHome, ensureDir, shellCommand } from "#platform";
 
-const cyan = (text: string) => `\x1b[36m${text}\x1b[0m`;
-const dim = (text: string) => `\x1b[2m${text}\x1b[0m`;
-const amber = (text: string) => `\x1b[33m${text}\x1b[0m`;
-const red = (text: string) => `\x1b[31m${text}\x1b[0m`;
-const green = (text: string) => `\x1b[32m${text}\x1b[0m`;
+function paint(code: string, text: string): string {
+  return process.stdout.isTTY ? `\x1b[${code}m${text}\x1b[0m` : text;
+}
+
+const cyan = (text: string) => paint("36", text);
+const dim = (text: string) => paint("2", text);
+const amber = (text: string) => paint("33", text);
+const red = (text: string) => paint("31", text);
+const green = (text: string) => paint("32", text);
+
+/** Runtime emits used/limit (0-1+). Values already above 1.5 are treated as percent. */
+export function ctxPctFromUsage(pct: unknown): number | undefined {
+  if (typeof pct !== "number" || !Number.isFinite(pct) || pct < 0) return undefined;
+  const n = pct <= 1.5 ? pct * 100 : pct;
+  return Math.round(n);
+}
+
+export function formatStatusLine(opts: { model: string; mode: string; ctxPct?: number | null }): string {
+  const parts = [opts.model, opts.mode];
+  if (typeof opts.ctxPct === "number" && Number.isFinite(opts.ctxPct)) {
+    parts.push(`ctx ${Math.round(opts.ctxPct)}%`);
+  }
+  return parts.join(" · ");
+}
+
+export function formatBanner(opts: {
+  cwd: string;
+  sessionId: string;
+  model: string;
+  mode: string;
+}): string {
+  return [
+    "InfaixCode",
+    `cwd      ${opts.cwd}`,
+    `session  ${opts.sessionId}`,
+    `model    ${opts.model}`,
+    `mode     ${opts.mode}`,
+  ].join("\n");
+}
+
+export function briefToolArgs(args: unknown, max = 120): string {
+  if (args == null || args === "") return "";
+  if (typeof args === "string") return shortPlain(args, max);
+  if (typeof args === "object") {
+    const row = args as Record<string, unknown>;
+    const pick = row.path ?? row.command ?? row.file ?? row.query ?? row.pattern ?? row.url;
+    if (typeof pick === "string" && pick) return shortPlain(pick, max);
+  }
+  return shortPlain(typeof args === "string" ? args : JSON.stringify(args ?? ""), max);
+}
+
+export function formatToolRequested(name: unknown, args: unknown): string {
+  const label = String(name ?? "tool");
+  const brief = briefToolArgs(args);
+  return brief ? `  ${label}  ${brief}` : `  ${label}`;
+}
+
+export function formatToolFinished(ok: boolean, name: unknown, output: unknown, max = 400): string {
+  const label = String(name ?? "tool");
+  const body = shortPlain(typeof output === "string" ? output : JSON.stringify(output ?? ""), max);
+  return body ? `  ${ok ? "ok" : "fail"}  ${label}  ${body}` : `  ${ok ? "ok" : "fail"}  ${label}`;
+}
+
+export function formatApprovalDetail(tool: unknown, target: unknown, reason: unknown): string {
+  const bits = [String(tool ?? "tool"), String(target ?? "").trim(), String(reason ?? "").trim()].filter(Boolean);
+  return bits.join(", ");
+}
+
+function shortPlain(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
 
 const HELP = [
   "/help               this list",
@@ -52,7 +118,7 @@ function payloadOf(event: InfaixEvent): Record<string, unknown> {
 
 function short(text: unknown, max = 700): string {
   const value = typeof text === "string" ? text : JSON.stringify(text ?? "");
-  return value.length > max ? `${value.slice(0, max)}…` : value;
+  return shortPlain(value, max);
 }
 
 function renderTranscript(events: InfaixEvent[]): void {
@@ -63,14 +129,27 @@ function renderTranscript(events: InfaixEvent[]): void {
     } else if (event.type === "message.assistant.final") {
       const content = String(payload.content ?? "");
       if (content) console.log(`\n${green("infaix")} ${short(content, 4000)}`);
+    } else if (event.type === "tool.requested") {
+      console.log(dim(formatToolRequested(payload.name, payload.arguments)));
     } else if (event.type === "tool.finished") {
-      console.log(dim(`[tool ${payload.ok ? "ok" : "fail"}] ${payload.name} ${short(payload.output, 200)}`));
+      console.log(dim(formatToolFinished(Boolean(payload.ok), payload.name, payload.output, 200)));
     } else if (event.type === "tool.denied") {
-      console.log(dim(`[tool denied] ${payload.name}: ${payload.reason}`));
+      console.log(dim(`  denied  ${payload.name}: ${payload.reason}`));
     } else if (event.type === "agent.settled" && payload.error) {
       console.log(red(`run failed: ${payload.error}`));
     }
   }
+}
+
+function printBanner(sessionId: string, model: string, mode: string): void {
+  console.log(
+    formatBanner({
+      cwd: process.cwd(),
+      sessionId,
+      model,
+      mode,
+    }),
+  );
 }
 
 export async function runRepl(client: EngineClient, opts?: { sessionId?: string }): Promise<void> {
@@ -91,13 +170,14 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
   let settleWait: (() => void) | null = null;
   let lastEventId: string | undefined;
   let closed = false;
+  let lastCtxPct: number | undefined;
+  let skipNextPrompt = false;
 
   const transcript = await client.api<{ events: InfaixEvent[] }>(`/v1/sessions/${current.id}/transcript`);
   lastEventId = transcript.events.at(-1)?.id;
 
-  console.log(`\n${cyan("InfaixCode")} ${dim("0.1.0")}  ${dim(client.baseUrl)}`);
-  console.log(`${dim("session")} ${current.id}  ${dim("model")} ${settings.model}  ${dim("mode")} ${settings.mode}`);
-  console.log(dim("Type /help. Enter sends; Shift+Enter is not available in this prompt."));
+  console.log("");
+  printBanner(current.id, settings.model, settings.mode);
   if (transcript.events.length > 0) renderTranscript(transcript.events);
 
   const controller = new AbortController();
@@ -189,8 +269,14 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
     });
   }
 
+  const printStatus = () => {
+    if (!process.stdout.isTTY) return;
+    console.log(dim(formatStatusLine({ model: settings.model, mode: settings.mode, ctxPct: lastCtxPct })));
+  };
+
   const prompt = () => {
     if (closed) return;
+    printStatus();
     rl.setPrompt(running ? dim("… ") : "› ");
     rl.prompt();
   };
@@ -200,44 +286,46 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
     const payload = payloadOf(event);
     switch (event.type) {
       case "message.assistant.delta":
-        sawDelta = true;
+        if (!sawDelta) {
+          process.stdout.write(`\n${green("infaix")} `);
+          sawDelta = true;
+        }
         process.stdout.write(String(payload.text ?? ""));
         break;
       case "message.assistant.final": {
         const content = String(payload.content ?? "");
         if (sawDelta) process.stdout.write("\n");
-        else if (content) console.log(content);
+        else if (content) console.log(`\n${green("infaix")} ${content}`);
         sawDelta = false;
         break;
       }
       case "tool.requested": {
-        console.log(dim(`\n[tool] ${payload.name} ${short(payload.arguments, 200)}`));
+        console.log(dim(formatToolRequested(payload.name, payload.arguments)));
         break;
       }
       case "tool.finished":
-        console.log(dim(`[tool ${payload.ok ? "ok" : "fail"}] ${payload.name} ${short(payload.output, 400)}`));
+        console.log(dim(formatToolFinished(Boolean(payload.ok), payload.name, payload.output)));
         break;
       case "tool.denied":
-        console.log(dim(`[tool denied] ${payload.name}: ${payload.reason}`));
+        console.log(dim(`  denied  ${payload.name}: ${payload.reason}`));
         break;
       case "approval.requested": {
         pending.set(String(payload.id), payload);
         const request = (payload.request ?? {}) as Record<string, unknown>;
         const target = request.path ?? request.command ?? "";
         console.log(amber(`\n! approval needed: ${payload.id}`));
-        console.log(amber(`  ${request.tool ?? "tool"} ${target} — ${request.reason ?? ""}`));
+        console.log(amber(`  ${formatApprovalDetail(request.tool, target, request.reason)}`));
         console.log(amber(`  type: approve ${payload.id}  (or deny ${payload.id})`));
         break;
       }
       case "approval.decided":
         pending.delete(String(payload.id));
-        console.log(dim(`[approval ${payload.approved ? "granted" : "denied"}] ${payload.id}`));
+        console.log(dim(`  approval ${payload.approved ? "granted" : "denied"}  ${payload.id}`));
         break;
       case "context.usage": {
         const usage = payload as { used?: number; limit?: number; pct?: number };
-        if (usage.pct !== undefined) {
-          process.stdout.write(`\r${dim(`ctx ${usage.pct}%`)}`);
-        }
+        const next = ctxPctFromUsage(usage.pct);
+        if (next !== undefined) lastCtxPct = next;
         break;
       }
       case "context.compacted":
@@ -265,10 +353,11 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
         running = false;
         if (payload.error) console.log(red(`\nrun failed: ${payload.error}`));
         else if (payload.aborted) console.log(amber("\naborted"));
-        else console.log(dim(`\n— done · ${settings.model}`));
+        else console.log("");
         settleWait?.();
         settleWait = null;
         prompt();
+        skipNextPrompt = true;
         break;
       }
       default:
@@ -335,8 +424,8 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
         const session = await client.api<Session>(`/v1/sessions/${rest[0]}`);
         const data = await client.api<{ events: InfaixEvent[] }>(`/v1/sessions/${session.id}/transcript`);
         current = session;
-        process.stdout.write("\x1b[2J\x1b[H");
-        console.log(`${dim("session")} ${current.id}  ${dim("model")} ${settings.model}  ${dim("mode")} ${settings.mode}`);
+        if (process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[H");
+        printBanner(current.id, settings.model, settings.mode);
         renderTranscript(data.events);
         return true;
       }
@@ -457,8 +546,8 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
         current = sessions[idx];
         const data = await client.api<{ events: InfaixEvent[] }>(`/v1/sessions/${current.id}/transcript`);
         lastEventId = data.events.at(-1)?.id;
-        process.stdout.write("\x1b[2J\x1b[H");
-        console.log(`${dim("session")} ${current.id}  ${dim("model")} ${settings.model}  ${dim("mode")} ${settings.mode}`);
+        if (process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[H");
+        printBanner(current.id, settings.model, settings.mode);
         renderTranscript(data.events);
         return true;
       }
@@ -475,10 +564,10 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
         if (rest[0] === "on" || rest[0] === "off") {
           const trusted = rest[0] === "on";
           await client.setTrust(projectRoot, trusted);
-          console.log(amber(`⚠ workspace trust: ${trusted ? "enabled — repo hooks and subagents can run" : "disabled"}`));
+          console.log(amber(`workspace trust: ${trusted ? "enabled, repo hooks and subagents can run" : "disabled"}`));
         } else {
           const trust = await client.getTrust(projectRoot);
-          if (trust.trusted) console.log(amber("⚠ workspace trust: enabled — repo hooks and subagents can run"));
+          if (trust.trusted) console.log(amber("workspace trust: enabled, repo hooks and subagents can run"));
           else console.log(dim("workspace trust: disabled"));
         }
         return true;
@@ -605,7 +694,7 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
         return true;
       }
       case "/clear":
-        process.stdout.write("\x1b[2J\x1b[H");
+        if (process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[H");
         return true;
       case "/exit":
       case "/quit":
@@ -716,6 +805,8 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
       return;
     }
 
+    console.log(`\n${cyan("you")} ${classification.text}`);
+
     // Prepend last command output if available
     let promptText = classification.text;
     if (lastOutput) {
@@ -740,7 +831,13 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
     queue = queue
       .then(() => handle(line.trim()))
       .catch((err) => console.log(red(err instanceof Error ? err.message : String(err))))
-      .then(() => prompt());
+      .then(() => {
+        if (skipNextPrompt) {
+          skipNextPrompt = false;
+          return;
+        }
+        prompt();
+      });
   });
 
   // Shift+Tab to cycle through modes

@@ -1,4 +1,5 @@
 import { ApiError, ErrorCodes } from "#contracts";
+import { redactSecrets } from "#security";
 
 export interface ProviderModel {
   model: string;
@@ -21,6 +22,7 @@ export const DEFAULT_BASE_URLS: Record<string, string> = {
   openrouter: "https://openrouter.ai/api/v1",
   deepseek: "https://api.deepseek.com/v1",
   nvidia: "https://integrate.api.nvidia.com/v1",
+  experiential: "https://api.experientiallabs.ai/v1",
   openai: "https://api.openai.com/v1",
   "openai-compatible": "",
 };
@@ -40,10 +42,68 @@ export function isLocalProvider(kind: string, baseUrl: string): boolean {
   return kind === "echo" || (LOCAL_KINDS.has(kind) && isLoopback(baseUrl));
 }
 
+function trimBase(url: string): string {
+  return url.replace(/\/$/, "");
+}
+
+function baseUrlFor(kind: string, account: AccountContext): string {
+  return trimBase(account.baseUrl || DEFAULT_BASE_URLS[kind] || "");
+}
+
+function bearerHeaders(apiKey?: string): Record<string, string> {
+  return apiKey ? { authorization: `Bearer ${apiKey}` } : {};
+}
+
+function asModelList(data: Record<string, unknown>): Array<Record<string, unknown>> {
+  const raw = data.data ?? data.models ?? [];
+  return Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
+}
+
+function modelId(model: Record<string, unknown>): string {
+  if (typeof model.id === "string" && model.id) return model.id;
+  if (typeof model.name === "string" && model.name) return model.name;
+  return "";
+}
+
+function finitePrice(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function classifiedPrices(priceIn: number | null, priceOut: number | null): Pick<ProviderModel, "priceIn" | "priceOut" | "free" | "classification"> {
+  const known = priceIn !== null && priceOut !== null;
+  const free = known && priceIn === 0 && priceOut === 0;
+  return {
+    priceIn: known ? priceIn : null,
+    priceOut: known ? priceOut : null,
+    free,
+    classification: free ? "verified_free" : "unclassified",
+  };
+}
+
+/** Experiential (and similar) price shapes: OpenRouter-style, input/output, or price_in/price_out. */
+function parseListedPrices(model: Record<string, unknown>): Pick<ProviderModel, "priceIn" | "priceOut" | "free" | "classification"> {
+  const pricing = (model.pricing ?? {}) as Record<string, unknown>;
+  const pairs: Array<[unknown, unknown]> = [
+    [pricing.prompt, pricing.completion],
+    [pricing.input, pricing.output],
+    [model.price_in, model.price_out],
+  ];
+  for (const [inRaw, outRaw] of pairs) {
+    const priceIn = finitePrice(inRaw);
+    const priceOut = finitePrice(outRaw);
+    if (priceIn !== null && priceOut !== null) return classifiedPrices(priceIn, priceOut);
+  }
+  return { priceIn: null, priceOut: null, free: false, classification: "unclassified" };
+}
+
 async function getJson(url: string, headers: Record<string, string>): Promise<Record<string, unknown>> {
   const response = await fetch(url, { headers });
   if (!response.ok) {
-    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `${url} returned ${response.status}`, 502);
+    const text = await response.text().catch(() => "");
+    const suffix = text ? `: ${text.slice(0, 400)}` : "";
+    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `${url} returned ${response.status}${suffix}`, 502);
   }
   return (await response.json()) as Record<string, unknown>;
 }
@@ -69,35 +129,56 @@ export async function listModels(kind: string, account: AccountContext): Promise
       }));
   }
   if (kind === "openrouter") {
-    const data = await getJson(`${account.baseUrl.replace(/\/$/, "")}/models`, {});
-    const models = (data.data ?? []) as Array<Record<string, unknown>>;
-    return models
+    const data = await getJson(`${baseUrlFor("openrouter", account)}/models`, bearerHeaders(account.apiKey));
+    return asModelList(data)
       .filter((model) => typeof model.id === "string")
       .map((model) => {
-        const pricing = (model.pricing ?? {}) as Record<string, string>;
-        const priceIn = Number(pricing.prompt ?? NaN);
-        const priceOut = Number(pricing.completion ?? NaN);
-        const known = Number.isFinite(priceIn) && Number.isFinite(priceOut);
-        const free = known && priceIn === 0 && priceOut === 0;
+        const pricing = (model.pricing ?? {}) as Record<string, unknown>;
+        const priceIn = finitePrice(pricing.prompt);
+        const priceOut = finitePrice(pricing.completion);
+        const prices = classifiedPrices(priceIn, priceOut);
         return {
           model: model.id as string,
-          priceIn: known ? priceIn : null,
-          priceOut: known ? priceOut : null,
-          free,
-          classification: free ? "verified_free" : "unclassified",
+          ...prices,
           local: false,
         };
       });
   }
+  if (kind === "nvidia") {
+    if (!account.apiKey) {
+      throw new ApiError(ErrorCodes.PROVIDER_ERROR, "NVIDIA API key required", 401);
+    }
+    const data = await getJson(`${baseUrlFor("nvidia", account)}/models`, bearerHeaders(account.apiKey));
+    return asModelList(data)
+      .map((model) => modelId(model))
+      .filter(Boolean)
+      .map((model) => ({
+        model,
+        priceIn: null,
+        priceOut: null,
+        free: false,
+        classification: "unclassified",
+        local: false,
+      }));
+  }
+  if (kind === "experiential") {
+    if (!account.apiKey) {
+      throw new ApiError(ErrorCodes.PROVIDER_ERROR, "Experiential Labs API key required", 401);
+    }
+    const data = await getJson(`${baseUrlFor("experiential", account)}/models`, bearerHeaders(account.apiKey));
+    const rows: ProviderModel[] = [];
+    for (const model of asModelList(data)) {
+      const id = modelId(model);
+      if (!id) continue;
+      rows.push({ model: id, ...parseListedPrices(model), local: false });
+    }
+    return rows;
+  }
   if (account.baseUrl) {
     try {
-      const data = await getJson(
-        `${account.baseUrl.replace(/\/$/, "")}/models`,
-        account.apiKey ? { authorization: `Bearer ${account.apiKey}` } : {},
-      );
-      const models = (data.data ?? data.models ?? []) as Array<Record<string, unknown>>;
-      return models
-        .map((model) => (typeof model.id === "string" ? model.id : typeof model.name === "string" ? model.name : ""))
+      const data = await getJson(`${trimBase(account.baseUrl)}/models`, bearerHeaders(account.apiKey));
+      return asModelList(data)
+        .map((model) => modelId(model))
         .filter(Boolean)
         .map((model) => ({
           model,
@@ -112,6 +193,69 @@ export async function listModels(kind: string, account: AccountContext): Promise
     }
   }
   return [];
+}
+
+export interface AccountTest {
+  ok: boolean;
+  kind: string;
+  modelCount: number;
+  models: string[];
+  detail: string;
+}
+
+function safeDetail(text: string, apiKey?: string): string {
+  let out = redactSecrets(text);
+  if (apiKey) out = out.split(apiKey).join("[REDACTED]");
+  return out;
+}
+
+function accountOk(kind: string, models: ProviderModel[], detail: string, apiKey?: string): AccountTest {
+  return {
+    ok: true,
+    kind,
+    modelCount: models.length,
+    models: models.map((row) => row.model).slice(0, 12),
+    detail: safeDetail(detail, apiKey),
+  };
+}
+
+function accountFail(kind: string, err: unknown, apiKey?: string): AccountTest {
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    ok: false,
+    kind,
+    modelCount: 0,
+    models: [],
+    detail: safeDetail(message, apiKey),
+  };
+}
+
+export async function testAccount(kind: string, account: AccountContext): Promise<AccountTest> {
+  try {
+    if (kind === "echo") {
+      return { ok: true, kind, modelCount: 1, models: ["echo"], detail: "echo ready" };
+    }
+
+    if (kind === "openrouter" && account.apiKey) {
+      let keyOk = false;
+      try {
+        await getJson(`${baseUrlFor("openrouter", account)}/key`, bearerHeaders(account.apiKey));
+        keyOk = true;
+      } catch {
+        keyOk = false;
+      }
+      const models = await listModels(kind, account);
+      const detail = keyOk
+        ? `OpenRouter key ok, ${models.length} models`
+        : `OpenRouter listed ${models.length} models`;
+      return accountOk(kind, models, detail, account.apiKey);
+    }
+
+    const models = await listModels(kind, account);
+    return accountOk(kind, models, `${kind} ok, ${models.length} models`, account.apiKey);
+  } catch (err) {
+    return accountFail(kind, err, account.apiKey);
+  }
 }
 
 export interface ChatResult {

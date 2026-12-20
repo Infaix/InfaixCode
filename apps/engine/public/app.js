@@ -24,7 +24,44 @@ const state = {
   paletteOpen: false,
   paletteFocused: -1,
   projectRoot: "",
+  providerNotes: {},
 };
+
+const CODE_PANE_TOOLS = new Set(["write", "edit", "multi_edit", "read", "bash", "ls"]);
+
+function clearEmptyState(container) {
+  container.querySelector(".empty-state")?.remove();
+}
+
+function setEmptyState(container, text) {
+  container.replaceChildren(el("p", "empty-state muted", text));
+}
+
+function resetCodePane() {
+  const pane = $("#codePane");
+  if (!pane) return;
+  pane.textContent = "No file output yet.";
+  pane.classList.add("is-empty");
+  pane.classList.remove("is-fail");
+}
+
+function showCodePane(name, output, ok) {
+  if (!CODE_PANE_TOOLS.has(name)) return;
+  const pane = $("#codePane");
+  if (!pane) return;
+  pane.classList.remove("is-empty");
+  pane.classList.toggle("is-fail", ok === false);
+  pane.textContent = output ? `${name}\n${output}` : name;
+}
+
+function showTab(name) {
+  document.querySelectorAll(".tabs button").forEach((button) => button.classList.toggle("active", button.dataset.tab === name));
+  document.querySelectorAll(".tab-body").forEach((panel) => panel.classList.toggle("hidden", panel.dataset.panel !== name));
+}
+
+function setAbortEnabled(enabled) {
+  $("#abortBtn").disabled = !enabled;
+}
 
 function tokenFromUrl() {
   const url = new URL(location.href);
@@ -47,6 +84,7 @@ function tokenFromUrl() {
 function showTokenGate(message) {
   $("#tokenGate").classList.remove("hidden");
   if (message) $("#tokenInput").placeholder = message;
+  setEmptyState($("#sessionList"), "Connect with the engine token to load sessions.");
   $("#tokenInput").focus();
 }
 
@@ -88,12 +126,22 @@ async function refreshSessions() {
   state.sessions = await req("/v1/sessions");
   const list = $("#sessionList");
   list.replaceChildren();
+  if (state.sessions.length === 0) {
+    setEmptyState(list, "No sessions yet. Create one with New.");
+    return;
+  }
   for (const session of state.sessions) {
     const button = el("button", `session-item${state.current?.id === session.id ? " active" : ""}`);
+    button.type = "button";
     button.append(el("span", "title", session.title || "Untitled"));
     button.append(el("span", "meta", `${session.status} · ${new Date(session.updatedAt).toLocaleTimeString()}`));
     button.onclick = () => openSession(session.id);
     list.append(button);
+  }
+  const live = state.current && state.sessions.find((session) => session.id === state.current.id);
+  if (live) {
+    state.current.title = live.title;
+    $("#sessionTitle").textContent = live.title || "Session";
   }
 }
 
@@ -112,10 +160,15 @@ async function refreshSettings() {
 }
 
 async function refreshModels() {
-  state.models = await req("/v1/models");
   const list = $("#modelsList");
+  try {
+    state.models = await req("/v1/models");
+  } catch (err) {
+    setEmptyState(list, err.message);
+    throw err;
+  }
   list.replaceChildren();
-  if (state.models.length === 0) list.append(el("div", "muted", "No models yet. Add a provider, then sync."));
+  if (state.models.length === 0) list.append(el("p", "empty-state muted", "No models yet. Add a provider, then sync."));
   for (const model of state.models) {
     const card = el("div", "card");
     const head = el("div", "head");
@@ -138,42 +191,315 @@ async function refreshModels() {
   $("#modelHint").textContent = `${state.models.length} route(s)`;
 }
 
-async function refreshProviders() {
-  state.providers = await req("/v1/providers");
-  const list = $("#providersList");
-  list.replaceChildren();
-  for (const provider of state.providers) {
-    const card = el("div", "card");
-    const head = el("div", "head");
-    head.append(el("span", null, `${provider.name} (${provider.kind})`));
-    const right = el("span", "row");
-    if (provider.hasKey) right.append(el("span", "badge", "key"));
-    const remove = el("button", "small ghost", "Remove");
-    remove.onclick = async () => {
-      if (!confirm(`Remove provider ${provider.name}?`)) return;
-      try {
-        await req(`/v1/providers/${provider.id}`, { method: "DELETE" });
-        await refreshProviders();
-        await refreshModels();
-      } catch (err) {
-        toast(err.message, true);
+const FEATURED_PROVIDER_CARDS = [
+  { kind: "openrouter", name: "OpenRouter", docsUrl: "https://openrouter.ai/keys", keyHint: "sk-or-…", needsKey: true, experimental: false },
+  { kind: "nvidia", name: "NVIDIA NIM", docsUrl: "https://build.nvidia.com/settings/api-keys", keyHint: "nvapi-…", needsKey: true, experimental: false },
+  { kind: "experiential", name: "Experiential Labs", docsUrl: "https://docs.experientiallabs.ai/docs/quickstart", keyHint: "xpl_…", needsKey: true, experimental: true },
+  { kind: "ollama", name: "Ollama", docsUrl: "https://ollama.com", keyHint: "", needsKey: false, experimental: false },
+];
+
+function storedProvider(providers, kind) {
+  return (providers || []).find((provider) => provider.kind === kind);
+}
+
+function mergeProviderEntry(base, catalogRow, stored) {
+  const row = catalogRow || {};
+  const fromStore = stored || {};
+  const id = row.id || fromStore.id || null;
+  return {
+    kind: base.kind,
+    name: row.name || base.name || fromStore.name || base.kind,
+    docsUrl: row.docsUrl ?? base.docsUrl ?? "",
+    keyHint: row.keyHint ?? base.keyHint ?? "",
+    needsKey: row.needsKey ?? base.needsKey ?? base.kind !== "ollama",
+    experimental: base.kind === "experiential" || Boolean(row.experimental ?? base.experimental),
+    configured: Boolean(row.configured || fromStore.id),
+    hasKey: Boolean(row.hasKey || fromStore.hasKey),
+    id,
+    baseUrl: row.baseUrl || fromStore.baseUrl || "",
+    modelCount:
+      typeof row.modelCount === "number"
+        ? row.modelCount
+        : (state.models || []).filter((model) => model.providerId === id).length,
+  };
+}
+
+function buildProviderCards(catalog, providers) {
+  const catalogRows = Array.isArray(catalog) ? catalog : [];
+  const byKind = new Map(catalogRows.map((row) => [row.kind, row]));
+  const cards = FEATURED_PROVIDER_CARDS.map((base) =>
+    mergeProviderEntry(base, byKind.get(base.kind), storedProvider(providers, base.kind)),
+  );
+  const seen = new Set(FEATURED_PROVIDER_CARDS.map((base) => base.kind));
+  for (const row of catalogRows) {
+    if (seen.has(row.kind)) continue;
+    seen.add(row.kind);
+    cards.push(
+      mergeProviderEntry(
+        {
+          kind: row.kind,
+          name: row.name || row.kind,
+          docsUrl: row.docsUrl || "",
+          keyHint: row.keyHint || "",
+          needsKey: row.needsKey !== false && row.kind !== "ollama",
+          experimental: Boolean(row.experimental),
+        },
+        row,
+        storedProvider(providers, row.kind),
+      ),
+    );
+  }
+  for (const stored of providers || []) {
+    if (seen.has(stored.kind)) continue;
+    seen.add(stored.kind);
+    cards.push(
+      mergeProviderEntry(
+        {
+          kind: stored.kind,
+          name: stored.name || stored.kind,
+          docsUrl: "",
+          keyHint: "",
+          needsKey: stored.kind !== "ollama" && stored.kind !== "echo",
+          experimental: false,
+        },
+        null,
+        stored,
+      ),
+    );
+  }
+  return cards;
+}
+
+function providerStatusText(entry) {
+  const note = state.providerNotes[entry.kind];
+  if (note?.text) return note.text;
+  if (!entry.configured && !entry.hasKey) return "Not configured";
+  if (entry.hasKey && !entry.configured) return "Key in environment · not synced";
+  if (entry.hasKey) return `Key saved · ${entry.modelCount ?? 0} models`;
+  return `Connected · ${entry.modelCount ?? 0} models`;
+}
+
+async function afterProviderChange() {
+  await refreshProviders();
+  await refreshModels();
+  await refreshSettings();
+}
+
+async function saveProviderKey(entry, input, saveBtn, status) {
+  const apiKey = input.value.trim();
+  if (!apiKey) return;
+  input.value = "";
+  saveBtn.dataset.busy = "1";
+  saveBtn.disabled = true;
+  try {
+    const result = await req(`/v1/providers/${encodeURIComponent(entry.kind)}/key`, {
+      method: "PUT",
+      body: JSON.stringify({ apiKey }),
+    });
+    if (result.syncError) toast(result.syncError, true);
+    else if (result.test?.ok === false) toast(result.test.detail || "key test failed", true);
+    else toast("Key saved");
+    if (result.syncError) {
+      state.providerNotes[entry.kind] = { text: result.syncError, err: true };
+    } else if (result.test?.ok === false && result.test.detail) {
+      state.providerNotes[entry.kind] = { text: result.test.detail, err: true };
+    } else {
+      const count = result.test?.modelCount ?? result.synced ?? 0;
+      state.providerNotes[entry.kind] = { text: `Key saved · ${count} models`, err: false };
+    }
+    await afterProviderChange();
+  } catch (err) {
+    toast(err.message, true);
+    state.providerNotes[entry.kind] = { text: err.message, err: true };
+    status.textContent = err.message;
+    status.className = "provider-status err";
+  } finally {
+    saveBtn.dataset.busy = "0";
+    saveBtn.disabled = !input.value.trim();
+  }
+}
+
+async function checkProviderModels(entry) {
+  try {
+    if (!entry.id) {
+      if (!entry.hasKey) {
+        toast(entry.needsKey ? "Save a key first" : "Connect first", true);
+        return;
       }
-    };
-    right.append(remove);
-    head.append(right);
-    card.append(head);
-    card.append(el("div", "mono", provider.baseUrl || "(no base URL)"));
-    list.append(card);
+      const created = await req("/v1/providers", {
+        method: "POST",
+        body: JSON.stringify({ kind: entry.kind, baseUrl: entry.baseUrl || undefined }),
+      });
+      entry.id = created.id || created.provider?.id;
+      if (typeof created.synced === "number") {
+        toast(created.syncError || `${created.synced} models`);
+        if (created.syncError) state.providerNotes[entry.kind] = { text: created.syncError, err: true };
+        else state.providerNotes[entry.kind] = { text: `Key saved · ${created.synced} models`, err: false };
+        await afterProviderChange();
+        return;
+      }
+    }
+    if (!entry.id) {
+      toast("Save a key first", true);
+      return;
+    }
+    const result = await req("/v1/models/sync", {
+      method: "POST",
+      body: JSON.stringify({ providerId: entry.id }),
+    });
+    if (result.error) toast(result.error, true);
+    else toast(typeof result.synced === "number" ? `${result.synced} models` : "models synced");
+    await afterProviderChange();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function removeConfiguredProvider(entry) {
+  if (!entry.id) return;
+  if (!confirm(`Remove ${entry.name || entry.kind}?`)) return;
+  try {
+    await req(`/v1/providers/${encodeURIComponent(entry.id)}`, { method: "DELETE" });
+    await afterProviderChange();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function connectOllama(btn) {
+  btn.disabled = true;
+  try {
+    const result = await req("/v1/providers", { method: "POST", body: JSON.stringify({ kind: "ollama" }) });
+    if (result.syncError) toast(result.syncError, true);
+    else toast("Connected");
+    await afterProviderChange();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderProviderCard(entry) {
+  const card = el("div", "provider-card");
+  card.dataset.kind = entry.kind;
+
+  const head = el("div", "head");
+  const titles = el("div", "row");
+  titles.append(el("span", "provider-title", entry.name));
+  if (entry.experimental) titles.append(el("span", "badge experimental", "experimental"));
+  head.append(titles);
+  if (entry.docsUrl) {
+    const link = el("a", "docs-link", "Get a key");
+    link.href = entry.docsUrl;
+    link.target = "_blank";
+    link.rel = "noopener";
+    head.append(link);
+  }
+  card.append(head);
+
+  const status = el("div", "provider-status", providerStatusText(entry));
+  const note = state.providerNotes[entry.kind];
+  if (note?.err) status.classList.add("err");
+  else if (entry.hasKey || entry.configured) status.classList.add("ok");
+  card.append(status);
+
+  if (!entry.needsKey) {
+    const actions = el("div", "row");
+    if (entry.kind === "ollama" && !entry.configured) {
+      const connect = el("button", "small primary", "Connect");
+      connect.type = "button";
+      connect.onclick = () => void connectOllama(connect);
+      actions.append(connect);
+    } else if (entry.configured) {
+      const check = el("button", "small ghost", "Check models");
+      check.type = "button";
+      check.onclick = () => void checkProviderModels(entry);
+      actions.append(check);
+    }
+    if (entry.configured && entry.id) {
+      const remove = el("button", "small ghost", "Remove");
+      remove.type = "button";
+      remove.onclick = () => void removeConfiguredProvider(entry);
+      actions.append(remove);
+    }
+    if (actions.childNodes.length) card.append(actions);
+    return card;
+  }
+
+  const keyRow = el("div", "key-row");
+  const input = el("input");
+  input.type = "password";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.placeholder = entry.keyHint || "API key";
+  input.setAttribute("aria-label", `${entry.name} API key`);
+  const save = el("button", "small", "Save key");
+  save.type = "button";
+  save.disabled = true;
+  input.addEventListener("input", () => {
+    save.disabled = !input.value.trim() || save.dataset.busy === "1";
+  });
+  save.onclick = () => void saveProviderKey(entry, input, save, status);
+  keyRow.append(input);
+  keyRow.append(save);
+  card.append(keyRow);
+
+  const actions = el("div", "row");
+  if (entry.hasKey) {
+    const check = el("button", "small ghost", "Check models");
+    check.type = "button";
+    check.onclick = () => void checkProviderModels(entry);
+    actions.append(check);
+  }
+  if (entry.configured && entry.id) {
+    const remove = el("button", "small ghost", "Remove");
+    remove.type = "button";
+    remove.onclick = () => void removeConfiguredProvider(entry);
+    actions.append(remove);
+  }
+  if (actions.childNodes.length) card.append(actions);
+  return card;
+}
+
+async function refreshProviders() {
+  const list = $("#providersList");
+  setEmptyState(list, "Loading providers.");
+  let catalog = null;
+  try {
+    const data = await req("/v1/providers/catalog");
+    catalog = Array.isArray(data) ? data : null;
+  } catch {
+    catalog = null;
+  }
+  try {
+    state.providers = await req("/v1/providers");
+  } catch {
+    if (!Array.isArray(state.providers)) state.providers = [];
+  }
+  list.replaceChildren();
+  const cards = buildProviderCards(catalog, state.providers);
+  if (cards.length === 0) {
+    setEmptyState(list, "No providers yet.");
+    return;
+  }
+  for (const entry of cards) {
+    list.append(renderProviderCard(entry));
   }
 }
 
 async function refreshApprovals() {
-  state.approvals = await req("/v1/approvals?status=pending");
   const list = $("#approvalsList");
+  try {
+    state.approvals = await req("/v1/approvals?status=pending");
+  } catch (err) {
+    setEmptyState(list, err.message);
+    throw err;
+  }
   list.replaceChildren();
   const banner = $("#approvalBanner");
   if (state.approvals.length === 0) {
-    list.append(el("div", "muted", "No pending approvals."));
+    list.append(el("p", "empty-state muted", "No pending approvals."));
     banner.classList.add("hidden");
     return;
   }
@@ -189,6 +515,7 @@ async function refreshApprovals() {
     const actions = el("div", "approval-actions");
     for (const [label, approved] of [["Approve", true], ["Deny", false]]) {
       const button = el("button", "small", label);
+      button.type = "button";
       button.onclick = async () => {
         try {
           await req(`/v1/approvals/${approval.id}/decide`, { method: "POST", body: JSON.stringify({ approved }) });
@@ -205,14 +532,20 @@ async function refreshApprovals() {
 }
 
 async function refreshUsage() {
-  state.usage = await req("/v1/usage");
   const list = $("#usageList");
+  try {
+    state.usage = await req("/v1/usage");
+  } catch (err) {
+    $("#usageSummary").textContent = err.message;
+    setEmptyState(list, err.message);
+    throw err;
+  }
   list.replaceChildren();
   const totalCost = state.usage.reduce((sum, row) => sum + Number(row.cost_usd ?? 0), 0);
   const tokens = state.usage.reduce((sum, row) => sum + Number(row.input_tokens ?? 0) + Number(row.output_tokens ?? 0), 0);
   $("#usageSummary").textContent = `${state.usage.length} requests · ${tokens} tokens · $${totalCost.toFixed(4)}`;
   if (state.usage.length === 0) {
-    list.append(el("div", "muted", "No usage recorded yet."));
+    list.append(el("p", "empty-state muted", "No usage recorded yet."));
     return;
   }
   const table = el("table", "usage-table");
@@ -232,19 +565,23 @@ async function refreshUsage() {
 }
 
 function appendMessage(role, text) {
+  const messages = $("#messages");
+  clearEmptyState(messages);
   const wrap = el("div", `message ${role}`);
   wrap.append(el("div", "role", role));
   wrap.append(el("div", "body", text));
-  $("#messages").append(wrap);
-  $("#messages").scrollTop = $("#messages").scrollHeight;
+  messages.append(wrap);
+  messages.scrollTop = messages.scrollHeight;
   return wrap.querySelector(".body");
 }
 
 function appendToolCard(name, output, ok) {
+  const messages = $("#messages");
+  clearEmptyState(messages);
   const card = el("div", `tool-card ${ok ? "ok" : "fail"}`);
-  card.textContent = `${ok ? "✓" : "✗"} ${name}\n${output || ""}`;
-  $("#messages").append(card);
-  $("#messages").scrollTop = $("#messages").scrollHeight;
+  card.textContent = `${ok ? "ok" : "fail"} ${name}\n${output || ""}`;
+  messages.append(card);
+  messages.scrollTop = messages.scrollHeight;
 }
 
 function renderTodos() {
@@ -268,7 +605,7 @@ function updateContextMeter() {
     meter.textContent = `ctx ${Math.round(state.contextPct)}%`;
     meter.classList.toggle("warning", state.contextPct >= 85);
   } else {
-    meter.textContent = "ctx —";
+    meter.textContent = "ctx n/a";
     meter.classList.remove("warning");
   }
 }
@@ -291,7 +628,9 @@ function showCommandPalette(prefix) {
   list.replaceChildren();
   for (let i = 0; i < filtered.length; i++) {
     const cmd = filtered[i];
-    const item = el("div", "command-item");
+    const item = el("button", "command-item");
+    item.type = "button";
+    item.setAttribute("role", "option");
     item.append(el("div", "command-name", `/${cmd.name}`));
     if (cmd.argumentHint) item.append(el("div", "command-hint", cmd.argumentHint));
     if (cmd.description) item.append(el("div", "command-desc", cmd.description));
@@ -375,6 +714,11 @@ async function handleRewind() {
     const checkpoints = await req(`/v1/sessions/${state.current.id}/checkpoints`);
     const list = $("#checkpointList");
     list.replaceChildren();
+    if (checkpoints.length === 0) {
+      list.append(el("p", "empty-state muted", "No checkpoints yet."));
+      $("#rewindPanel").classList.remove("hidden");
+      return;
+    }
     for (const cp of checkpoints) {
       const item = el("div", "checkpoint-item");
       const info = el("div", "checkpoint-info");
@@ -404,7 +748,7 @@ async function handleRewind() {
       item.append(buttons);
       list.append(item);
     }
-    $("#rewindPanel").classList.toggle("hidden", !checkpoints.length);
+    $("#rewindPanel").classList.remove("hidden");
   } catch (err) {
     toast(err.message, true);
   }
@@ -423,6 +767,8 @@ async function handleInit() {
 function renderTranscript(events) {
   $("#messages").replaceChildren();
   state.live = null;
+  resetCodePane();
+  let lastCode = null;
   for (const event of events) {
     const payload = event.payload || {};
     if (event.type === "message.user") {
@@ -431,10 +777,11 @@ function renderTranscript(events) {
       if (payload.content) appendMessage("assistant", payload.content);
     } else if (event.type === "tool.finished") {
       appendToolCard(payload.name || "tool", payload.output || "", payload.ok);
+      if (CODE_PANE_TOOLS.has(payload.name)) lastCode = payload;
     } else if (event.type === "agent.settled" && payload.error) {
       appendMessage("assistant", `Run failed: ${payload.error}`);
     } else if (event.type === "hook.ran") {
-      const status = payload.blocked ? `blocked — ${payload.reason || ""}` : "ran";
+      const status = payload.blocked ? `blocked: ${payload.reason || ""}` : "ran";
       appendMessage("assistant", `hook ${payload.event}: ${status}`);
     } else if (event.type === "context.compacted") {
       appendMessage("assistant", `context compacted: ${payload.before || 0}→${payload.after || 0} tokens`);
@@ -450,8 +797,12 @@ function renderTranscript(events) {
       wrap.append(body);
       $("#messages").append(wrap);
     } else if (event.type === "mode.changed") {
-      appendMessage("assistant", `mode → ${payload.mode || "?"}`);
+      appendMessage("assistant", `mode: ${payload.mode || "?"}`);
     }
+  }
+  if (lastCode) showCodePane(lastCode.name, lastCode.output || "", lastCode.ok);
+  if (!$("#messages").childNodes.length) {
+    $("#messages").append(el("p", "empty-state muted", "No messages yet."));
   }
 }
 
@@ -485,6 +836,7 @@ async function openSession(id) {
   $("#forkBtn").disabled = false;
   $("#compactBtn").disabled = false;
   $("#rewindBtn").disabled = false;
+  setAbortEnabled($("#engineStatus").classList.contains("running"));
   
   // Load todos
   try {
@@ -511,10 +863,12 @@ async function send(text) {
   if (!state.current) await newSession();
   setStatus("running", "running");
   $("#sendBtn").disabled = true;
+  setAbortEnabled(true);
   try {
     await req(`/v1/sessions/${state.current.id}/messages`, { method: "POST", body: JSON.stringify({ text }) });
   } catch (err) {
     setStatus("error", "error");
+    setAbortEnabled(false);
     toast(err.message, true);
   } finally {
     $("#sendBtn").disabled = false;
@@ -546,7 +900,7 @@ function handleEvent(event) {
   if (event.type === "mode.changed") {
     if (forCurrent) {
       $("#modeSelect").value = payload.mode || "default";
-      appendMessage("assistant", `mode → ${payload.mode || "?"}`);
+      appendMessage("assistant", `mode: ${payload.mode || "?"}`);
     }
     return;
   }
@@ -560,6 +914,7 @@ function handleEvent(event) {
   if (event.type === "message.assistant.delta") {
     const messages = $("#messages");
     if (!state.live) {
+      clearEmptyState(messages);
       const wrap = el("div", "message assistant");
       wrap.append(el("div", "role", "assistant"));
       const body = el("div", "body", "");
@@ -586,6 +941,7 @@ function handleEvent(event) {
   }
   if (event.type === "tool.finished") {
     appendToolCard(payload.name || "tool", payload.output || "", payload.ok);
+    showCodePane(payload.name || "", payload.output || "", payload.ok);
     return;
   }
   if (event.type === "tool.denied") {
@@ -593,7 +949,7 @@ function handleEvent(event) {
     return;
   }
   if (event.type === "hook.ran") {
-    const status = payload.blocked ? `blocked — ${payload.reason || ""}` : "ran";
+    const status = payload.blocked ? `blocked: ${payload.reason || ""}` : "ran";
     appendMessage("assistant", `hook ${payload.event}: ${status}`);
     return;
   }
@@ -610,13 +966,15 @@ function handleEvent(event) {
     return;
   }
   if (event.type === "plan.proposed") {
+    const messages = $("#messages");
+    clearEmptyState(messages);
     const wrap = el("div", "message assistant");
     wrap.append(el("div", "role", "plan"));
     const body = el("div", "body");
     body.textContent = JSON.stringify(payload.plan || {}, null, 2);
     wrap.append(body);
-    $("#messages").append(wrap);
-    $("#messages").scrollTop = $("#messages").scrollHeight;
+    messages.append(wrap);
+    messages.scrollTop = messages.scrollHeight;
     return;
   }
   if (event.type === "approval.requested") {
@@ -634,6 +992,7 @@ function handleEvent(event) {
   if (event.type === "agent.settled") {
     setStatus(payload.ok ? "idle" : "error", payload.ok ? "idle" : "error");
     state.live = null;
+    setAbortEnabled(false);
     if (payload.error) appendMessage("assistant", `Run failed: ${payload.error}`);
     void refreshSessions();
   }
@@ -654,6 +1013,10 @@ function subscribe() {
 
 async function init() {
   $("#tokenGate").classList.add("hidden");
+  setEmptyState($("#sessionList"), "Loading sessions.");
+  setEmptyState($("#modelsList"), "Loading models.");
+  setEmptyState($("#approvalsList"), "Loading approvals.");
+  $("#usageSummary").textContent = "Loading usage.";
   try {
     await refreshSessions();
     await refreshModels();
@@ -662,7 +1025,10 @@ async function init() {
     await refreshApprovals();
     await refreshUsage();
   } catch (err) {
-    if (err.message !== "unauthorized") toast(err.message, true);
+    if (err.message !== "unauthorized") {
+      toast(err.message, true);
+      setEmptyState($("#sessionList"), err.message);
+    }
     return;
   }
   subscribe();
@@ -680,6 +1046,7 @@ function wire() {
   });
 
   $("#newSession").onclick = () => void newSession().catch((err) => toast(err.message, true));
+  $("#doctorBtn").onclick = () => showTab("doctor");
 
   $("#composer").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -713,6 +1080,8 @@ function wire() {
     } else if (event.key === "Escape") {
       state.paletteOpen = false;
       $("#commandPalette").classList.add("hidden");
+      $("#todoPanel").classList.add("hidden");
+      $("#rewindPanel").classList.add("hidden");
     }
   });
 
@@ -732,7 +1101,7 @@ function wire() {
     try {
       await req("/v1/settings", { method: "PUT", body: JSON.stringify({ model: event.target.value }) });
       state.settings.model = event.target.value;
-      toast(`model → ${event.target.value}`);
+      toast(`model: ${event.target.value}`);
     } catch (err) {
       toast(err.message, true);
     }
@@ -748,7 +1117,7 @@ function wire() {
           body: JSON.stringify({ mode: event.target.value }),
         });
       }
-      toast(`mode → ${event.target.value}`);
+      toast(`mode: ${event.target.value}`);
     } catch (err) {
       toast(err.message, true);
     }
@@ -835,23 +1204,27 @@ function wire() {
     try {
       const result = await req("/v1/doctor");
       list.replaceChildren();
-      for (const check of result.checks) {
+      const checks = result.checks || [];
+      if (checks.length === 0) {
+        setEmptyState(list, "Doctor returned no checks.");
+        return;
+      }
+      for (const check of checks) {
         const card = el("div", "card");
         card.append(el("div", null, `${check.ok ? "ok" : "fail"} · ${check.name}`));
         card.append(el("div", "mono", String(check.detail ?? "")));
         list.append(card);
       }
     } catch (err) {
-      list.replaceChildren(el("div", "muted", err.message));
+      setEmptyState(list, err.message);
     }
   };
 
   for (const tab of document.querySelectorAll(".tabs button")) {
-    tab.onclick = () => {
-      document.querySelectorAll(".tabs button").forEach((button) => button.classList.toggle("active", button === tab));
-      document.querySelectorAll(".tab-body").forEach((panel) => panel.classList.toggle("hidden", panel.dataset.panel !== tab.dataset.tab));
-    };
+    tab.onclick = () => showTab(tab.dataset.tab);
   }
+
+  $("#approvalBanner").onclick = () => showTab("approvals");
 }
 
 state.token = tokenFromUrl();

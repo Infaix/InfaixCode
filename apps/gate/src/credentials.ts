@@ -4,6 +4,7 @@ const ENV_KEYS: Record<string, string[]> = {
   openrouter: ["OPENROUTER_API_KEY"],
   deepseek: ["DEEPSEEK_API_KEY"],
   nvidia: ["NVIDIA_API_KEY"],
+  experiential: ["EXPLABS_API_KEY", "EXPERIENTIAL_API_KEY"],
   openai: ["OPENAI_API_KEY"],
   ollama: ["OLLAMA_API_KEY"],
 };

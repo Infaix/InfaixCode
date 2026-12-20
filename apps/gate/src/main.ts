@@ -8,6 +8,7 @@ import { DEFAULT_BASE_URLS, chat, isLocalProvider, listModels } from "./provider
 import { estimateCost, evaluateEligibility } from "./eligibility.ts";
 import { checkBudget, recordUsage, release, reserve, incrementGrantUsage, getGrant } from "./ledger.ts";
 import { resolveProviderKey } from "./credentials.ts";
+import { listCatalog, saveProviderKey } from "./accounts.ts";
 import {
   addProvider,
   createGrant,
@@ -111,9 +112,24 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     sendJson(res, 200, { ok: true, version: VERSION, providers: listProviders(db).length, models: listModelRows(db).length });
     return;
   }
+  if (action === "catalog" && method === "GET") {
+    sendJson(res, 200, listCatalog(db));
+    return;
+  }
   if (action === "providers" && method === "POST" && segments[2] && segments[3] === "sync") {
     const count = await syncProvider(segments[2]);
     sendJson(res, 200, { ok: true, synced: count });
+    return;
+  }
+  if (action === "providers" && method === "PUT" && segments[2] && segments[3] === "key") {
+    const body = await readBody(req);
+    const result = await saveProviderKey(db, {
+      kind: decodeURIComponent(segments[2]),
+      apiKey: typeof body.apiKey === "string" ? body.apiKey : "",
+      name: typeof body.name === "string" ? body.name : undefined,
+      baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : undefined,
+    });
+    sendJson(res, 200, result);
     return;
   }
   if (action === "providers" && method === "GET") {
@@ -145,11 +161,6 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
   if (action === "providers" && method === "DELETE" && segments[2]) {
     deleteProvider(db, segments[2]);
     sendJson(res, 200, { ok: true });
-    return;
-  }
-  if (action === "providers" && method === "POST" && segments[2] && segments[3] === "sync") {
-    const count = await syncProvider(segments[2]);
-    sendJson(res, 200, { ok: true, synced: count });
     return;
   }
   if (action === "models" && method === "GET") {

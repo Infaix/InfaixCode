@@ -96,6 +96,17 @@ export function getProvider(db: DatabaseSync, id: string): ProviderRow | undefin
   return db.prepare("SELECT * FROM providers WHERE id = ?").get(id) as unknown as ProviderRow | undefined;
 }
 
+/** Oldest `created_at` wins if duplicate kinds exist. */
+export function findProviderByKind(db: DatabaseSync, kind: string): ProviderRow | undefined {
+  return db.prepare("SELECT * FROM providers WHERE kind = ? ORDER BY created_at ASC LIMIT 1").get(kind) as unknown as
+    | ProviderRow
+    | undefined;
+}
+
+export function updateProviderKeyRef(db: DatabaseSync, id: string, keyRef: string | null): void {
+  db.prepare("UPDATE providers SET key_ref = ? WHERE id = ?").run(keyRef, id);
+}
+
 export function addProvider(
   db: DatabaseSync,
   input: { kind: string; name?: string; baseUrl: string; keyRef?: string | null },

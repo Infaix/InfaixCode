@@ -151,3 +151,9 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Options:** (a) switch to `@napi-rs/keyring` (exact pin, OD-13) with the file as an explicit, warned fallback for headless Linux; (b) keep the file and amend Doc 04.
 - **Recommendation:** (a), together with the OD-18 dependency decision; security-reviewed (prompt C) as a credentials change.
 - **Blocks:** Doc 04 compliance for P1-06; any real provider key use. **Status:** open.
+
+### OD-23 — ADR-018 (Experiential Labs excluded) is stale
+- **Issue:** ADR-018 decided Experiential Labs has no public inference API, so keep a disabled adapter slot. As of 2026-12-19 they ship an OpenAI-compatible API at `https://api.experientiallabs.ai/v1` (keys `xpl_`, `GET /v1/models`, `POST /v1/chat/completions`; docs: https://docs.experientiallabs.ai/docs/quickstart). P2-07 (web) added a native `experiential` adapter and a paste-key card. Architecture Docs 01–07 were not edited (single-writer / AGENTS.md rule 10).
+- **Options:** (a) supersede ADR-018 at M0-06 and document Experiential as a first-class provider; (b) keep ADR-018 and treat the adapter as experimental-only.
+- **Recommendation:** (a). The code path is already experimental-badged in the UI.
+- **Blocks:** nothing technically. **Status:** recommended.

@@ -1,6 +1,6 @@
 # STATE — read first, update last
 
-Last updated: 2026-12-17 · by: Claude (wave 2: P2-08…P2-11 + gaps)
+Last updated: 2026-12-19 · by: Grok (desktop UI + CLI pass)
 
 ## Snapshot
 
@@ -8,11 +8,11 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 - Architecture v2: complete, 8 docs, agreed by Cedric (formal "Accepted" marking pending OD-01).
 - Plan: `docs/ai/PHASES.md` (every step to "harness ready"), `docs/HARNESS_FEATURES.md` (HF-01…16), `docs/CLIENTS_SPEC.md`.
-- Code: engine, gate, worker, CLI, web app. Built: P1-01…P1-15 (reduced form, see OD-17…OD-22), P2-08…P2-11, P3-09, P3-10 (these six in `review`). `npm test` → 457 pass, 0 fail, incl. real-process e2e (Windows 11, Node 24.19.0).
-- Plan deviations (open, Cedric decides): OD-17 built before Phase 0 exit · OD-18 no pnpm/tsconfig/typecheck/lint/depcruise/CI, zero deps · OD-19 own agent loop instead of Pi SDK · OD-20 no Zod · OD-21 no sandbox, bypass disabled · OD-22 provider keys in a 0600 file, not the keyring.
+- Code: engine, gate, worker, CLI, web app, Tauri desktop shell. Built: P1-01…P1-15 (reduced form, see OD-17…OD-22), P2-03 (reduced Tauri shell), P2-07 (web paste-key UI), P2-08…P2-11, P3-09, P3-10 (`review`). Web UI is a three-column workbench (sessions | conversation | code + tool tabs). CLI REPL prints an InfaixCode banner and status line. `npm test` → 479 pass, 0 fail, incl. real-process e2e (Windows 11, Node 24.19.0).
+- Plan deviations (open, Cedric decides): OD-17 built before Phase 0 exit · OD-18 no pnpm/tsconfig/typecheck/lint/depcruise/CI, zero deps · OD-19 own agent loop instead of Pi SDK · OD-20 no Zod · OD-21 no sandbox, bypass disabled · OD-22 provider keys in a 0600 file, not the keyring · OD-23 ADR-018 (Experiential Labs) is stale — they now have a public API.
 - Spikes: Wave A on Windows — P0-06 review, P0-14 done, P0-16 partial, P0-08 partial. Not run: P0-01, P0-07, Waves B–D, cross-OS.
 - Git: `main` has docs, spikes and the P1-01…P1-10 slice (`0f0f69e`). Branch **`P1-11-P3-10-harness-features`** has the HF build and two security fixes on top of `main` (`git log --oneline main..P1-11-P3-10-harness-features`), **not merged**. No remote.
-- Machine: Windows 11, Node 24.19.0, npm 11.17.0, git 2.54.0, Ollama present (no tool-calling model pulled). **Missing**: pnpm, Rust/MSVC build tools. No `node_modules` in the repo.
+- Machine: Windows 11, Node 24.19.0, npm 11.17.0, git 2.54.0, Ollama present (no tool-calling model pulled), Rust 1.100.1 + MSVC VS 2022 Community + WebView2. **Missing**: pnpm. No `node_modules` in the repo.
 - Subagents: `sonnet`/`opus`/`fable`/default subagent models 404 in this environment (env overrides); pass `model: "haiku"` explicitly and verify every Haiku result yourself.
 
 ## Awaiting Cedric (agents must not act on these as decided)
@@ -39,6 +39,26 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 - Windows process-tree cleanup mechanism undecided (OD-11); code uses `taskkill /T /F`.
 
 ## Session log (newest first, append only)
+
+### 2026-12-19 — desktop UI, CLI, provider sync (Grok)
+- Did: redesigned the engine web UI into a Claude Code layout (sessions | conversation | code pane + Approvals/Models/Providers/Usage/Doctor) using `DESIGN.md` copper-on-graphite. Session heading now follows the live title after the first turn. Mobile stack keeps Send on the first screen. CLI REPL uses an InfaixCode banner, compact tool lines, and a model · mode · ctx status line. Isolated engines synced OpenRouter (450) and Experiential Labs (330) from env keys; NVIDIA stayed Not configured (Cedric pastes that key). Tauri window loaded the redesigned UI and left the engine running after close.
+- Files: `DESIGN.md`, `apps/engine/public/{index.html,style.css,app.js}`, `apps/cli/src/{ui.ts,main.ts}`, `tests/p2-cli-ui.test.ts`, `apps/desktop/**`, plus prior uncommitted P2-07 paste-key files.
+- Evidence: isolated browser at `http://127.0.0.1:49804/app`: OpenRouter Check models → 450, Experiential Check models → 330, picker 781 routes; echo `tool ls` filled the Code pane; Doctor ran; Usage showed echo $0. Isolated Tauri home: window title InfaixCode, OpenRouter 450 + Experiential 330, close left `/health` 200. CLI `-p` echo json exit 0. `npm test` → 479 pass, 0 fail. Isolated engines killed and temp homes deleted. Default `~/.infaix` engine was not touched.
+- Not done: NVIDIA listing until Cedric pastes the key; tray/single-instance/updater/bundled Node; full pi-tui (P2-01); P2-04 native views. Not committed. Credentials still need FU-01 review.
+- Next: Cedric pastes NVIDIA in Providers, reviews the uncommitted tree, then FU-01.
+
+### 2026-12-19 — P2-03 Tauri desktop shell (Grok)
+- Did: added a reduced P2-03 Tauri 2 shell in `apps/desktop`. Native window titled InfaixCode starts or attaches to the local engine, reads `INFAIX_HOME`/`~/.infaix/run/engine.json`, opens `http://127.0.0.1:{port}/app?token=…`, and leaves the engine running on close. No React/npm frontend; placeholder then webview navigate. Root `package.json` unchanged.
+- Files: `apps/desktop/README.md`, `apps/desktop/src-tauri/{Cargo.toml,Cargo.lock,build.rs,tauri.conf.json,src/main.rs,capabilities/default.json,placeholder/index.html,icons/*,.gitignore}`.
+- Evidence: `cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml` → Finished `dev` (exit 0). Isolated `INFAIX_HOME` + unused `INFAIX_GATE_PORT`: window title InfaixCode, engine `/health` 200, web UI loaded (sessions/composer visible), close left engine running, second launch attached to the same pid. Isolated engine killed; temp home deleted. `npm test` → 479 pass, 0 fail.
+- Not done: tray, single-instance, updater, bundled Node (P0-04/ADR-010), P2-04 native views. Not committed.
+- Next: Cedric launches with `cargo run --manifest-path apps/desktop/src-tauri/Cargo.toml`; then P2-04 desktop views or P2-03 tray/single-instance.
+
+### 2026-12-19 — P2-07 paste-key providers (Grok)
+- Did: Grok Build-style API key cards in the web Providers tab. Native OpenRouter, NVIDIA NIM, and Experiential Labs adapters (`listModels` + `testAccount` + chat). Gate upsert-by-kind `PUT /admin/providers/:kind/key` (secrets never returned); engine `GET /v1/providers/catalog` + `PUT /v1/providers/:kind/key`; CLI `infaix providers set-key <kind>`. Env keys (`OPENROUTER_API_KEY`, `EXPLABS_API_KEY`, `NVIDIA_API_KEY`) are detected without pasting. Recorded OD-23 (ADR-018 stale).
+- Evidence: `npm test` → 469 pass, 0 fail. Isolated engine + browser: Providers tab shows paste cards; OpenRouter **Check models** listed 450 routes into the model picker. No keys in responses/toasts. Isolated home deleted.
+- Not committed. Security review still required (credentials). NVIDIA models stay unclassified without prices (ADR-019) so chat is spend-denied until a grant / user-confirmed free.
+- Next: paste NVIDIA (and Experiential if you want those routes) in the Providers tab, or FU-01 security review of P2-07.
 
 ### 2026-12-17 — handoff for the next agent (Claude)
 - Did: wrote `docs/ai/HANDOFF.md` (start-here: first 10 minutes, plan-vs-reality, traps, definition of done, next work per phase); recorded plan deviations OD-17…OD-22 in `docs/OPEN_DECISIONS.md`; added follow-up tickets FU-01…FU-06 to TASKS; made P1-01…P1-10 status honest ("built in reduced form"); fixed stale statements in AGENTS.md ("no code"), README.md, CONVENTIONS.md (Zod, type stripping, next OD), AGENT_PROMPTS.md (prompt B no longer asks for build/lint/depcruise; new starter prompt E), docs/README.md, PHASES.md (pointer to HANDOFF).
