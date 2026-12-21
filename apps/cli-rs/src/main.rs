@@ -1,3 +1,4 @@
+mod acp;
 mod args;
 mod commands;
 mod discovery;
@@ -5,6 +6,8 @@ mod headless;
 mod http;
 mod sse;
 mod tui;
+
+use acp::run_acp;
 
 use args::{help_text, parse_args};
 use commands::run_command;
@@ -67,6 +70,10 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if parsed.command.as_deref() == Some("acp") {
+        std::process::exit(run_acp(&client));
     }
 
     if let Some(command) = parsed.command.as_deref() {

@@ -169,3 +169,22 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Options:** (a) keep the visible keys file as the human-editable source, with paste-in-app writing the same file; (b) drop the visible file and teach Cedric the hidden `secrets.json` path; (c) move to the OS keyring and keep a visible export.
 - **Recommendation:** (a) until the keyring lands. File mode 0600 is still advisory on Windows.
 - **Blocks:** FU-01 credentials review must cover the keys file. **Status:** recommended.
+
+### OD-26 — Native desktop client in GPUI with Chat · Dev · Cowork tabs
+- **Issue:** CLIENTS_SPEC §2 plans a Tauri 2 + React desktop; today `apps/desktop` is a Tauri shell around the engine web UI (P2-03, OD-24). Cedric asked (2026-12-21) for a native Rust app with three tabs: Chat, Dev (Cursor-style editor that shows every agent step) and Cowork (persistent AI swarms in isolated boxes). Spec: `docs/NATIVE_APP_SPEC.md`.
+- **Options:** (a) new `apps/desktop-gpui` client on the unchanged Node engine (OD-24 holds), Tauri shell kept until the Chat and Dev tabs pass (NA-03, NA-05); (b) keep Tauri and build the three tabs in the web UI; (c) move the engine core to Rust along with the client.
+- **Recommendation:** (a), gated on the NA-01 GPUI-on-Windows spike. If NA-01 fails, fall back to (b) with the same tab design.
+- **Decision:** option (a). Approved by Cedric 2026-12-21 after NA-01 (window, 10k-line list at 165 fps pass; IME and high-DPI still to check by hand). Same choice as OD-28.
+- **Blocks:** NA-02…NA-10; P2-04/P2-05/P2-13 wording. **Status:** decided.
+
+### OD-28 — The desktop app is Rust; the terminal stays a separate client; mix languages where that is easier
+- **Issue:** Cedric (2026-12-21) said the app is made in Rust, that other languages are allowed where they are easier, and that the terminal stays separate. OD-24 keeps the engine, gate, and worker in Node. OD-26 recommends a GPUI client on that Node core. A full Rust rewrite of the gate would put the spend boundary and the 488-test suite at risk.
+- **Decision (Cedric, this session):** the desktop product is a Rust GPUI app (`apps/desktop-gpui`) with Chat, Dev, and Cowork. The terminal client remains `apps/cli-rs` and is not folded into the window. The Dev tab may host its own user terminal pane; the agent does not type into it. Node stays for the engine, gate, and worker. Language servers, MCP tools, and later Deno or Wasmtime skills may be other languages. This adopts OD-26 option (a) and rejects a wholesale rewrite (option c) for this phase.
+- **Follow-up:** Tauri shell stays until Chat and Dev are usable. Boxes stay OD-27.
+- **Status:** decided.
+
+### OD-27 — Sandbox backend for Cowork boxes
+- **Issue:** Cowork gives each Dot its own isolated box (NATIVE_APP_SPEC §7). OD-21 records that no sandbox exists today and bypass is disabled. Windows is the first-class platform; most microVM runtimes need KVM or Hypervisor.framework.
+- **Options:** (a) microsandbox first (native Windows via WHP, macOS, Linux), BoxLite second (macOS/Linux, Windows via WSL2), `none` fallback with a "not isolated" banner and approvals on; (b) Docker containers; (c) worktrees only, no isolation.
+- **Recommendation:** (a). Box manager as a separate Rust binary `apps/boxd`; no provider keys inside a box; network default deny. Bypass stays disabled outside a box (OD-21 unchanged for normal sessions).
+- **Blocks:** NA-08 (security review required). **Status:** recommended.

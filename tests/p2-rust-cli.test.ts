@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
 import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
@@ -127,6 +127,55 @@ describe("rust cli", { timeout: 180_000 }, () => {
     });
     assert.equal(commands.status, 0, commands.stderr || commands.stdout);
     assert.match(commands.stdout, /\/help/);
+  });
+
+  it("speaks ACP over stdio for an echo turn", async () => {
+    const child = spawn(BIN, ["acp"], {
+      env: { ...process.env, INFAIX_HOME: home },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const lines: string[] = [];
+    let buffer = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      buffer += chunk;
+      const parts = buffer.split("\n");
+      buffer = parts.pop() ?? "";
+      for (const part of parts) {
+        if (part.trim()) lines.push(part);
+      }
+    });
+    const send = (value: unknown) => {
+      child.stdin.write(`${JSON.stringify(value)}\n`);
+    };
+    const waitFor = async (predicate: (row: Record<string, unknown>) => boolean) => {
+      const deadline = Date.now() + 60_000;
+      while (Date.now() < deadline) {
+        for (const line of lines) {
+          const row = JSON.parse(line) as Record<string, unknown>;
+          if (predicate(row)) return row;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error(`ACP timed out\n${lines.join("\n")}\n${buffer}`);
+    };
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "test", version: "0" } } });
+    const init = await waitFor((row) => row.id === 1);
+    assert.equal((init.result as { protocolVersion?: number }).protocolVersion, 1);
+    send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: repo } });
+    const created = await waitFor((row) => row.id === 2);
+    const sessionId = (created.result as { sessionId?: string }).sessionId;
+    assert.equal(typeof sessionId, "string");
+    send({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "session/prompt",
+      params: { sessionId, prompt: [{ type: "text", text: "hello acp" }] },
+    });
+    const prompt = await waitFor((row) => row.id === 3);
+    assert.equal((prompt.result as { stopReason?: string }).stopReason, "end_turn");
+    assert.ok(lines.some((line) => line.includes("agent_message_chunk")));
+    child.kill();
   });
 
   it("refuses interactive mode when stdout is not a terminal", () => {

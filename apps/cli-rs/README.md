@@ -24,3 +24,9 @@ cargo run --manifest-path apps/cli-rs/Cargo.toml -- providers set-key nvidia
 ```
 
 The Node CLI (`npm run infaix`) stays available for the existing headless test suite.
+
+Editor bridge (Agent Client Protocol on stdio). Turns use `echo/echo` so a client cannot spend money through this adapter yet:
+
+```powershell
+cargo run --manifest-path apps/cli-rs/Cargo.toml -- acp
+```

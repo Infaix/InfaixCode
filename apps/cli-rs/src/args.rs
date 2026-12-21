@@ -53,7 +53,7 @@ pub fn parse_args(argv: &[String]) -> Result<CliArgs, String> {
             "help" | "--help" | "-h" => args.help = true,
             "version" | "--version" | "-V" => args.version = true,
             "doctor" => args.doctor = true,
-            "sessions" | "models" | "providers" | "usage" | "approvals" | "engine" | "commands" | "hooks" | "agents" | "keys" => {
+            "sessions" | "models" | "providers" | "usage" | "approvals" | "engine" | "commands" | "hooks" | "agents" | "keys" | "acp" => {
                 args.command = Some(token.to_string());
                 args.command_args = argv[i + 1..].to_vec();
                 break;
@@ -129,6 +129,7 @@ Usage:
   infaix run \"<task>\"          Headless run
   infaix attach <id>           Attach to an existing session
   infaix doctor                Diagnostics
+  infaix acp                   Agent Client Protocol on stdio (editor bridge)
   infaix sessions|models|providers|usage|approvals|commands|hooks|agents|keys
 
 Headless options:

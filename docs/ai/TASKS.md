@@ -92,6 +92,23 @@ Pulled forward 2026-12-16/17 (status **review** = built and tested, needs Cedric
 | P3-09 | review (security) | Hook runner for all 8 events incl. Notification; `/hooks` | — |
 | P3-10 | review (security) | Subagent defs, `task` tool, child worker with own route token and a **gate-enforced USD cap** (`budget_usd`), subagent edits join the parent turn's checkpoint; `/agents` list + create | — |
 
+## NA — native app: Chat · Dev · Cowork (spec `docs/NATIVE_APP_SPEC.md`, cards in `PHASES.md` → "Native app track")
+
+Order: NA-01 → NA-02 → (NA-03 ∥ NA-04) → NA-05 → NA-06 → P4-01…P4-07 → NA-07 → NA-08 → NA-09 → NA-10. NA-04 can start now (no OD needed).
+
+| ID | Task | Status | Gate | Writer / review |
+|---|---|---|---|---|
+| NA-01 | GPUI spike on Windows 11 → `docs/spikes/NA-01.md` | **review 2026-12-21** (pass: window, 10k list at 165 fps; partial: IME, high-DPI; a11y gap found) | — | spike folder only |
+| NA-02 | `apps/desktop-gpui` shell: engine attach, tabs, palette, approvals tray | review 2026-12-21 (reduced: attach, three tabs, engine stays up on close. No tray, no single-instance, palette not bound) | NA-01 | single |
+| NA-03 | Chat tab | review 2026-12-21 (reduced: send and show the echo turn. No compare, no promote) | NA-02 | ∥ NA-04 |
+| NA-04 | ACP adapter (`infaix acp` in `apps/cli-rs`, not the engine) | review 2026-12-21 | — | security review |
+| NA-05 | Dev tab: editor, file tree, agent panel, activity timeline, hunk review | review 2026-12-21 (reduced: file list, ropey preview, activity lines. No hunks, no tree-sitter) | NA-02 | single |
+| NA-06 | Dev tab: terminal (portable-pty + alacritty_terminal), git (gix), LSP | review 2026-12-21 (reduced: ConPTY user terminal only. No alacritty grid, no gix, no LSP) | NA-05 | ∥ per piece |
+| NA-07 | Missions engine: tables, API, done-check, stop rules, heartbeat | blocked | P4-01…P4-07 | migration single; security review (budget) |
+| NA-08 | Box manager `apps/boxd` + microsandbox backend, `none` fallback | blocked | OD-27 | single; security review |
+| NA-09 | Cowork tab UI | review 2026-12-21 (reduced: team list and one Lead session. Isolation is none. Real board waits on NA-07) | NA-02, NA-07 | single |
+| NA-10 | CLI `infaix mission *` | blocked | NA-07 | ∥ NA-09 |
+
 ## Follow-ups ready now (no approval needed) — details in `docs/ai/HANDOFF.md` §6.1
 
 | ID | Task | Status | Writer / review |

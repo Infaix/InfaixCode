@@ -1,0 +1,22 @@
+[package]
+name = "infaix-desktop-gpui"
+version = "0.1.0"
+description = "InfaixCode native desktop: Chat, Dev, Cowork"
+authors = ["Infaix"]
+edition = "2024"
+publish = false
+
+# assumes OD-26, OD-28. Terminal client stays apps/cli-rs.
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+unicode-segmentation = "=1.14.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+ureq = { version = "=3.6.0", default-features = false, features = ["json"] }
+ropey = "=1.6.1"
+portable-pty = "=0.9.0"
+
+[[bin]]
+name = "infaix-desktop"
+path = "src/main.rs"

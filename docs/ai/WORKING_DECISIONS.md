@@ -18,6 +18,8 @@ These are the audit's recommended options from `docs/OPEN_DECISIONS.md`. Agents 
 | OD-10 | One retry layer (gate); Pi retries off; adapter injects `Idempotency-Key`; compaction is a metered request | recommended |
 | OD-13 | Exact pins (no `^`) for Pi, sandbox-runtime, keyring, node-pty; caret ok for dev tooling | recommended |
 | OD-14 | Phase 0 includes P0-13…P0-16 | recommended |
+| OD-26 | GPUI desktop client on the Node engine | decided (Cedric 2026-12-21; OD-28) |
+| OD-28 | Rust desktop, separate terminal client, Node core until a later rewrite | decided |
 
 ## Still open — do NOT assume, do NOT build on
 

@@ -1,6 +1,6 @@
 # STATE — read first, update last
 
-Last updated: 2026-12-21 · by: Grok (folder workspace, keys file, UI revamp)
+Last updated: 2026-12-21 · by: Grok (GPUI desktop, ACP, native architecture)
 
 ## Snapshot
 
@@ -8,7 +8,7 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 - Architecture v2: complete, 8 docs, agreed by Cedric (formal "Accepted" marking pending OD-01).
 - Plan: `docs/ai/PHASES.md` (every step to "harness ready"), `docs/HARNESS_FEATURES.md` (HF-01…16), `docs/CLIENTS_SPEC.md`.
-- Code: engine, gate, worker, Node CLI, Rust CLI/TUI, web app, Tauri desktop shell. Built: P1-01…P1-15 (reduced form, see OD-17…OD-22), P2-01 (Rust ratatui TUI, OD-24), P2-03 (Tauri shell with tray + single-instance), P2-07 (web paste-key UI + visible keys folder), P2-08…P2-11, P3-09, P3-10 (`review`). Web UI is a three-column workbench (files/sessions | conversation | code + Providers first) with folder Open/Browse and `@` mentions. `npm test` → 487 pass, 0 fail, incl. real-process e2e, the Rust CLI suite, and keys/file tests (Windows 11, Node 24.19.0).
+- Code: engine, gate, worker, Node CLI, Rust CLI/TUI, web app, Tauri desktop shell, and a Rust GPUI desktop (`apps/desktop-gpui`) with Chat, Dev, and Cowork. The terminal client stays `apps/cli-rs`, including `infaix acp`. Built: P1-01…P1-15 (reduced form, see OD-17…OD-22), P2-01, P2-03, P2-07, P2-08…P2-11, P3-09, P3-10, NA-01…NA-06 and NA-09 in reduced form (`review`). `npm test` → 489 pass, 0 fail (Windows 11, Node 24.19.0).
 - Plan deviations (open, Cedric decides): OD-17 built before Phase 0 exit · OD-18 no pnpm/tsconfig/typecheck/lint/depcruise/CI, zero deps · OD-19 own agent loop instead of Pi SDK · OD-20 no Zod · OD-21 no sandbox, bypass disabled · OD-22 provider keys in a 0600 file, not the keyring · OD-23 ADR-018 (Experiential Labs) is stale — they now have a public API · OD-24 clients in Rust, engine/gate/worker stay Node · OD-25 human-editable keys file in `%USERPROFILE%\InfaixCode`.
 - Spikes: Wave A on Windows — P0-06 review, P0-14 done, P0-16 partial, P0-08 partial. Not run: P0-01, P0-07, Waves B–D, cross-OS.
 - Git: `main` has docs, spikes and the P1-01…P1-10 slice (`0f0f69e`). Branch **`P1-11-P3-10-harness-features`** has the HF build and two security fixes on top of `main` (`git log --oneline main..P1-11-P3-10-harness-features`), **not merged**. No remote.
@@ -39,6 +39,33 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 - Windows process-tree cleanup mechanism undecided (OD-11); code uses `taskkill /T /F`.
 
 ## Session log (newest first, append only)
+
+### 2026-12-21 — GPUI desktop, ACP, native architecture (Grok)
+- Did: adopted OD-26 and recorded OD-28. The desktop app is Rust GPUI. The terminal client stays `apps/cli-rs`. The Node engine, gate, and worker stay. Expanded `docs/NATIVE_APP_SPEC.md` §12 with Cedric's reference repos. Finished NA-01 (`docs/spikes/NA-01.md`): GPUI 0.3.0 window, 10,000-line scroll at 165 fps, p99 8.61 ms, 0 frames over 16.7 ms, scale 1.0. IME is wired and was not typed. Built `apps/desktop-gpui` (Chat, Dev with ropey and a separate ConPTY terminal, Cowork team list). Added `infaix acp` (newline JSON-RPC, echo turns, approvals forwarded). Pins D-31…D-34.
+- Evidence: `spikes\NA-01-gpui\target\release\na01-gpui-spike.exe --bench` → avg 165.0 fps. Isolated GPUI launch: `/health` 200, engine still up after the window closed, then that engine was killed. `npm test` → 489 pass, 0 fail, including the ACP echo turn. `cargo test --manifest-path apps/cli-rs/Cargo.toml` → 11 pass.
+- Incident: a smoke script assigned `$home` in PowerShell, which is the user profile, and its cleanup line ran `Remove-Item` on `C:\Users\Cewet`. `C:\Users\Cewet\.cargo` was deleted. Desktop, Documents, AppData, `.gitconfig`, `.infaix`, and `InfaixCode` were still there afterwards. `.ssh` is absent; this session does not know if it existed before. Cargo and rustc were put back as proxies to the existing toolchain at `.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin`. `rustup.exe` itself is not restored. The mistaken engine files under the profile (`run`, `logs`, `keys`, `infaix.db`, `gate.db`) were removed. The real `~/.infaix` engine was left running (`/health` 200).
+- Not done: GPUI tray, single-instance, bound command palette, compare mode, hunk review, tree-sitter, alacritty grid, gix, LSP, real mission tables, boxes. ACP still needs a fresh-session security review. Not committed.
+- Next: Cedric checks the profile (especially `.ssh` and whether `rustup` should be reinstalled). Then NA-05 hunk review, or FU-01.
+
+
+
+### 2026-12-21 — NA-01 GPUI spike (Claude)
+- Did: built `spikes/NA-01-gpui` (gpui 0.3.0 + gpui_platform 0.3.0; text input copied from gpui's Apache-2.0 `input` example; 10k-line `uniform_list`; `--bench` auto-scroll with frame timing). Grok ran the same spike in parallel and wrote `docs/spikes/NA-01.md`; Claude appended a second run, idle cost, and the accessibility gap there. NA-01 → review.
+- Evidence: `cargo build --release` exit 0, no warnings, exe 13.1 MB. `--bench` → 3266 frames, 165 fps avg (165 Hz display), p99 9.08 ms, 0 frames > 16.7 ms. Idle 49 MB private, ~3.6 % of one core. UIA sees no app content. `npm test` → see below.
+- Not done: IME composition (no IME installed), high-DPI (only scale 1.0 here). Cedric then approved OD-26 (2026-12-21); NA-02 is unblocked.
+- Note: Grok is working in this checkout at the same time (`apps/desktop-gpui/`, `apps/cli-rs/src/acp.rs`, OD-28). Coordinate before editing those.
+
+### 2026-12-21 — native app spec: Chat · Dev · Cowork (Claude)
+- Did: wrote `docs/NATIVE_APP_SPEC.md` (proposal): GPUI desktop client with Chat, Dev (Cursor-style, shows every read/edit/command, per-hunk review) and Cowork (persistent Dot swarms with a done-check, stop rules, one microVM box per Dot) tabs, built on the Node engine and Phase 4 orchestration. Proposed tickets NA-01…NA-10 and decisions OD-26 (GPUI client) / OD-27 (box backend). Reference repos verified on GitHub (stars, licence, activity).
+- Then, at Cedric's request: recorded OD-26 (GPUI client) and OD-27 (box backend) in `OPEN_DECISIONS.md` as **recommended**; added NA-01…NA-10 to `TASKS.md` and a "Native app track" section of cards to `PHASES.md`. No code.
+- Evidence: `npm test` → 488 pass, 0 fail.
+- Next: Cedric decides OD-26/OD-27. Ready now without a decision: NA-01 GPUI Windows spike, NA-04 ACP adapter.
+
+### 2026-12-21 — keys folder default-home fix (Grok)
+- Did: the engine always passes `INFAIX_HOME` to the gate, so the gate was reading `~/.infaix/keys/api-keys.env` instead of `%USERPROFILE%\InfaixCode\api-keys.env`. `keysFolder()` now keeps the visible folder for the default data home.
+- Files: `packages/platform/src/keysfile.ts`, `tests/p2-keys-default-home.test.ts`, `docs/ai/STATE.md`.
+- Evidence: NVIDIA key in the visible file authenticated and listed 33 models. OpenRouter env key listed 451. Experiential env key listed 331. `npm test` → 488 pass, 0 fail. Default engine left running.
+- Next: pick a listed NVIDIA/OpenRouter/Experiential route in the app. NVIDIA chat may still be spend-denied while prices are unclassified.
 
 ### 2026-12-21 — folder workspace, keys file, UI revamp (Grok)
 - Did: added a visible Notepad keys folder at `%USERPROFILE%\InfaixCode\api-keys.env` (isolated runs use `$INFAIX_HOME/keys`). Gate reads that file; paste-in-app writes it; UI shows the path, Open folder, Reload keys. App can Open/Browse a local folder, list/preview files, `@` mention files, and start the session on that root. Web UI restyled toward Hermes-quiet / DeepSeek three-column with a deep-sea palette. Recorded OD-25.

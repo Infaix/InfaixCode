@@ -36,9 +36,9 @@ Written 2026-12-17 after the P1-11…P3-10 build. Read this whole file once (10 
 | Gate | `apps/gate/src/` | spend gate, own DB, providers (echo, ollama, openrouter, deepseek, nvidia, **experiential**), catalog + paste-key upsert, eligibility, budgets, route tokens with optional USD cap |
 | Worker | `apps/worker/src/main.ts` | one child process per run, JSONL over stdio, env scrubbed |
 | Engine | `apps/engine/src/` | HTTP API + SSE (`server.ts`), harness routes (`harness.ts`), supervisor, settings, instructions, commands, `/init`, subagents, contained `/v1/files` `/v1/file` `/v1/mentions` `/v1/workspace`, keys path proxy |
-| CLI | `apps/cli/src/` and `apps/cli-rs/` | Node REPL kept for existing tests. Rust TUI/headless client (`infaix`) attaches over HTTP+SSE. OD-24 |
+| CLI | `apps/cli/src/` and `apps/cli-rs/` | Node REPL kept for existing tests. Rust TUI/headless client (`infaix`) attaches over HTTP+SSE. `infaix acp` speaks Agent Client Protocol on stdio and drives the engine. OD-24, OD-28 |
 | Web app | `apps/engine/public/` | three-column workbench (files/sessions, conversation, code + Providers first). Folder Open/Browse, file preview, `@` mentions, paste-key cards, visible keys folder. Design data: `DESIGN.md` |
-| Desktop | `apps/desktop/src-tauri/` | P2-03 Tauri 2 shell: start/attach engine, open web UI, tray, single-instance, hide-on-close, quit leaves engine running. No updater/bundled Node yet |
+| Desktop | `apps/desktop/src-tauri/` and `apps/desktop-gpui/` | Tauri shell still opens the web UI. GPUI app (OD-26, OD-28) has Chat, Dev, and Cowork tabs, attaches to the engine, and leaves it running on close. The terminal client stays `apps/cli-rs`. Dev has a separate user PTY. No tray or single-instance on the GPUI app yet |
 | Tests | `tests/*.test.ts` | `node:test`; `tests/e2e-harness.test.ts` runs real engine+gate+worker processes |
 
 Feature status by ticket: `docs/ai/TASKS.md` (the "Pulled forward" table lists every HF ticket with what exists and what doesn't). HF spec: `docs/HARNESS_FEATURES.md`.

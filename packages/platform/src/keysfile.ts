@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { ensureDir, infaixHome } from "./paths.ts";
 import { writeFileAtomic } from "./atomic.ts";
+import { isWindows } from "./process.ts";
 
 /** Env names the gate already understands. File keys use the same names. */
 export const PROVIDER_ENV: Record<string, string[]> = {
@@ -38,12 +39,26 @@ Default data for the engine still lives in a hidden folder. This keys folder is 
   ${"%USERPROFILE%"}\\InfaixCode\\api-keys.env
 `;
 
+function samePath(left: string, right: string): boolean {
+  const a = path.resolve(left);
+  const b = path.resolve(right);
+  return isWindows() ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function defaultDataHome(): string {
+  return path.join(os.homedir(), ".infaix");
+}
+
 /**
- * Visible keys folder. Isolated tests set INFAIX_HOME, so they stay under that home.
- * The default home uses %USERPROFILE%\\InfaixCode so the path is easy to find.
+ * Visible keys folder. Isolated tests set INFAIX_HOME to a temp dir, so they stay under that home.
+ * The engine always passes INFAIX_HOME to the gate, including the default ~/.infaix home.
+ * That default still uses %USERPROFILE%\\InfaixCode so the path stays easy to find.
  */
 export function keysFolder(): string {
-  if (process.env.INFAIX_HOME) return path.join(infaixHome(), "keys");
+  const home = infaixHome();
+  if (process.env.INFAIX_HOME && !samePath(home, defaultDataHome())) {
+    return path.join(home, "keys");
+  }
   return path.join(os.homedir(), "InfaixCode");
 }
 

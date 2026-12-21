@@ -51,6 +51,10 @@ Pin policy (OD-13): runtime-critical packages are pinned **exactly**; dev toolin
 | D-28 | `serde` / `serde_json` | **1.0.230** / **1.0.157** | MIT/Apache-2.0 | — | `apps/cli-rs`, `apps/desktop` | no | exact pin |
 | D-29 | `tauri` | **2.13.1** | Apache-2.0 OR MIT | — | `apps/desktop` | yes (WebView2) | exact pin; `tray-icon` feature |
 | D-30 | `tauri-plugin-single-instance` | **2.3.7** | Apache-2.0 OR MIT | — | `apps/desktop` | no | exact pin |
+| D-31 | `gpui` / `gpui_platform` | **0.3.0** | Apache-2.0 | — | `apps/desktop-gpui`, NA-01 spike | yes (D3D11) | exact pin; pre-1.0 |
+| D-32 | `unicode-segmentation` | **1.14.0** | MIT OR Apache-2.0 | — | GPUI text input | no | exact pin |
+| D-33 | `ropey` | **1.6.1** | MIT | — | Dev editor buffer | no | exact pin; stable line, not the 2.0 beta |
+| D-34 | `portable-pty` | **0.9.0** | MIT | — | Dev user terminal | yes (ConPTY) | exact pin |
 
 ## 3. Development dependencies
 

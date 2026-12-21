@@ -273,6 +273,26 @@ Order: P4-01 → P4-02 → (P4-03 ∥ P4-04) → P4-05 → (P4-06 ∥ P4-07) →
 
 ---
 
+## Native app track (NA) — Chat · Dev · Cowork
+
+Spec: `docs/NATIVE_APP_SPEC.md` (proposal). Decisions: OD-26 (GPUI client), OD-27 (box backend). Runs alongside Phases 2–4; Cowork needs Phase 4 core.
+Order: NA-01 → NA-02 → (NA-03 ∥ NA-04) → NA-05 → NA-06 → P4-01…P4-07 → NA-07 → NA-08 → NA-09 → NA-10.
+
+| Ticket | Goal | Files | Spec | Tests / accept | Lane |
+|---|---|---|---|---|---|
+| NA-01 | GPUI spike on Windows 11 | `spikes/NA-01-gpui/` | §2 | window, text input, 10k-line scroll at 60 fps, IME, high-DPI; note `docs/spikes/NA-01.md`; go/no-go for OD-26 | single |
+| NA-02 | Shell: engine attach, tab switcher, palette, approvals tray, tray/single instance | `apps/desktop-gpui` | §3 | engine stays up on close; second launch attaches | single |
+| NA-03 | Chat tab | `apps/desktop-gpui/src/chat` | §4 | stream/stop, model switch, compare 2 models, promote to Dev keeps messages | ∥ NA-04 |
+| NA-04 | ACP adapter (`infaix acp`, stdio) | `apps/cli-rs/src/acp.rs` | §8.5 | echo turn over newline JSON-RPC; permissions go through the engine | ∥ NA-03; security review |
+| NA-05 | Dev tab: ropey editor, tree-sitter, file tree, agent panel, activity timeline, per-hunk accept/reject | `apps/desktop-gpui/src/dev` | §5.1–5.3 | §5 acceptance incl. byte-exact rewind | single |
+| NA-06 | Dev tab: terminal, git read, LSP | `apps/desktop-gpui/src/{terminal,git,lsp}` | §5.4–5.5 | ConPTY shell works; diagnostics in Problems; git status matches CLI | ∥ per piece |
+| NA-07 | Missions: migration, API + SSE, done-check runner, stop rules, heartbeat, per-mission gate budget | `apps/engine`, `packages/store/migrations`, `apps/gate` | §6, §8.1–8.3 | §6.5 acceptance: parallel Dots, failed check → new subtask, restart resumes, $0 budget → no paid call | migration single; security review |
+| NA-08 | Box manager + microsandbox backend, `none` fallback with banner | `apps/boxd` | §7 | Dot runs `npm test` in a box; no key in box env; egress denied by default | single; security review |
+| NA-09 | Cowork tab: missions list, team, board, check history, watch box | `apps/desktop-gpui/src/cowork` | §6.5 | live board updates; message to one Dot steers it | single |
+| NA-10 | CLI `infaix mission new/list/show/pause/resume/stop/say/watch` | `apps/cli-rs` | §8.4 | commands + exit codes | ∥ NA-09 |
+
+---
+
 ## Phase 5 — InfaixBrain and Curator
 
 Entry: Phase 3 done (scopes/profiles). Can overlap Phase 4.

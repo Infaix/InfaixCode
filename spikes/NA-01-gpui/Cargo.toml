@@ -1,0 +1,15 @@
+[package]
+name = "na01-gpui-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Throwaway spike (AGENTS.md rule 8). Never imported by apps/ or packages/.
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+unicode-segmentation = "1"
+anyhow = "1"
+
+[profile.release]
+debug = 1

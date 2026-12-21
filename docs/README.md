@@ -20,6 +20,8 @@ Location: `../InfaixCode-Architecture-v2/InfaixCode-docs/` (will move to `docs/a
 
 [CLIENTS_SPEC.md](CLIENTS_SPEC.md) — desktop app and CLI: layouts, views, keybindings, parity matrix, P2-12/P2-13 (OD-16).
 
+[NATIVE_APP_SPEC.md](NATIVE_APP_SPEC.md) — GPUI desktop: Chat, Dev, Cowork. Adopted for the client (OD-26, OD-28). The terminal client stays separate.
+
 ## Phase 0 audit set (2026-12-07)
 
 | File | Purpose |
