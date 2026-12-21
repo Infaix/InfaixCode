@@ -216,6 +216,7 @@ const FEATURED_PROVIDER_CARDS = [
   { kind: "openrouter", name: "OpenRouter", docsUrl: "https://openrouter.ai/keys", keyHint: "sk-or-…", needsKey: true, experimental: false },
   { kind: "nvidia", name: "NVIDIA NIM", docsUrl: "https://build.nvidia.com/settings/api-keys", keyHint: "nvapi-…", needsKey: true, experimental: false },
   { kind: "experiential", name: "Experiential Labs", docsUrl: "https://docs.experientiallabs.ai/docs/quickstart", keyHint: "xpl_…", needsKey: true, experimental: true },
+  { kind: "opencode-go", name: "OpenCode Go", docsUrl: "https://opencode.ai/docs/console/go", keyHint: "OpenCode key", needsKey: true, experimental: false },
   { kind: "ollama", name: "Ollama", docsUrl: "https://ollama.com", keyHint: "", needsKey: false, experimental: false },
 ];
 

@@ -131,7 +131,7 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
   }
   if (action === "keys" && method === "GET") {
     const location = ensureKeysFolder();
-    const kinds = ["openrouter", "nvidia", "experiential", "deepseek", "openai", "ollama"];
+    const kinds = ["openrouter", "nvidia", "experiential", "deepseek", "openai", "ollama", "opencode-go"];
     const configured: Record<string, boolean> = {};
     for (const kind of kinds) {
       const row = listProviders(db).find((provider) => provider.kind === kind);
@@ -142,7 +142,7 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
   }
   if (action === "keys" && method === "POST" && segments[2] === "reload") {
     ensureKeysFolder();
-    const kinds = ["openrouter", "nvidia", "experiential", "deepseek", "openai", "ollama"];
+    const kinds = ["openrouter", "nvidia", "experiential", "deepseek", "openai", "ollama", "opencode-go"];
     const results: Array<Record<string, unknown>> = [];
     for (const kind of kinds) {
       const key = readProviderKeyFromFile(kind);
@@ -362,7 +362,13 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
   const onClose = () => controller.abort();
   req.on("close", onClose);
   try {
-    const result = await chat(route.kind, { kind: route.kind, baseUrl: route.base_url, apiKey: key.value }, body, controller.signal);
+    const result = await chat(
+      route.kind,
+      { kind: route.kind, baseUrl: route.base_url, apiKey: key.value },
+      body,
+      controller.signal,
+      routeToken.session_id,
+    );
     const usage = (result.json.usage ?? {}) as Record<string, unknown>;
     const inputTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || Math.ceil(promptChars / 4);
     const outputTokens =

@@ -6,7 +6,7 @@ Cedric's own AI coding harness, designed from the OpenCode and DeepSeek Harness 
 
 **Status (2026-12-21):** architecture v2 complete; Phase 0 partly validated; **working code** — engine, gate, worker, Node CLI, Rust CLI/TUI, web app, a Tauri shell, and a Rust GPUI desktop (`apps/desktop-gpui`) with Chat, Dev, and Cowork. The terminal client stays separate. Built ahead of the Phase 0 exit with recorded deviations (OD-17…OD-28). Run Node CLI: `npm run infaix` (REPL) or `npm run infaix -- -p "<task>"`. Rust CLI: [`apps/cli-rs/README.md`](apps/cli-rs/README.md). GPUI desktop: [`apps/desktop-gpui/README.md`](apps/desktop-gpui/README.md). Tauri shell: [`apps/desktop/README.md`](apps/desktop/README.md). Test: `npm test`.
 
-API keys: paste them in the app under **Providers**, or edit `%USERPROFILE%\InfaixCode\api-keys.env` in Notepad and click **Reload keys**. `infaix keys` prints that path. Open a local folder from the top bar (**Open** / **Browse**); the Files rail lists it.
+API keys: paste them in the app under **Providers**, or edit `%USERPROFILE%\InfaixCode\api-keys.env` in Notepad and click **Reload keys**. `infaix keys` prints that path. OpenCode Go uses `OPENCODE_API_KEY`. Open a local folder from the top bar (**Open** / **Browse**); the Files rail lists it.
 
 ## Start here
 
@@ -31,7 +31,7 @@ packages/         contracts, platform, security, store (+ migrations), runtime (
 tests/            node:test suites incl. tests/e2e-harness.test.ts (real processes)
 docs/             audit, plan, decisions, HARNESS_FEATURES, CLIENTS_SPEC; docs/ai/ = agent working files
 docs/spikes/      Phase 0 result notes          spikes/  throwaway Phase 0 experiments
-DESIGN.md         web/desktop visual direction (deep-sea, Hermes-quiet chrome)
+DESIGN.md         web/desktop visual direction (Hermes navy portal chrome)
 InfaixCode-Architecture-v2/InfaixCode-docs/   eight architecture documents (authoritative)
 ```
 

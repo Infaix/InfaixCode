@@ -47,7 +47,7 @@ fn open_shell(system: &dyn PtySystem, lines: Arc<Mutex<Vec<String>>>) -> Result<
         })
         .map_err(|err| err.to_string())?;
     let mut command = CommandBuilder::new(if cfg!(windows) { "cmd.exe" } else { "sh" });
-    for key in ["NVIDIA_API_KEY", "OPENROUTER_API_KEY", "EXPLABS_API_KEY", "INFAIX_GATE_ADMIN_TOKEN"] {
+    for key in ["NVIDIA_API_KEY", "OPENROUTER_API_KEY", "EXPLABS_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "INFAIX_GATE_ADMIN_TOKEN"] {
         command.env_remove(key);
     }
     let _child = pair.slave.spawn_command(command).map_err(|err| err.to_string())?;

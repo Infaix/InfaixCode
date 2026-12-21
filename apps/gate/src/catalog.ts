@@ -36,6 +36,14 @@ export const FEATURED_PROVIDERS: CatalogKind[] = [
     experimental: true,
   },
   {
+    kind: "opencode-go",
+    name: "OpenCode Go",
+    docsUrl: "https://opencode.ai/docs/console/go",
+    keyHint: "OpenCode key",
+    needsKey: true,
+    experimental: false,
+  },
+  {
     kind: "ollama",
     name: "Ollama",
     docsUrl: "https://ollama.com",

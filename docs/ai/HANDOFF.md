@@ -7,7 +7,7 @@ Written 2026-12-17 after the P1-11…P3-10 build. Read this whole file once (10 
 ## 1. Your first 10 minutes (do these, in order)
 
 1. Read `AGENTS.md`, then this file, then `docs/ai/STATE.md` (Snapshot + newest session-log entry) and `docs/ai/TASKS.md`.
-2. Check the branch. The last work lives on branch **`P1-11-P3-10-harness-features`** (several commits on top of `main`, not merged, no remote):
+2. Check the branch. The last work lives on branch **`P1-11-P3-10-harness-features`** (commits on top of `main`, not merged; remote `origin` is `https://github.com/Infaix/InfaixCode.git`):
    ```bash
    git branch --show-current
    git log --oneline main..P1-11-P3-10-harness-features   # what is not on main yet
@@ -33,11 +33,11 @@ Written 2026-12-17 after the P1-11…P3-10 build. Read this whole file once (10 
 | Security | `packages/security/src/` | `evaluateTool` (modes, allow/deny, hardline), `resolveWithin` (realpath containment), redaction |
 | Store | `packages/store/src/`, `migrations/0001,0002` | SQLite via `node:sqlite`; events, sessions, approvals, usage mirror, checkpoints+todos, fork/history |
 | Runtime | `packages/runtime/src/` | **own** OpenAI-chat agent loop (`loop.ts`), tool host (`tools.ts` + `tools/*`), compaction, hook runner |
-| Gate | `apps/gate/src/` | spend gate, own DB, providers (echo, ollama, openrouter, deepseek, nvidia, **experiential**), catalog + paste-key upsert, eligibility, budgets, route tokens with optional USD cap |
+| Gate | `apps/gate/src/` | spend gate, own DB, providers (echo, ollama, openrouter, deepseek, nvidia, experiential, **opencode-go**), catalog + paste-key upsert, eligibility, budgets, route tokens with optional USD cap |
 | Worker | `apps/worker/src/main.ts` | one child process per run, JSONL over stdio, env scrubbed |
 | Engine | `apps/engine/src/` | HTTP API + SSE (`server.ts`), harness routes (`harness.ts`), supervisor, settings, instructions, commands, `/init`, subagents, contained `/v1/files` `/v1/file` `/v1/mentions` `/v1/workspace`, keys path proxy |
 | CLI | `apps/cli/src/` and `apps/cli-rs/` | Node REPL kept for existing tests. Rust TUI/headless client (`infaix`) attaches over HTTP+SSE. `infaix acp` speaks Agent Client Protocol on stdio and drives the engine. OD-24, OD-28 |
-| Web app | `apps/engine/public/` | three-column workbench (files/sessions, conversation, code + Providers first). Folder Open/Browse, file preview, `@` mentions, paste-key cards, visible keys folder. Design data: `DESIGN.md` |
+| Web app | `apps/engine/public/` | three-column workbench (files/sessions, conversation, code + Providers first). Folder Open/Browse, file preview, `@` mentions, paste-key cards including OpenCode Go, visible keys folder. Design data: `DESIGN.md` (Hermes navy) |
 | Desktop | `apps/desktop/src-tauri/` and `apps/desktop-gpui/` | Tauri shell still opens the web UI. GPUI app (OD-26, OD-28) has Chat, Dev, and Cowork tabs, attaches to the engine, and leaves it running on close. The terminal client stays `apps/cli-rs`. Dev has a separate user PTY. No tray or single-instance on the GPUI app yet |
 | Tests | `tests/*.test.ts` | `node:test`; `tests/e2e-harness.test.ts` runs real engine+gate+worker processes |
 

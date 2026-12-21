@@ -13,6 +13,7 @@ export const PROVIDER_ENV: Record<string, string[]> = {
   experiential: ["EXPLABS_API_KEY", "EXPERIENTIAL_API_KEY"],
   openai: ["OPENAI_API_KEY"],
   ollama: ["OLLAMA_API_KEY"],
+  "opencode-go": ["OPENCODE_API_KEY"],
 };
 
 const TEMPLATE = `# InfaixCode API keys
@@ -27,6 +28,7 @@ EXPLABS_API_KEY=
 DEEPSEEK_API_KEY=
 OPENAI_API_KEY=
 OLLAMA_API_KEY=
+OPENCODE_API_KEY=
 `;
 
 const README = `InfaixCode keys folder
@@ -74,9 +76,34 @@ export function ensureKeysFolder(): { folder: string; file: string } {
   const folder = ensureDir(keysFolder());
   const file = keysFilePath();
   if (!fs.existsSync(file)) writeFileAtomic(file, TEMPLATE, { mode: 0o600 });
+  else ensureTemplateNames(file);
   const readme = keysReadmePath();
   if (!fs.existsSync(readme)) writeFileAtomic(readme, README, { mode: 0o600 });
   return { folder, file };
+}
+
+/** Add blank lines for newly supported key names. Never rewrite a value that is already there. */
+function ensureTemplateNames(file: string): void {
+  let text = "";
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return;
+  }
+  const present = new Set(
+    text
+      .replace(/^\uFEFF/, "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#") && line.includes("="))
+      .map((line) => line.slice(0, line.indexOf("=")).trim()),
+  );
+  const missing = Object.values(PROVIDER_ENV)
+    .flat()
+    .filter((name, index, all) => all.indexOf(name) === index && !present.has(name));
+  if (missing.length === 0) return;
+  const body = text.replace(/\n*$/, "\n") + missing.map((name) => `${name}=`).join("\n") + "\n";
+  writeFileAtomic(file, body, { mode: 0o600 });
 }
 
 export function parseKeysFile(text: string): Record<string, string> {

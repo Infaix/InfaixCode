@@ -1,6 +1,6 @@
 # STATE — read first, update last
 
-Last updated: 2026-12-21 · by: Grok (GPUI desktop, ACP, native architecture)
+Last updated: 2026-12-21 · by: Grok (OpenCode Go keys, Hermes navy UI)
 
 ## Snapshot
 
@@ -8,10 +8,10 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 - Architecture v2: complete, 8 docs, agreed by Cedric (formal "Accepted" marking pending OD-01).
 - Plan: `docs/ai/PHASES.md` (every step to "harness ready"), `docs/HARNESS_FEATURES.md` (HF-01…16), `docs/CLIENTS_SPEC.md`.
-- Code: engine, gate, worker, Node CLI, Rust CLI/TUI, web app, Tauri desktop shell, and a Rust GPUI desktop (`apps/desktop-gpui`) with Chat, Dev, and Cowork. The terminal client stays `apps/cli-rs`, including `infaix acp`. Built: P1-01…P1-15 (reduced form, see OD-17…OD-22), P2-01, P2-03, P2-07, P2-08…P2-11, P3-09, P3-10, NA-01…NA-06 and NA-09 in reduced form (`review`). `npm test` → 489 pass, 0 fail (Windows 11, Node 24.19.0).
+- Code: engine, gate, worker, Node CLI, Rust CLI/TUI, web app, Tauri desktop shell, and a Rust GPUI desktop (`apps/desktop-gpui`) with Chat, Dev, and Cowork. The terminal client stays `apps/cli-rs`, including `infaix acp`. Built: P1-01…P1-15 (reduced form, see OD-17…OD-22), P2-01, P2-03, P2-07, P2-08…P2-11, P3-09, P3-10, NA-01…NA-06 and NA-09 in reduced form (`review`). `npm test` → 494 pass, 0 fail (Windows 11, Node 24.19.0). OpenCode Go is a paste-key provider (`OPENCODE_API_KEY`). The web app and GPUI chrome use the Hermes navy portal palette.
 - Plan deviations (open, Cedric decides): OD-17 built before Phase 0 exit · OD-18 no pnpm/tsconfig/typecheck/lint/depcruise/CI, zero deps · OD-19 own agent loop instead of Pi SDK · OD-20 no Zod · OD-21 no sandbox, bypass disabled · OD-22 provider keys in a 0600 file, not the keyring · OD-23 ADR-018 (Experiential Labs) is stale — they now have a public API · OD-24 clients in Rust, engine/gate/worker stay Node · OD-25 human-editable keys file in `%USERPROFILE%\InfaixCode`.
 - Spikes: Wave A on Windows — P0-06 review, P0-14 done, P0-16 partial, P0-08 partial. Not run: P0-01, P0-07, Waves B–D, cross-OS.
-- Git: `main` has docs, spikes and the P1-01…P1-10 slice (`0f0f69e`). Branch **`P1-11-P3-10-harness-features`** has the HF build and two security fixes on top of `main` (`git log --oneline main..P1-11-P3-10-harness-features`), **not merged**. No remote.
+- Git: `main` has docs, spikes and the P1-01…P1-10 slice (`0f0f69e`). Branch **`P1-11-P3-10-harness-features`** has the HF build and two security fixes on top of `main` (`git log --oneline main..P1-11-P3-10-harness-features`), **not merged**. Remote `origin` is `https://github.com/Infaix/InfaixCode.git`.
 - Machine: Windows 11, Node 24.19.0, npm 11.17.0, git 2.54.0, Ollama present (no tool-calling model pulled), Rust 1.100.1 + MSVC VS 2022 Community + WebView2. **Missing**: pnpm. No `node_modules` in the repo.
 - Subagents: `sonnet`/`opus`/`fable`/default subagent models 404 in this environment (env overrides); pass `model: "haiku"` explicitly and verify every Haiku result yourself.
 
@@ -39,6 +39,12 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 - Windows process-tree cleanup mechanism undecided (OD-11); code uses `taskkill /T /F`.
 
 ## Session log (newest first, append only)
+
+### 2026-12-21 — OpenCode Go keys and Hermes navy UI (Grok)
+- Did: added OpenCode Go as a featured gate provider. Key name `OPENCODE_API_KEY`. Models from `https://opencode.ai/inference/go/v1/models`. Chat at `https://opencode.ai/inference/go/openai/v1/chat/completions` with `User-Agent: InfaixCode/0.1` and `x-opencode-session`. Prices converted from USD per 1M tokens to USD per token. Chat models only. Existing keys files gain a blank `OPENCODE_API_KEY=` line and keep current values. Restyled the web app and GPUI chrome to the Hermes desktop portal navy (`#07071a`) and brand blue (`#0000f2`), reimplemented from the published Hermes tokens, not copied as their stylesheet.
+- Evidence: `npm test` → 494 pass, 0 fail, including `tests/p2-opencode-go.test.ts`. Isolated browser on port 51000: Connect, Providers shows the OpenCode Go paste card, Send is brand blue. Isolated engine killed. Default `~/.infaix` `/health` stayed 200.
+- Not done: no real OpenCode Go key was used, so no live model list. Paid Go models stay `unclassified` like other paid routes, so chat stays spend-denied until a grant path classifies them. Free 0/0 Go models can pass as `verified_free`. GPUI binary was not rebuilt. Full-repo graphify was not run. Credentials still need a fresh-session security review.
+- Next: Cedric pastes an OpenCode Go key in Providers or in `api-keys.env`, clicks Reload keys, then picks a free Go route. Paid routes need the existing spend-grant path.
 
 ### 2026-12-21 — GPUI desktop, ACP, native architecture (Grok)
 - Did: adopted OD-26 and recorded OD-28. The desktop app is Rust GPUI. The terminal client stays `apps/cli-rs`. The Node engine, gate, and worker stay. Expanded `docs/NATIVE_APP_SPEC.md` §12 with Cedric's reference repos. Finished NA-01 (`docs/spikes/NA-01.md`): GPUI 0.3.0 window, 10,000-line scroll at 165 fps, p99 8.61 ms, 0 frames over 16.7 ms, scale 1.0. IME is wired and was not typed. Built `apps/desktop-gpui` (Chat, Dev with ropey and a separate ConPTY terminal, Cowork team list). Added `infaix acp` (newline JSON-RPC, echo turns, approvals forwarded). Pins D-31…D-34.

@@ -54,6 +54,7 @@ describe("P2-07 accounts catalog and paste-key", () => {
     assert.ok(byKind.has("openrouter"));
     assert.ok(byKind.has("nvidia"));
     assert.ok(byKind.has("experiential"));
+    assert.ok(byKind.has("opencode-go"));
     assert.equal(byKind.get("experiential")?.experimental, true);
     assert.equal(byKind.get("openrouter")?.configured, false);
     assert.equal(byKind.get("echo")?.configured, true);

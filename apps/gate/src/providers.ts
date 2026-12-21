@@ -24,8 +24,12 @@ export const DEFAULT_BASE_URLS: Record<string, string> = {
   nvidia: "https://integrate.api.nvidia.com/v1",
   experiential: "https://api.experientiallabs.ai/v1",
   openai: "https://api.openai.com/v1",
+  "opencode-go": "https://opencode.ai/inference/go/openai/v1",
   "openai-compatible": "",
 };
+
+const OPENCODE_GO_MODELS = "https://opencode.ai/inference/go/v1/models";
+const INFAIX_UA = "InfaixCode/0.1";
 
 const LOCAL_KINDS = new Set(["echo", "ollama", "llama.cpp", "lmstudio"]);
 
@@ -96,6 +100,22 @@ function parseListedPrices(model: Record<string, unknown>): Pick<ProviderModel, 
     if (priceIn !== null && priceOut !== null) return classifiedPrices(priceIn, priceOut);
   }
   return { priceIn: null, priceOut: null, free: false, classification: "unclassified" };
+}
+
+/** OpenCode Go lists USD per 1M tokens. The gate stores USD per token. */
+function parseOpenCodeGoPrices(model: Record<string, unknown>): Pick<ProviderModel, "priceIn" | "priceOut" | "free" | "classification"> {
+  const cost = (model.cost ?? {}) as Record<string, unknown>;
+  const text = (cost.text ?? {}) as Record<string, unknown>;
+  const input = (text.input ?? {}) as Record<string, unknown>;
+  const output = (text.output ?? {}) as Record<string, unknown>;
+  const priceIn = perMillion(input.price);
+  const priceOut = perMillion(output.price);
+  return classifiedPrices(priceIn, priceOut);
+}
+
+function perMillion(value: unknown): number | null {
+  const n = finitePrice(value);
+  return n === null ? null : n / 1_000_000;
 }
 
 async function getJson(url: string, headers: Record<string, string>): Promise<Record<string, unknown>> {
@@ -171,6 +191,23 @@ export async function listModels(kind: string, account: AccountContext): Promise
       const id = modelId(model);
       if (!id) continue;
       rows.push({ model: id, ...parseListedPrices(model), local: false });
+    }
+    return rows;
+  }
+  if (kind === "opencode-go") {
+    if (!account.apiKey) {
+      throw new ApiError(ErrorCodes.PROVIDER_ERROR, "OpenCode Go API key required", 401);
+    }
+    const data = await getJson(OPENCODE_GO_MODELS, {
+      ...bearerHeaders(account.apiKey),
+      "user-agent": INFAIX_UA,
+    });
+    const rows: ProviderModel[] = [];
+    for (const model of asModelList(data)) {
+      if (typeof model.type === "string" && model.type !== "chat") continue;
+      const id = modelId(model);
+      if (!id) continue;
+      rows.push({ model: id, ...parseOpenCodeGoPrices(model), local: false });
     }
     return rows;
   }
@@ -345,7 +382,13 @@ function echoReply(body: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
-export async function chat(kind: string, account: AccountContext, body: Record<string, unknown>, signal: AbortSignal): Promise<ChatResult> {
+export async function chat(
+  kind: string,
+  account: AccountContext,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+  sessionId?: string,
+): Promise<ChatResult> {
   if (kind === "echo") return { json: echoReply(body) };
 
   if (!account.baseUrl) {
@@ -356,6 +399,10 @@ export async function chat(kind: string, account: AccountContext, body: Record<s
   if (kind === "openrouter") {
     headers["HTTP-Referer"] = "http://127.0.0.1";
     headers["X-Title"] = "InfaixCode";
+  }
+  if (kind === "opencode-go") {
+    headers["user-agent"] = INFAIX_UA;
+    if (sessionId && !/[\r\n]/.test(sessionId)) headers["x-opencode-session"] = sessionId;
   }
   const response = await fetch(`${account.baseUrl.replace(/\/$/, "")}/chat/completions`, {
     method: "POST",
