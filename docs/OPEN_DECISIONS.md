@@ -157,3 +157,15 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Options:** (a) supersede ADR-018 at M0-06 and document Experiential as a first-class provider; (b) keep ADR-018 and treat the adapter as experimental-only.
 - **Recommendation:** (a). The code path is already experimental-badged in the UI.
 - **Blocks:** nothing technically. **Status:** recommended.
+
+### OD-24 — Clients are Rust; engine, gate and worker stay Node
+- **Issue:** CLIENTS_SPEC and P2-01/P2-03 plan a pi-tui CLI and a Tauri + React desktop. Cedric asked (2026-12-20) to finish the desktop app and CLI and to put the clients in Rust where possible. The working engine, spend gate, worker and 482-test suite are Node 24. Rewriting those in Rust would put spend safety and the only automated check at risk.
+- **Options:** (a) keep engine/gate/worker in Node; ship a Rust CLI/TUI (`apps/cli-rs`) and a Rust Tauri shell (`apps/desktop`) that attach over HTTP+SSE, leaving the Node CLI in place for existing tests; (b) follow the plan literally (pi-tui + React) and defer Rust clients; (c) rewrite the whole stack in Rust.
+- **Recommendation:** (a). Matches DeepSeek Harness / OpenCode (one local host, many clients) and Cedric's current instruction. Record P2-01 as ratatui rather than pi-tui until Cedric decides otherwise.
+- **Blocks:** P2-01 card wording; P2-13 React design system if desktop stays a webview of the engine UI. **Status:** recommended.
+
+### OD-25 — Human-editable API keys file lives in a visible folder
+- **Issue:** Doc 04 and AGENTS.md rule 4 say provider keys live in the OS keyring, read only by the gate. OD-22 already records the 0600 `secrets.json` fallback under the hidden data home (`~/.infaix` or `INFAIX_HOME`). Cedric could not find that path and asked (2026-12-21) for a Notepad-editable keys folder, plus paste-in-app. The code now also reads and writes `%USERPROFILE%\InfaixCode\api-keys.env` (or `$INFAIX_HOME/keys/api-keys.env` when isolated). The gate still owns the values; the engine and UI only see the path and whether a kind has a key.
+- **Options:** (a) keep the visible keys file as the human-editable source, with paste-in-app writing the same file; (b) drop the visible file and teach Cedric the hidden `secrets.json` path; (c) move to the OS keyring and keep a visible export.
+- **Recommendation:** (a) until the keyring lands. File mode 0600 is still advisory on Windows.
+- **Blocks:** FU-01 credentials review must cover the keys file. **Status:** recommended.

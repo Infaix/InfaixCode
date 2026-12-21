@@ -1,0 +1,141 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { ensureDir, infaixHome } from "./paths.ts";
+import { writeFileAtomic } from "./atomic.ts";
+
+/** Env names the gate already understands. File keys use the same names. */
+export const PROVIDER_ENV: Record<string, string[]> = {
+  openrouter: ["OPENROUTER_API_KEY"],
+  deepseek: ["DEEPSEEK_API_KEY"],
+  nvidia: ["NVIDIA_API_KEY"],
+  experiential: ["EXPLABS_API_KEY", "EXPERIENTIAL_API_KEY"],
+  openai: ["OPENAI_API_KEY"],
+  ollama: ["OLLAMA_API_KEY"],
+};
+
+const TEMPLATE = `# InfaixCode API keys
+# Edit this file in Notepad, save, then click Reload keys in the app.
+# One key per line: NAME=value
+# Leave a value empty to skip that provider.
+# Do not share this file. The gate reads it; the app never shows the values.
+
+OPENROUTER_API_KEY=
+NVIDIA_API_KEY=
+EXPLABS_API_KEY=
+DEEPSEEK_API_KEY=
+OPENAI_API_KEY=
+OLLAMA_API_KEY=
+`;
+
+const README = `InfaixCode keys folder
+
+Edit api-keys.env in Notepad. Save the file, then open InfaixCode and click Reload keys.
+
+You can also paste keys in the app under Providers. Pasted keys are written back to api-keys.env.
+
+Default data for the engine still lives in a hidden folder. This keys folder is the one you can find:
+  ${"%USERPROFILE%"}\\InfaixCode\\api-keys.env
+`;
+
+/**
+ * Visible keys folder. Isolated tests set INFAIX_HOME, so they stay under that home.
+ * The default home uses %USERPROFILE%\\InfaixCode so the path is easy to find.
+ */
+export function keysFolder(): string {
+  if (process.env.INFAIX_HOME) return path.join(infaixHome(), "keys");
+  return path.join(os.homedir(), "InfaixCode");
+}
+
+export function keysFilePath(): string {
+  return path.join(keysFolder(), "api-keys.env");
+}
+
+export function keysReadmePath(): string {
+  return path.join(keysFolder(), "README.txt");
+}
+
+export function ensureKeysFolder(): { folder: string; file: string } {
+  const folder = ensureDir(keysFolder());
+  const file = keysFilePath();
+  if (!fs.existsSync(file)) writeFileAtomic(file, TEMPLATE, { mode: 0o600 });
+  const readme = keysReadmePath();
+  if (!fs.existsSync(readme)) writeFileAtomic(readme, README, { mode: 0o600 });
+  return { folder, file };
+}
+
+export function parseKeysFile(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const body = text.replace(/^\uFEFF/, "");
+  for (const raw of body.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const name = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (!/^[A-Z][A-Z0-9_]*$/.test(name)) continue;
+    if (value) out[name] = value;
+  }
+  return out;
+}
+
+export function loadKeysFile(): Record<string, string> {
+  ensureKeysFolder();
+  try {
+    return parseKeysFile(fs.readFileSync(keysFilePath(), "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+export function readProviderKeyFromFile(kind: string): string | undefined {
+  const names = PROVIDER_ENV[kind] ?? [`INFAIX_${kind.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_KEY`];
+  const parsed = loadKeysFile();
+  for (const name of names) {
+    const value = parsed[name];
+    if (value) return value;
+  }
+  return undefined;
+}
+
+export function writeProviderKeyToFile(kind: string, value: string): void {
+  const names = PROVIDER_ENV[kind];
+  const envName = names?.[0] ?? `INFAIX_${kind.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_KEY`;
+  writeKeysFileValue(envName, value);
+}
+
+export function writeKeysFileValue(envName: string, value: string): void {
+  ensureKeysFolder();
+  const file = keysFilePath();
+  let text = "";
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    text = TEMPLATE;
+  }
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  let found = false;
+  const next = lines.map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) return line;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) return line;
+    if (trimmed.slice(0, eq).trim() !== envName) return line;
+    found = true;
+    return `${envName}=${value}`;
+  });
+  if (!found) {
+    if (next.length > 0 && next[next.length - 1] !== "") next.push(`${envName}=${value}`);
+    else next.splice(Math.max(next.length - 1, 0), 0, `${envName}=${value}`);
+  }
+  const body = next.join("\n").replace(/\n*$/, "\n");
+  writeFileAtomic(file, body, { mode: 0o600 });
+}
+
+export function keysFileHasKind(kind: string): boolean {
+  return Boolean(readProviderKeyFromFile(kind));
+}

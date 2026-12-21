@@ -24,7 +24,8 @@ import {
 } from "#store";
 import type { Db } from "#store";
 import { redactSecrets } from "#security";
-import { dataPath } from "#platform";
+import { dataPath, ensureKeysFolder, keysFilePath, keysFolder, openPath, pickFolder } from "#platform";
+import { listProjectFiles, mentionProjectFiles, readProjectFile, requireProjectDir } from "./files.ts";
 import { abortRun, decideToolApproval, getRun, startRun, type SupervisorDeps } from "./supervisor.ts";
 import { assertModeAllowed, checkpointForTurn, engineHook, handleHarnessRoute, isMode, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
 
@@ -320,6 +321,63 @@ export function createHandler(state: EngineState) {
         return;
       }
 
+      if (pathname === "/v1/keys" && req.method === "GET") {
+        try {
+          sendJson(res, 200, await gateAdmin(state, "/keys"));
+        } catch {
+          const location = ensureKeysFolder();
+          sendJson(res, 200, { folder: location.folder, file: location.file, configured: {}, gate: "down" });
+        }
+        return;
+      }
+      if (pathname === "/v1/keys/reload" && req.method === "POST") {
+        sendJson(res, 200, await gateAdmin(state, "/keys/reload", { method: "POST", body: "{}" }));
+        return;
+      }
+      if (pathname === "/v1/keys/open" && req.method === "POST") {
+        const location = ensureKeysFolder();
+        openPath(location.folder);
+        sendJson(res, 200, { ok: true, folder: location.folder, file: location.file });
+        return;
+      }
+
+      if (pathname === "/v1/files" && req.method === "GET") {
+        const root = url.searchParams.get("root") ?? "";
+        const relative = url.searchParams.get("path") ?? "";
+        sendJson(res, 200, listProjectFiles(root, relative));
+        return;
+      }
+      if (pathname === "/v1/file" && req.method === "GET") {
+        const root = url.searchParams.get("root") ?? "";
+        const relative = url.searchParams.get("path") ?? "";
+        sendJson(res, 200, readProjectFile(root, relative));
+        return;
+      }
+      if (pathname === "/v1/mentions" && req.method === "GET") {
+        const root = url.searchParams.get("root") ?? "";
+        const query = url.searchParams.get("q") ?? "";
+        sendJson(res, 200, { files: mentionProjectFiles(root, query) });
+        return;
+      }
+      if (pathname === "/v1/workspace/pick" && req.method === "POST") {
+        const picked = await pickFolder();
+        sendJson(res, 200, { path: picked ?? null });
+        return;
+      }
+      if (pathname === "/v1/workspace" && req.method === "POST") {
+        const body = await readBody(req);
+        const rootPath = typeof body.rootPath === "string" ? body.rootPath.trim() : "";
+        const real = requireProjectDir(rootPath);
+        const existing = findProjectByRoot(state.db, real) ?? findProjectByRoot(state.db, rootPath);
+        if (existing) {
+          sendJson(res, 200, existing);
+          return;
+        }
+        const project = createProject(state.db, { name: path.basename(real) || real, rootPath: real });
+        sendJson(res, 201, project);
+        return;
+      }
+
       if (pathname === "/v1/projects" && req.method === "GET") {
         sendJson(res, 200, listProjects(state.db));
         return;
@@ -572,6 +630,7 @@ export function createHandler(state: EngineState) {
         const checks = [
           { name: "node", ok: Number(process.versions.node.split(".")[0]) >= 24, detail: process.version },
           { name: "home", ok: fs.existsSync(dataPath()), detail: dataPath() },
+          { name: "keys", ok: fs.existsSync(keysFilePath()), detail: keysFolder() },
           { name: "gate", ok: up, detail: state.gateUrl },
           { name: "providers", ok: providers.length > 0, detail: `${providers.length} provider(s)` },
           { name: "models", ok: models.length > 0, detail: `${models.length} model(s)` },

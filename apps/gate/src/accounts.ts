@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { ApiError, ErrorCodes, ulid } from "#contracts";
-import { setSecret } from "#platform";
+import { setSecret, writeProviderKeyToFile } from "#platform";
 import { redactSecrets } from "#security";
 import { FEATURED_PROVIDERS, EXTRA_KINDS, defaultBaseUrl } from "./catalog.ts";
 import { resolveProviderKey } from "./credentials.ts";
@@ -163,6 +163,7 @@ export async function saveProviderKey(
 
   const keyRef = provider.key_ref || `provider:${ulid()}`;
   setSecret(keyRef, apiKey);
+  writeProviderKeyToFile(kind, apiKey);
   updateProviderKeyRef(db, provider.id, keyRef);
   provider = getProvider(db, provider.id) ?? { ...provider, key_ref: keyRef };
 

@@ -1,7 +1,19 @@
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
-import { dataPath, ensureDir, gateAdminTokenPath, randomToken, readJson, writeJson } from "#platform";
+import {
+  dataPath,
+  ensureDir,
+  ensureKeysFolder,
+  gateAdminTokenPath,
+  keysFileHasKind,
+  keysFilePath,
+  keysFolder,
+  readProviderKeyFromFile,
+  randomToken,
+  readJson,
+  writeJson,
+} from "#platform";
 import { ApiError, ErrorCodes, errorBody, ulid } from "#contracts";
 import { redactSecrets } from "#security";
 import { DEFAULT_BASE_URLS, chat, isLocalProvider, listModels } from "./providers.ts";
@@ -37,6 +49,7 @@ const adminToken =
 
 ensureDir(dataPath("run"));
 writeJson(gateAdminTokenPath(), { token: adminToken }, { mode: 0o600 });
+ensureKeysFolder();
 
 const db = openGateDb();
 
@@ -116,6 +129,35 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     sendJson(res, 200, listCatalog(db));
     return;
   }
+  if (action === "keys" && method === "GET") {
+    const location = ensureKeysFolder();
+    const kinds = ["openrouter", "nvidia", "experiential", "deepseek", "openai", "ollama"];
+    const configured: Record<string, boolean> = {};
+    for (const kind of kinds) {
+      const row = listProviders(db).find((provider) => provider.kind === kind);
+      configured[kind] = Boolean(resolveProviderKey(kind, row?.key_ref).value) || keysFileHasKind(kind);
+    }
+    sendJson(res, 200, { folder: location.folder, file: location.file, configured });
+    return;
+  }
+  if (action === "keys" && method === "POST" && segments[2] === "reload") {
+    ensureKeysFolder();
+    const kinds = ["openrouter", "nvidia", "experiential", "deepseek", "openai", "ollama"];
+    const results: Array<Record<string, unknown>> = [];
+    for (const kind of kinds) {
+      const key = readProviderKeyFromFile(kind);
+      if (!key) continue;
+      const saved = await saveProviderKey(db, { kind, apiKey: key });
+      results.push({
+        kind,
+        synced: saved.synced,
+        ok: saved.test.ok,
+        ...(saved.syncError ? { syncError: saved.syncError } : {}),
+      });
+    }
+    sendJson(res, 200, { folder: keysFolder(), file: keysFilePath(), results });
+    return;
+  }
   if (action === "providers" && method === "POST" && segments[2] && segments[3] === "sync") {
     const count = await syncProvider(segments[2]);
     sendJson(res, 200, { ok: true, synced: count });
@@ -144,8 +186,9 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     if (kind !== "echo" && !baseUrl) throw new ApiError(ErrorCodes.BAD_REQUEST, "baseUrl is required for this provider kind");
     const keyRef = typeof body.apiKey === "string" && body.apiKey ? `provider:${ulid()}` : typeof body.keyRef === "string" ? body.keyRef : null;
     if (keyRef && typeof body.apiKey === "string" && body.apiKey) {
-      const { setSecret } = await import("#platform");
+      const { setSecret, writeProviderKeyToFile } = await import("#platform");
       setSecret(keyRef, body.apiKey);
+      writeProviderKeyToFile(kind, body.apiKey);
     }
     const provider = addProvider(db, { kind, name: typeof body.name === "string" ? body.name : undefined, baseUrl, keyRef });
     let synced = 0;

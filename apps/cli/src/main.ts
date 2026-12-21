@@ -59,6 +59,7 @@ Headless options:
   infaix sessions              Session management
   infaix models                Model registry
   infaix providers             Provider accounts (ls|add <kind>|set-key <kind>|test <id>|rm <id>)
+  infaix keys                  Print the editable API keys folder
   infaix approvals             Tool/spend approvals
   infaix usage                 Usage report
   infaix doctor                Diagnostics
@@ -118,6 +119,28 @@ Headless options:
 
   const command = argv[0];
   const rest = argv.slice(1);
+
+  if (command === "keys") {
+    const { ensureKeysFolder } = await import("#platform");
+    const location = ensureKeysFolder();
+    if (rest[0] === "reload") {
+      const discovery = await ensureEngine();
+      const client = new EngineClient(discovery);
+      const result = await client.api<{ results?: Array<{ kind: string; synced?: number; syncError?: string }> }>("/v1/keys/reload", {
+        method: "POST",
+        body: {},
+      });
+      console.log(location.file);
+      for (const row of result.results ?? []) {
+        console.log(`${row.kind}: ${row.syncError ? row.syncError : `${row.synced ?? 0} models`}`);
+      }
+      return 0;
+    }
+    console.log(location.folder);
+    console.log(location.file);
+    console.log("Edit api-keys.env in Notepad, save, then: infaix keys reload");
+    return 0;
+  }
 
   const discovery = await ensureEngine();
   const client = new EngineClient(discovery);

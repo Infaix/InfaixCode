@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{Manager, Url};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, Url, WindowEvent};
 
 const ENGINE_WAIT: Duration = Duration::from_secs(30);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
@@ -23,31 +25,100 @@ struct Discovery {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            show_main(app);
+        }))
         .setup(|app| {
-            let handle = app.handle().clone();
-            thread::spawn(move || match ensure_engine() {
-                Ok(discovery) => {
-                    let url = app_url(&discovery);
-                    if let Some(window) = handle.get_webview_window("main") {
-                        if let Ok(parsed) = url.parse::<Url>() {
-                            let _ = window.navigate(parsed);
-                        }
+            let open = MenuItem::with_id(app, "open", "Open InfaixCode", true, None::<&str>)?;
+            let restart = MenuItem::with_id(app, "restart", "Restart engine", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &restart, &quit])?;
+            let mut tray = TrayIconBuilder::with_id("main")
+                .menu(&menu)
+                .tooltip("InfaixCode · starting engine")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => show_main(app),
+                    "restart" => start_engine_async(app.clone()),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
                     }
-                }
-                Err(message) => {
-                    eprintln!("infaix-desktop: {message}");
-                    if let Some(window) = handle.get_webview_window("main") {
-                        let escaped = js_string(&message);
-                        let _ = window.eval(&format!(
-                            "document.body.textContent = {escaped};"
-                        ));
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+
+            if let Some(window) = app.get_webview_window("main") {
+                let hide_handle = window.clone();
+                window.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = hide_handle.hide();
                     }
+                });
+            }
+
+            start_engine_async(app.handle().clone());
+            let status_handle = app.handle().clone();
+            thread::spawn(move || loop {
+                thread::sleep(Duration::from_secs(5));
+                let up = read_discovery().is_some_and(|discovery| health_ok(discovery.port));
+                if let Some(tray) = status_handle.tray_by_id("main") {
+                    let _ = tray.set_tooltip(Some(if up {
+                        "InfaixCode · engine ok"
+                    } else {
+                        "InfaixCode · engine down"
+                    }));
                 }
             });
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("error while running InfaixCode desktop");
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn start_engine_async(handle: AppHandle) {
+    thread::spawn(move || match ensure_engine() {
+        Ok(discovery) => {
+            let url = app_url(&discovery);
+            if let Some(window) = handle.get_webview_window("main") {
+                if let Ok(parsed) = url.parse::<Url>() {
+                    let _ = window.navigate(parsed);
+                }
+            }
+            if let Some(tray) = handle.tray_by_id("main") {
+                let _ = tray.set_tooltip(Some("InfaixCode · engine ok"));
+            }
+        }
+        Err(message) => {
+            eprintln!("infaix-desktop: {message}");
+            if let Some(window) = handle.get_webview_window("main") {
+                let escaped = js_string(&format!("{message} Use the tray menu to restart the engine."));
+                let _ = window.eval(&format!("document.body.textContent = {escaped};"));
+            }
+            if let Some(tray) = handle.tray_by_id("main") {
+                let _ = tray.set_tooltip(Some("InfaixCode · engine down"));
+            }
+        }
+    });
 }
 
 fn ensure_engine() -> Result<Discovery, String> {

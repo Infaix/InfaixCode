@@ -11,13 +11,13 @@ Written 2026-12-17 after the P1-11…P3-10 build. Read this whole file once (10 
    ```bash
    git branch --show-current
    git log --oneline main..P1-11-P3-10-harness-features   # what is not on main yet
-   git status --short        # currently dirty: uncommitted P2-07 paste-key, P2-03 desktop, UI redesign, CLI chrome
+   git status --short        # currently dirty: uncommitted P2-07 paste-key, P2-03 desktop, Rust CLI, UI redesign
    ```
    If Cedric has not merged it yet, **ask him** whether to merge before you branch for new work. Never merge, push or create remotes yourself (AGENTS.md rule 9).
 3. Check the toolchain and the baseline:
    ```bash
    node --version            # v24.x (repo .nvmrc = 24; last run: 24.19.0)
-   npm test                  # expect: tests 479, pass 479, fail 0  (~12 s on this machine; includes real-process e2e)
+   npm test                  # expect: fully green (includes real-process e2e, Rust CLI suite, keys-folder and file-browse tests)
    ```
    If the baseline is not green, stop and fix or report that first — do not build on a red tree.
 4. Pick one ticket from §6, set it to `doing` in `docs/ai/TASKS.md` with the date, and work only that ticket. Use the matching prompt in `docs/ai/AGENT_PROMPTS.md` (A spike · B build · C security review · D doc maintenance · E is the starter prompt Cedric pastes to begin a session like this one).
@@ -29,16 +29,16 @@ Written 2026-12-17 after the P1-11…P3-10 build. Read this whole file once (10 
 | Layer | Where | State |
 |---|---|---|
 | Contracts | `packages/contracts/src/` | events, errors, ids (ULID), API + worker-IPC types (`api.ts`) |
-| Platform | `packages/platform/src/` | paths (`INFAIX_HOME` override), atomic writes, secrets file, `shellCommand`/`killTree`/`spawnNode` |
+| Platform | `packages/platform/src/` | paths (`INFAIX_HOME` override), atomic writes, secrets file, visible keys folder (`keysfile.ts`), folder open/pick, `shellCommand`/`killTree`/`spawnNode` |
 | Security | `packages/security/src/` | `evaluateTool` (modes, allow/deny, hardline), `resolveWithin` (realpath containment), redaction |
 | Store | `packages/store/src/`, `migrations/0001,0002` | SQLite via `node:sqlite`; events, sessions, approvals, usage mirror, checkpoints+todos, fork/history |
 | Runtime | `packages/runtime/src/` | **own** OpenAI-chat agent loop (`loop.ts`), tool host (`tools.ts` + `tools/*`), compaction, hook runner |
 | Gate | `apps/gate/src/` | spend gate, own DB, providers (echo, ollama, openrouter, deepseek, nvidia, **experiential**), catalog + paste-key upsert, eligibility, budgets, route tokens with optional USD cap |
 | Worker | `apps/worker/src/main.ts` | one child process per run, JSONL over stdio, env scrubbed |
-| Engine | `apps/engine/src/` | HTTP API + SSE (`server.ts`), harness routes (`harness.ts`), supervisor, settings, instructions, commands, `/init`, subagents |
-| CLI | `apps/cli/src/` | REPL (`ui.ts`, `input.ts`) with InfaixCode banner + status line, headless (`headless.ts`, `args.ts`), engine client (`client.ts`) |
-| Web app | `apps/engine/public/` | three-column workbench (sessions, conversation, code + tool tabs). Providers tab is paste-key cards (P2-07 reduced). Design data: `DESIGN.md` |
-| Desktop | `apps/desktop/src-tauri/` | reduced P2-03 Tauri 2 shell: start/attach engine, open web UI, quit leaves engine running. No tray/single-instance/updater yet |
+| Engine | `apps/engine/src/` | HTTP API + SSE (`server.ts`), harness routes (`harness.ts`), supervisor, settings, instructions, commands, `/init`, subagents, contained `/v1/files` `/v1/file` `/v1/mentions` `/v1/workspace`, keys path proxy |
+| CLI | `apps/cli/src/` and `apps/cli-rs/` | Node REPL kept for existing tests. Rust TUI/headless client (`infaix`) attaches over HTTP+SSE. OD-24 |
+| Web app | `apps/engine/public/` | three-column workbench (files/sessions, conversation, code + Providers first). Folder Open/Browse, file preview, `@` mentions, paste-key cards, visible keys folder. Design data: `DESIGN.md` |
+| Desktop | `apps/desktop/src-tauri/` | P2-03 Tauri 2 shell: start/attach engine, open web UI, tray, single-instance, hide-on-close, quit leaves engine running. No updater/bundled Node yet |
 | Tests | `tests/*.test.ts` | `node:test`; `tests/e2e-harness.test.ts` runs real engine+gate+worker processes |
 
 Feature status by ticket: `docs/ai/TASKS.md` (the "Pulled forward" table lists every HF ticket with what exists and what doesn't). HF spec: `docs/HARNESS_FEATURES.md`.
@@ -57,9 +57,10 @@ The plan (`IMPLEMENTATION_PLAN.md`, `PHASES.md`, Docs 01–07) describes the int
 | Schemas | Zod 4 in `packages/contracts` | hand-written validators | OD-20 |
 | Sandbox (P1-09) | sandbox-runtime, or a defined guarded mode | no sandbox; `bash` runs unsandboxed after approval; **`bypass` mode is refused everywhere** until a sandbox exists | OD-21 |
 | Package boundaries | clients import only `client`/`contracts`/`ui`; no `process.platform` outside platform | CLI imports `#platform`; worker imports `#store` (`writeBlob`); the CLI's client is `apps/cli/src/client.ts` (no `packages/client`) | OD-18 |
-| Provider keys | OS keyring, read only by the gate (AGENTS.md rule 4, Doc 04) | gate-only, but stored in a JSON file `<data>/secrets.json` with mode 0600 (advisory on Windows) — `packages/platform/src/secrets.ts` | OD-22 |
+| Provider keys | OS keyring, read only by the gate (AGENTS.md rule 4, Doc 04) | gate-only. Also a human-editable `api-keys.env` in `%USERPROFILE%\InfaixCode` (or `$INFAIX_HOME/keys`). Hidden `<data>/secrets.json` remains the 0600 fallback | OD-22, OD-25 |
 | Providers | probed with real fixtures (P0-07) | only the free `echo` provider has ever been exercised; other adapters exist but were never run against a real model | P0-07 |
-| Desktop | Tauri app (P2-03/P2-04) | reduced P2-03 shell loads the existing web UI; P2-04 native views not built | P2-04 |
+| Desktop | Tauri app (P2-03/P2-04) | Tauri shell loads the existing web UI; tray + single-instance exist; P2-04 native views not built | P2-04 |
+| CLI TUI | pi-tui (P2-01, F-6) | Rust ratatui TUI in `apps/cli-rs`; Node REPL remains | OD-24 |
 
 Consequence you must design for: **types are never checked**. A wrong type, a missing import or a typo in an unexecuted branch only shows up when that code runs. Exercise the code path (unit test or e2e) — reading it is not enough.
 
@@ -108,7 +109,7 @@ Consequence you must design for: **types are never checked**. A wrong type, a mi
 | # | Decision / action | Unblocks |
 |---|---|---|
 | 1 | Merge branch `P1-11-P3-10-harness-features` into `main` | clean base for all new work |
-| 2 | Decide OD-17…OD-22 (sequencing, tooling, runtime, schemas, sandbox, key storage) | anything touching root config, runtime, contracts, security |
+| 2 | Decide OD-17…OD-25 (sequencing, tooling, runtime, schemas, sandbox, key storage, visible keys file) | anything touching root config, runtime, contracts, security |
 | 3 | Approve installs (M0-04): an Ollama tool-calling model (e.g. `qwen3:4b`), pnpm via corepack. Rust + MSVC are now present on this machine | P0-01, P0-04, OD-18 tooling |
 | 4 | Provide free provider keys via env vars (never committed) | P0-07, real-model testing |
 | 5 | OD-01, OD-02 (doc status/move); OD-04, OD-05, OD-08 | doc move; Phase 3 entry |
@@ -129,7 +130,7 @@ Everything else in Phases 0–7 needs an item from §6.0.
 
 - **Phase 0 — finish validation** (`PHASES.md` §Phase 0, steps 0.1–0.9). Remaining spikes need installs, keys or other OSes (§6.0). Use prompt A; one spike per session; results in `docs/spikes/P0-NN.md`. M0-06 (doc fold-in) is single-writer and must also fold in OD-17…OD-22 and `HARNESS_FEATURES.md`/`CLIENTS_SPEC.md`.
 - **Phase 1 — core.** P1-01…P1-15 exist in a reduced form (see §3). Re-confirm each card against OD-17…OD-22 once decided. If OD-18 chooses the planned tooling, P1-01 is redone first (single writer: root config), then a typecheck pass across the whole tree — expect real type errors, because types were never checked.
-- **Phase 2 — clients.** P2-08…P2-11 are built for the CLI and web app (`review`). P2-07 web paste-key UI is in `review`. P2-03 exists in reduced form (`apps/desktop`: start/attach engine, load web UI, quit leaves engine running; tray/single-instance/updater still open). Open: P2-01 pi-tui CLI core (F-6), P2-02 CLI management commands (partly present — `infaix sessions|models|providers|approvals|usage|doctor|engine` exist in `apps/cli/src/main.ts`, but not as `apps/cli/src/commands/*` and without the card's tests against a seeded engine), P2-04 desktop views, P2-05 terminal (node-pty), P2-06 local-confirm + spend grants (single writer, security review, OD-06), P2-12 parity suite, P2-13 design system. Launch: `apps/desktop/README.md`. Exit: Cedric's week of real use.
+- **Phase 2 — clients.** P2-08…P2-11 are built for the CLI and web app (`review`). P2-07 web paste-key UI is in `review`. P2-01 exists as a Rust ratatui TUI (`apps/cli-rs`, OD-24). P2-03 exists with tray, single-instance and hide-on-close (`apps/desktop`); updater and bundled Node still open. Open: P2-02 CLI management commands (partly present in both CLIs), P2-04 desktop views, P2-05 terminal (node-pty), P2-06 local-confirm + spend grants (single writer, security review, OD-06), P2-12 parity suite, P2-13 design system. Launch: `apps/cli-rs/README.md`, `apps/desktop/README.md`. Exit: Cedric's week of real use.
 - **Phase 3 — profiles and skills.** Entry needs Phase 2 done, P0-10 recorded, OD-04/05/08 decided. P3-09 and P3-10 are already built (review). MCP (P3-06/HF-14) is not started.
 - **Phases 4–7** — not started. Cards in `PHASES.md`; re-confirm each at phase entry.
 

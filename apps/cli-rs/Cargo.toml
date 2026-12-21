@@ -1,0 +1,18 @@
+[package]
+name = "infaix-cli"
+version = "0.1.0"
+description = "InfaixCode Rust CLI and TUI client"
+authors = ["Infaix"]
+edition = "2021"
+rust-version = "1.92"
+
+[[bin]]
+name = "infaix"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = { version = "=0.29.0", default-features = true }
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache", "macros", "std"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+ureq = { version = "=3.6.0", default-features = false, features = ["json"] }

@@ -24,6 +24,9 @@ const state = {
   paletteOpen: false,
   paletteFocused: -1,
   projectRoot: "",
+  projectId: "",
+  filePath: "",
+  mentionOpen: false,
   providerNotes: {},
 };
 
@@ -57,6 +60,24 @@ function showCodePane(name, output, ok) {
 function showTab(name) {
   document.querySelectorAll(".tabs button").forEach((button) => button.classList.toggle("active", button.dataset.tab === name));
   document.querySelectorAll(".tab-body").forEach((panel) => panel.classList.toggle("hidden", panel.dataset.panel !== name));
+}
+
+function showRail(name) {
+  document.querySelectorAll(".rail-tabs button").forEach((button) => button.classList.toggle("active", button.dataset.rail === name));
+  $("#filesRail").classList.toggle("hidden", name !== "files");
+  $("#sessionsRail").classList.toggle("hidden", name !== "sessions");
+}
+
+function setProjectRoot(root) {
+  state.projectRoot = root || "";
+  const input = $("#projectPath");
+  if (input) input.value = state.projectRoot;
+  if (state.projectRoot) sessionStorage.setItem("infaix_project", state.projectRoot);
+  const label = $("#filesRootLabel");
+  if (label) {
+    const parts = state.projectRoot.replace(/\\/g, "/").split("/").filter(Boolean);
+    label.textContent = parts[parts.length - 1] || "Files";
+  }
 }
 
 function setAbortEnabled(enabled) {
@@ -462,9 +483,139 @@ function renderProviderCard(entry) {
   return card;
 }
 
+async function refreshKeysFolder() {
+  const pathNode = $("#keysFilePath");
+  if (!pathNode) return;
+  try {
+    const info = await req("/v1/keys");
+    pathNode.textContent = info.file || info.folder || "Keys folder unavailable.";
+  } catch (err) {
+    pathNode.textContent = err.message;
+  }
+}
+
+async function openKeysFolder() {
+  const info = await req("/v1/keys/open", { method: "POST", body: JSON.stringify({}) });
+  toast(info.folder ? `Opened ${info.folder}` : "Opened keys folder");
+}
+
+async function reloadKeys() {
+  const result = await req("/v1/keys/reload", { method: "POST", body: JSON.stringify({}) });
+  const count = Array.isArray(result.results) ? result.results.length : 0;
+  toast(count ? `Reloaded ${count} key(s)` : "No keys in the file yet");
+  await afterProviderChange();
+  await refreshKeysFolder();
+}
+
+async function refreshFiles() {
+  const list = $("#fileList");
+  if (!list) return;
+  if (!state.projectRoot) {
+    setEmptyState(list, "Open a folder to browse files.");
+    return;
+  }
+  try {
+    const query = new URLSearchParams({ root: state.projectRoot, path: state.filePath || "" });
+    const data = await req(`/v1/files?${query}`);
+    list.replaceChildren();
+    if (!data.entries?.length) {
+      setEmptyState(list, "This folder is empty.");
+      return;
+    }
+    for (const entry of data.entries) {
+      const button = el("button", `file-item ${entry.type}`, entry.type === "dir" ? `${entry.name}/` : entry.name);
+      button.type = "button";
+      button.onclick = () => {
+        if (entry.type === "dir") {
+          state.filePath = entry.path;
+          void refreshFiles().catch((err) => toast(err.message, true));
+        } else {
+          void previewFile(entry.path).catch((err) => toast(err.message, true));
+        }
+      };
+      list.append(button);
+    }
+  } catch (err) {
+    setEmptyState(list, err.message);
+  }
+}
+
+async function previewFile(relative) {
+  const query = new URLSearchParams({ root: state.projectRoot, path: relative });
+  const data = await req(`/v1/file?${query}`);
+  const pane = $("#codePane");
+  pane.classList.remove("is-empty");
+  pane.classList.remove("is-fail");
+  pane.textContent = data.truncated ? `${data.path}\n${data.text}\n…` : `${data.path}\n${data.text}`;
+  $("#codePaneTitle").textContent = data.path;
+}
+
+async function openWorkspace(rootPath) {
+  const root = (rootPath || "").trim();
+  if (!root) {
+    toast("Enter a folder path", true);
+    return;
+  }
+  const project = await req("/v1/workspace", { method: "POST", body: JSON.stringify({ rootPath: root }) });
+  setProjectRoot(project.rootPath || root);
+  state.projectId = project.id || "";
+  state.filePath = "";
+  await refreshFiles();
+  const session = await req("/v1/sessions", {
+    method: "POST",
+    body: JSON.stringify({ projectRoot: state.projectRoot }),
+  });
+  await refreshSessions();
+  await openSession(session.id);
+  showRail("files");
+}
+
+async function browseWorkspace() {
+  const picked = await req("/v1/workspace/pick", { method: "POST", body: JSON.stringify({}) });
+  if (!picked.path) return;
+  $("#projectPath").value = picked.path;
+  await openWorkspace(picked.path);
+}
+
+function mentionQuery(text) {
+  const match = /(^|\s)@([^\s]*)$/.exec(text);
+  return match ? match[2] : null;
+}
+
+async function showMentionPalette(partial) {
+  const list = $("#mentionList");
+  if (!state.projectRoot) {
+    $("#mentionPalette").classList.add("hidden");
+    state.mentionOpen = false;
+    return;
+  }
+  const query = new URLSearchParams({ root: state.projectRoot, q: partial || "" });
+  const data = await req(`/v1/mentions?${query}`);
+  list.replaceChildren();
+  const files = data.files || [];
+  for (const file of files) {
+    const item = el("button", "command-item");
+    item.type = "button";
+    item.append(el("div", "command-name", file));
+    item.onclick = () => insertMention(file);
+    list.append(item);
+  }
+  state.mentionOpen = files.length > 0;
+  $("#mentionPalette").classList.toggle("hidden", !state.mentionOpen);
+}
+
+function insertMention(file) {
+  const input = $("#input");
+  input.value = input.value.replace(/(^|\s)@([^\s]*)$/, `$1@${file} `);
+  state.mentionOpen = false;
+  $("#mentionPalette").classList.add("hidden");
+  input.focus();
+}
+
 async function refreshProviders() {
   const list = $("#providersList");
   setEmptyState(list, "Loading providers.");
+  await refreshKeysFolder();
   let catalog = null;
   try {
     const data = await req("/v1/providers/catalog");
@@ -819,7 +970,9 @@ async function openSession(id) {
   if (state.projectId) {
     try {
       const projects = await req("/v1/projects");
-      state.projectRoot = (projects.find((p) => p.id === state.projectId) || {}).rootPath || "";
+      setProjectRoot((projects.find((p) => p.id === state.projectId) || {}).rootPath || "");
+      state.filePath = "";
+      void refreshFiles();
       const trust = await req(`/v1/projects/${state.projectId}/trust`);
       $("#trustToggle").checked = Boolean(trust.trusted);
       $("#trustLabel").classList.remove("hidden");
@@ -852,7 +1005,8 @@ async function openSession(id) {
 }
 
 async function newSession() {
-  const session = await req("/v1/sessions", { method: "POST", body: JSON.stringify({}) });
+  const body = state.projectRoot ? { projectRoot: state.projectRoot } : {};
+  const session = await req("/v1/sessions", { method: "POST", body: JSON.stringify(body) });
   await refreshSessions();
   await openSession(session.id);
   $("#input").focus();
@@ -1032,8 +1186,11 @@ async function init() {
     return;
   }
   subscribe();
+  const savedRoot = sessionStorage.getItem("infaix_project") || "";
+  if (savedRoot) setProjectRoot(savedRoot);
   if (state.sessions.length > 0) await openSession(state.sessions[0].id);
   else await newSession();
+  if (state.projectRoot) await refreshFiles();
   setStatus("idle", "idle");
 }
 
@@ -1047,6 +1204,27 @@ function wire() {
 
   $("#newSession").onclick = () => void newSession().catch((err) => toast(err.message, true));
   $("#doctorBtn").onclick = () => showTab("doctor");
+  $("#keysBtn").onclick = () => showTab("providers");
+  $("#openFolder").onclick = () => void openWorkspace($("#projectPath").value).catch((err) => toast(err.message, true));
+  $("#browseFolder").onclick = () => void browseWorkspace().catch((err) => toast(err.message, true));
+  $("#projectPath").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void openWorkspace($("#projectPath").value).catch((err) => toast(err.message, true));
+    }
+  });
+  $("#filesUp").onclick = () => {
+    if (!state.filePath) return;
+    const parts = state.filePath.replace(/\\/g, "/").split("/").filter(Boolean);
+    parts.pop();
+    state.filePath = parts.join("/");
+    void refreshFiles().catch((err) => toast(err.message, true));
+  };
+  $("#openKeysFolder").onclick = () => void openKeysFolder().catch((err) => toast(err.message, true));
+  $("#reloadKeys").onclick = () => void reloadKeys().catch((err) => toast(err.message, true));
+  for (const tab of document.querySelectorAll(".rail-tabs button")) {
+    tab.onclick = () => showRail(tab.dataset.rail);
+  }
 
   $("#composer").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1079,7 +1257,9 @@ function wire() {
       items.forEach((item, i) => item.classList.toggle("active", i === state.paletteFocused));
     } else if (event.key === "Escape") {
       state.paletteOpen = false;
+      state.mentionOpen = false;
       $("#commandPalette").classList.add("hidden");
+      $("#mentionPalette").classList.add("hidden");
       $("#todoPanel").classList.add("hidden");
       $("#rewindPanel").classList.add("hidden");
     }
@@ -1091,9 +1271,17 @@ function wire() {
       const prefix = text.slice(1);
       void loadCommands();
       showCommandPalette(prefix);
+      state.mentionOpen = false;
+      $("#mentionPalette").classList.add("hidden");
     } else {
       state.paletteOpen = false;
       $("#commandPalette").classList.add("hidden");
+      const partial = mentionQuery(text);
+      if (partial !== null) void showMentionPalette(partial).catch(() => undefined);
+      else {
+        state.mentionOpen = false;
+        $("#mentionPalette").classList.add("hidden");
+      }
     }
   });
 

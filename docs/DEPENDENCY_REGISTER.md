@@ -11,7 +11,7 @@ Pin policy (OD-13): runtime-critical packages are pinned **exactly**; dev toolin
 | T-01 | Node.js 24 LTS ("Krypton") | everything | **24.19.0** installed | Pin `.nvmrc` = 24, `engines.node` = `>=24.11 <25` (proposal) |
 | T-02 | pnpm (via Corepack) | monorepo | **missing** | `corepack enable` then pin `packageManager` in root `package.json` |
 | T-03 | git | worktrees, integrator | **2.54.0** installed | set `core.longpaths=true` on Windows |
-| T-04 | Rust stable + Cargo | Tauri 2 shell, optional Job Object helper | **missing** | install via rustup before P0-04 |
+| T-04 | Rust stable + Cargo | Tauri 2 shell, Rust CLI, optional Job Object helper | **1.100.1** installed | already present on this machine |
 | T-05 | MSVC Build Tools (Windows) / Xcode CLT (macOS) / build-essential + WebKitGTK (Linux) | Tauri, any native module without a prebuild | not checked | install before P0-04 |
 | T-06 | Ollama + one small tool-calling model | free local model for spikes and CI fixtures | not checked | install before P0-01 |
 | T-07 | bubblewrap, socat (Linux); AppArmor userns tweak on Ubuntu 24.04+ | sandbox-runtime on Linux | n/a (Windows host) | CI image + P0-03 |
@@ -45,6 +45,12 @@ Pin policy (OD-13): runtime-critical packages are pinned **exactly**; dev toolin
 | D-22 | ULID generator (e.g. `ulid`) | pin at P1-02 | MIT (expected) | — | contracts (event ids) | no | — |
 | D-23 | YAML parser (e.g. `yaml`) | pin at P3-01 | ISC (expected) | — | profiles, skills, notes | no | — |
 | D-24 | OmniRoute (optional upstream behind gate) | — | MIT | — | optional | — | Not in v1 |
+| D-25 | `ratatui` | **0.30.2** | MIT | — | `apps/cli-rs` TUI | no | exact pin; OD-24 |
+| D-26 | `crossterm` | **0.29.0** | MIT | — | `apps/cli-rs` TUI | no | exact pin |
+| D-27 | `ureq` | **3.6.0** | MIT/Apache-2.0 | — | `apps/cli-rs` HTTP | no | exact pin; `json` feature |
+| D-28 | `serde` / `serde_json` | **1.0.230** / **1.0.157** | MIT/Apache-2.0 | — | `apps/cli-rs`, `apps/desktop` | no | exact pin |
+| D-29 | `tauri` | **2.13.1** | Apache-2.0 OR MIT | — | `apps/desktop` | yes (WebView2) | exact pin; `tray-icon` feature |
+| D-30 | `tauri-plugin-single-instance` | **2.3.7** | Apache-2.0 OR MIT | — | `apps/desktop` | no | exact pin |
 
 ## 3. Development dependencies
 

@@ -9,6 +9,7 @@ import { redactSecrets } from "#security";
 import {
   dataPath,
   ensureDir,
+  ensureKeysFolder,
   gateAdminTokenPath,
   infaixHome,
   killTree,
@@ -57,6 +58,7 @@ async function ensureGate(gatePort: number, adminToken: string): Promise<{ url: 
 
 async function main(): Promise<void> {
   ensureDir(infaixHome());
+  ensureKeysFolder();
   const lock = acquireLock();
   if (!lock.acquired) {
     console.error(lock.alreadyRunning ? "[engine] already running" : "[engine] could not acquire lock");

@@ -82,8 +82,9 @@ Pulled forward 2026-12-16/17 (status **review** = built and tested, needs Cedric
 
 | ID | Status | What exists | Not done |
 |---|---|---|---|
-| P2-03 | review (reduced shell) | Tauri 2 window starts/attaches the engine, opens `/app?token=…`, quit leaves engine running (`apps/desktop`). Loads the redesigned web UI | tray, single-instance, updater wiring; bundled Node is P0-04 |
-| P2-07 | review (web reduced; security) | Paste-key Providers tab (OpenRouter, NVIDIA NIM, Experiential Labs, Ollama): `GET /v1/providers/catalog`, `PUT /v1/providers/:kind/key` (gate-only secrets, never returned), native list/test for those kinds, `infaix providers set-key`. Isolated Check models: OpenRouter 450, Experiential 330 | NVIDIA paste still needed; desktop-native Models view; NVIDIA still unclassified without prices (ADR-019); real-key probes are P0-07 |
+| P2-03 | review (reduced shell) | Tauri 2 window starts/attaches the engine, opens the web UI, tray Open/Restart/Quit, single-instance, hide-on-close, quit leaves engine running (`apps/desktop`) | updater wiring; bundled Node is P0-04 |
+| P2-01 | review (Rust TUI, OD-24) | `apps/cli-rs` ratatui TUI + headless `-p`, attach/`-c`/`-r`, slash commands, SSE | pi-tui as carded; P2-12 parity suite; `@` picker and image paste |
+| P2-07 | review (web reduced; security) | Paste-key Providers tab plus visible keys folder (`%USERPROFILE%\InfaixCode\api-keys.env`), Reload keys, `infaix keys`. `GET /v1/providers/catalog`, `PUT /v1/providers/:kind/key` (gate-only secrets, never returned). Isolated Check models: OpenRouter 450, Experiential 330 | NVIDIA paste still needed; desktop-native Models view; NVIDIA still unclassified without prices (ADR-019); real-key probes are P0-07; FU-01 must cover OD-25 |
 | P2-08 | review | Command registry: built-ins + custom `.infaix/commands` / `<home>/commands` (`$ARGUMENTS`, `$1..$9`, `@file`, permission-checked `!\`cmd\``), `/init` (deterministic INFAIX.md draft), `infaix doctor`; CLI + web palette (desktop loads the same web UI) | native desktop palette (P2-04) |
 | P2-09 | review (security) | Modes default/accept-edits/plan; `exit_plan` tool needs user approval to leave plan mode; `PUT /sessions/{id}/mode`; **bypass refused** everywhere while no sandbox exists (guarded mode) | bypass inside sandbox (needs P0-05/sandbox-runtime) |
 | P2-10 | review | CLI: `@` path completion (git-aware), `!cmd`, `# note` → INFAIX.md, multiline, persisted history, Esc abort, Esc Esc rewind, Shift+Tab modes | image paste (no vision route yet), desktop composer |
@@ -102,7 +103,7 @@ Pulled forward 2026-12-16/17 (status **review** = built and tested, needs Cedric
 | FU-05 | Name security tests with Doc 04 IDs (S-01…S-12, P-01…P-05); list missing ones as a gap table | ready | test files only |
 | FU-06 | P0-09 two-clients spike, Node only, scoped to what the real engine does not already prove | ready | spike folder only |
 
-Blocked on Cedric (installs/keys/decisions): P2-01 pi-tui CLI core, P2-04/P2-05 desktop views + terminal (node-pty), P2-06 local-confirm + spend grants (security single-writer, after OD-06), P2-07 desktop Models & Providers view (web paste-key UI is in review), P2-12 parity suite and P2-13 design system; Phase 0 spikes P0-01/P0-07/Waves B–D (Ollama model, free keys, macOS/Linux machines); Phase 3+ entry (OD-04/05/08). P2-03 reduced shell is in `review`.
+Blocked on Cedric (installs/keys/decisions): P2-04/P2-05 desktop views + terminal (node-pty), P2-06 local-confirm + spend grants (security single-writer, after OD-06), P2-07 desktop Models & Providers view (web paste-key UI is in review), P2-12 parity suite and P2-13 design system; Phase 0 spikes P0-01/P0-07/Waves B–D (Ollama model, free keys, macOS/Linux machines); Phase 3+ entry (OD-04/05/08). P2-01 Rust TUI and P2-03 reduced shell are in `review`. OD-24 records the Rust-client choice.
 
 ## How to claim a ticket
 
