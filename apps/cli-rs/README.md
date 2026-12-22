@@ -15,7 +15,7 @@ Headless:
 cargo run --manifest-path apps/cli-rs/Cargo.toml -- -p "hello" --model echo/echo --output-format json
 ```
 
-Interactive keys: Enter send, Shift+Enter newline, Esc interrupt, Shift+Tab mode, `y`/`n` on a pending approval, `/help`, `/quit`. Closing the TUI leaves the engine running.
+Interactive keys: Enter send, Shift+Enter newline, Esc interrupt, Shift+Tab mode, `y`/`n` on a pending approval, `/help`, `/quit`. The TUI is navy, with the transcript as the main pane and the folder in the header. Closing the TUI leaves the engine running.
 
 Paste a provider key without printing it:
 

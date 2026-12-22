@@ -26,8 +26,10 @@ import type { Db } from "#store";
 import { redactSecrets } from "#security";
 import { dataPath, ensureKeysFolder, keysFilePath, keysFolder, openPath, pickFolder } from "#platform";
 import { listProjectFiles, mentionProjectFiles, readProjectFile, requireProjectDir } from "./files.ts";
-import { abortRun, decideToolApproval, getRun, startRun, type SupervisorDeps } from "./supervisor.ts";
-import { assertModeAllowed, checkpointForTurn, engineHook, handleHarnessRoute, isMode, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
+import { abortRun as abortSessionRun, decideToolApproval, getRun, startRun, type RunOutcome, type SupervisorDeps } from "./supervisor.ts";
+import { assertModeAllowed, checkpointForTurn, engineHook, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
+import { listSkills, pinnedSkillText, skillBody } from "./skills.ts";
+import { MissionRunner } from "./missions.ts";
 
 const VERSION = "0.1.0";
 const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
@@ -142,9 +144,21 @@ function historyFor(db: Db, sessionId: string): Array<{ role: string; content: s
   return historyFromEvents(listEvents(db, { sessionId, limit: 100_000 }));
 }
 
-async function createRoute(state: EngineState, sessionId: string, budgetUsd?: number): Promise<string> {
-  const route = await gateAdmin<{ token: string }>(state, "/routes", { method: "POST", body: JSON.stringify({ sessionId, budgetUsd }) });
-  return route.token;
+/** Largest conversation we keep, even on bigger models: every step resends all of it, and that is what costs money. */
+const MAX_CONTEXT_TOKENS = 200_000;
+
+async function createRoute(
+  state: EngineState,
+  sessionId: string,
+  model: string,
+  budgetUsd?: number,
+  parentSessionId?: string,
+): Promise<{ token: string; contextLimit?: number }> {
+  const route = await gateAdmin<{ token: string; contextTokens?: number }>(state, "/routes", {
+    method: "POST",
+    body: JSON.stringify({ sessionId, model, budgetUsd, parentSessionId }),
+  });
+  return { token: route.token, contextLimit: route.contextTokens ? Math.min(route.contextTokens, MAX_CONTEXT_TOKENS) : undefined };
 }
 
 function serveStatic(pathname: string, res: ServerResponse): boolean {
@@ -180,7 +194,7 @@ function depsFor(state: EngineState): SupervisorDeps {
         message: "InfaixCode needs your approval",
         approval,
       }).catch(() => undefined),
-    runTask: subagentRunner(() => depsFor(state), state.db, (sessionId, budgetUsd) => createRoute(state, sessionId, budgetUsd)),
+    runTask: subagentRunner(() => depsFor(state), state.db, (...route) => createRoute(state, ...route)),
   };
 }
 
@@ -191,13 +205,57 @@ export interface TurnInput {
   model?: unknown;
   maxTurns?: unknown;
   allowedTools?: unknown;
+  /** Skill ids pinned to this turn (built-in Infaix skills, user or trusted-project skills). */
+  skills?: unknown;
+  /** Called once the turn ends, after the Stop hook is queued. */
+  onSettled?: (outcome: RunOutcome) => void;
 }
+
+const missionRunners = new WeakMap<EngineState, MissionRunner>();
+export function missionsFor(state: EngineState): MissionRunner {
+  let runner = missionRunners.get(state);
+  if (!runner) {
+    runner = new MissionRunner({
+      startTurn: (sessionId, text, skills, model, onSettled) => startTurn(state, sessionId, { text, skills, model, onSettled }),
+      projectRootOf: (sessionId) => {
+        const s = getSession(state.db, sessionId);
+        if (!s) return undefined;
+        return (s.projectId ? getProject(state.db, s.projectId)?.rootPath : undefined) ?? process.cwd();
+      },
+      trusted: (root) => isTrusted(root),
+      abort: (sessionId) => void abortSessionRun(depsFor(state), sessionId),
+      broadcast: state.broadcast,
+    });
+    missionRunners.set(state, runner);
+  }
+  return runner;
+}
+
+/** Sessions whose turn is being prepared (hooks, route token) but not yet handed to the supervisor. */
+const startingTurns = new Set<string>();
 
 /** Start one agent turn in a session (messages + custom commands). Throws ApiError on refusal. */
 export async function startTurn(state: EngineState, sessionId: string, input: TurnInput): Promise<void> {
   const session = getSession(state.db, sessionId);
   if (!session) throw new ApiError(ErrorCodes.NOT_FOUND, "session not found", 404);
-  if (getRun(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+  // Reserve the session before the first await, so two concurrent sends cannot both pass this check.
+  if (getRun(sessionId) || startingTurns.has(sessionId)) {
+    throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+  }
+  startingTurns.add(sessionId);
+  try {
+    await prepareAndStartTurn(state, sessionId, session, input);
+  } finally {
+    startingTurns.delete(sessionId);
+  }
+}
+
+async function prepareAndStartTurn(
+  state: EngineState,
+  sessionId: string,
+  session: NonNullable<ReturnType<typeof getSession>>,
+  input: TurnInput,
+): Promise<void> {
   const text = input.text.trim();
   if (!text) throw new ApiError(ErrorCodes.BAD_REQUEST, "'text' is required");
   const project = session.projectId ? getProject(state.db, session.projectId) : undefined;
@@ -212,8 +270,11 @@ export async function startTurn(state: EngineState, sessionId: string, input: Tu
   const maxTurns =
     typeof input.maxTurns === "number" ? Math.min(Math.max(Math.floor(input.maxTurns), 1), 50) : settings.maxTurns;
   const allowedTools = Array.isArray(input.allowedTools) ? input.allowedTools.filter((t): t is string => typeof t === "string") : undefined;
+  const pinned = pinnedSkillText(input.skills, listSkills({ projectRoot, trusted: prepared.trusted }));
+  if (pinned.unknown.length) throw new ApiError(ErrorCodes.BAD_REQUEST, `unknown skill '${pinned.unknown[0]}'`);
   const history = historyFor(state.db, sessionId);
   const extraContext: string[] = [];
+  if (pinned.text) extraContext.push(pinned.text);
   if (history.length === 0) {
     const started = await engineHook(state.broadcast, "SessionStart", prepared.hooks, sessionId, projectRoot);
     extraContext.push(...started.additionalContext);
@@ -226,7 +287,11 @@ export async function startTurn(state: EngineState, sessionId: string, input: Tu
   state.broadcast(userEvent);
   if (session.title === "New session") renameSession(state.db, sessionId, text.slice(0, 60));
 
-  const request: RunRequest = {
+  const onFinish = (result: RunOutcome) => {
+    void engineHook(state.broadcast, "Stop", prepared.hooks, sessionId, projectRoot).catch(() => undefined);
+    input.onSettled?.(result);
+  };
+  await startWithRoute(state, sessionId, model, (routeToken) => ({
     type: "run",
     sessionId,
     projectId: project?.id,
@@ -237,18 +302,35 @@ export async function startTurn(state: EngineState, sessionId: string, input: Tu
     mode,
     maxTurns,
     gateUrl: state.gateUrl,
-    routeToken: await createRoute(state, sessionId),
+    routeToken,
     instructions: [prepared.instructions, ...extraContext].filter(Boolean).join("\n\n"),
     policy: prepared.policy,
     hooks: prepared.hooks,
     checkpoint: checkpointForTurn(state.db, sessionId, userEvent.id),
     subagents: prepared.subagents,
     tools: allowedTools,
-  };
-  const onFinish = () => void engineHook(state.broadcast, "Stop", prepared.hooks, sessionId, projectRoot).catch(() => undefined);
-  if (!startRun(depsFor(state), request, onFinish)) {
-    throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+  }), onFinish);
+}
+
+/**
+ * Creates a route token, builds the run, and hands it to the supervisor.
+ * The token is revoked on every path where no run starts, so it never outlives a refused turn.
+ */
+async function startWithRoute(
+  state: EngineState,
+  sessionId: string,
+  model: string,
+  build: (routeToken: string) => RunRequest,
+  onFinish?: (result: RunOutcome) => void,
+): Promise<void> {
+  const { token: routeToken, contextLimit } = await createRoute(state, sessionId, model);
+  let started = false;
+  try {
+    started = startRun(depsFor(state), { ...build(routeToken), contextLimit }, onFinish);
+  } finally {
+    if (!started) await depsFor(state).revokeRoute(routeToken).catch(() => undefined);
   }
+  if (!started) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
 }
 
 export function createHandler(state: EngineState) {
@@ -384,10 +466,17 @@ export function createHandler(state: EngineState) {
       }
       if (pathname === "/v1/projects" && req.method === "POST") {
         const body = await readBody(req);
-        const rootPath = typeof body.rootPath === "string" && body.rootPath ? body.rootPath : process.cwd();
-        const existing = findProjectByRoot(state.db, rootPath);
+        const asked = typeof body.rootPath === "string" && body.rootPath ? body.rootPath : process.cwd();
+        const existing = findProjectByRoot(state.db, asked);
         if (existing) {
           sendJson(res, 200, existing);
+          return;
+        }
+        // New project roots must be real folders, same rule as /v1/workspace.
+        const rootPath = requireProjectDir(asked);
+        const known = findProjectByRoot(state.db, rootPath);
+        if (known) {
+          sendJson(res, 200, known);
           return;
         }
         const project = createProject(state.db, {
@@ -409,8 +498,12 @@ export function createHandler(state: EngineState) {
         const rootPath = typeof body.projectRoot === "string" && body.projectRoot ? body.projectRoot : process.cwd();
         let projectId = typeof body.projectId === "string" ? body.projectId : undefined;
         if (!projectId) {
-          const existing = findProjectByRoot(state.db, rootPath);
-          projectId = (existing ?? createProject(state.db, { name: path.basename(rootPath) || rootPath, rootPath })).id;
+          let existing = findProjectByRoot(state.db, rootPath);
+          if (!existing) {
+            const real = requireProjectDir(rootPath);
+            existing = findProjectByRoot(state.db, real) ?? createProject(state.db, { name: path.basename(real) || real, rootPath: real });
+          }
+          projectId = existing.id;
         }
         const session = createSession(state.db, {
           projectId,
@@ -435,23 +528,24 @@ export function createHandler(state: EngineState) {
           const projectRoot = project?.rootPath ?? process.cwd();
           const settings = getSettings(state.db);
           const prepared = prepareRun(projectRoot, settings);
-          const request: RunRequest = {
+          if (startingTurns.has(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+          const model = prepared.model ?? settings.model;
+          await startWithRoute(state, sessionId, model, (routeToken) => ({
             type: "run",
             sessionId,
             projectId: project?.id,
             projectRoot,
             text: "",
             history: historyFor(state.db, sessionId),
-            model: prepared.model ?? settings.model,
+            model,
             mode: settings.mode,
             maxTurns: 1,
             gateUrl: state.gateUrl,
-            routeToken: await createRoute(state, sessionId),
+            routeToken,
             instructions: prepared.instructions,
             hooks: prepared.hooks,
             compactOnly: { focus },
-          };
-          if (!startRun(depsFor(state), request)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+          }));
         },
       };
       if (await handleHarnessRoute(harnessCtx, req, res, url)) return;
@@ -474,7 +568,7 @@ export function createHandler(state: EngineState) {
           return;
         }
         if (action === "abort" && req.method === "POST") {
-          const aborted = abortRun(depsFor(state), sessionId);
+          const aborted = abortSessionRun(depsFor(state), sessionId);
           sendJson(res, 200, { ok: true, aborted });
           return;
         }
@@ -486,8 +580,56 @@ export function createHandler(state: EngineState) {
             model: body.model,
             maxTurns: body.maxTurns,
             allowedTools: body.allowedTools,
+            skills: body.skills,
           });
           sendJson(res, 202, { sessionId, accepted: true });
+          return;
+        }
+      }
+
+      if (pathname === "/v1/skills" && req.method === "GET") {
+        const root = url.searchParams.get("root") ?? "";
+        const skills = listSkills({ projectRoot: root || undefined, trusted: root ? isTrusted(root) : false });
+        sendJson(res, 200, skills.map(({ dir: _dir, ...s }) => s));
+        return;
+      }
+      const skillMatch = /^\/v1\/skills\/([^/]+)$/.exec(pathname);
+      if (skillMatch && req.method === "GET") {
+        const root = url.searchParams.get("root") ?? "";
+        const id = decodeURIComponent(skillMatch[1]);
+        const skill = listSkills({ projectRoot: root || undefined, trusted: root ? isTrusted(root) : false }).find((s) => s.id === id);
+        if (!skill) throw new ApiError(ErrorCodes.NOT_FOUND, "skill not found", 404);
+        const { dir: _dir, ...info } = skill;
+        sendJson(res, 200, { ...info, body: skillBody(skill) });
+        return;
+      }
+      if (pathname === "/v1/missions" && req.method === "GET") {
+        const sessionId = url.searchParams.get("sessionId");
+        sendJson(res, 200, missionsFor(state).list().filter((m) => !sessionId || m.sessionId === sessionId));
+        return;
+      }
+      if (pathname === "/v1/missions" && req.method === "POST") {
+        const body = await readBody(req);
+        sendJson(res, 201, missionsFor(state).create(body));
+        return;
+      }
+      const missionMatch = /^\/v1\/missions\/([^/]+)(?:\/(stop|resume))?$/.exec(pathname);
+      if (missionMatch) {
+        const id = decodeURIComponent(missionMatch[1]);
+        const runner = missionsFor(state);
+        if (!missionMatch[2] && req.method === "GET") {
+          const m = runner.get(id);
+          if (!m) throw new ApiError(ErrorCodes.NOT_FOUND, "mission not found", 404);
+          sendJson(res, 200, m);
+          return;
+        }
+        if (missionMatch[2] === "stop" && req.method === "POST") {
+          sendJson(res, 200, runner.stop(id));
+          return;
+        }
+        if (missionMatch[2] === "resume" && req.method === "POST") {
+          const body = await readBody(req);
+          sendJson(res, 200, runner.resume(id, typeof body.rounds === "number" ? Math.max(1, Math.floor(body.rounds)) : 4));
           return;
         }
       }
@@ -500,7 +642,8 @@ export function createHandler(state: EngineState) {
       const approvalMatch = /^\/v1\/approvals\/([^/]+)\/decide$/.exec(pathname);
       if (approvalMatch && req.method === "POST") {
         const body = await readBody(req);
-        const approved = Boolean(body.approved);
+        if (typeof body.approved !== "boolean") throw new ApiError(ErrorCodes.BAD_REQUEST, "'approved' must be true or false", 400);
+        const approved = body.approved;
         const id = decodeURIComponent(approvalMatch[1]);
         const decided = decideToolApproval(depsFor(state), id, approved);
         if (!decided) throw new ApiError(ErrorCodes.NOT_FOUND, "approval not found", 404);
@@ -524,6 +667,7 @@ export function createHandler(state: EngineState) {
             priceIn: row.price_in,
             priceOut: row.price_out,
             verifiedAt: row.verified_at,
+            contextTokens: row.context_tokens ?? undefined,
           })),
         );
         return;
@@ -531,7 +675,7 @@ export function createHandler(state: EngineState) {
       if (pathname === "/v1/models/sync" && req.method === "POST") {
         const body = await readBody(req);
         if (typeof body.providerId === "string") {
-          const result = await gateAdmin<Record<string, unknown>>(state, `/providers/${body.providerId}/sync`, { method: "POST" });
+          const result = await gateAdmin<Record<string, unknown>>(state, `/providers/${encodeURIComponent(body.providerId)}/sync`, { method: "POST" });
           sendJson(res, 200, result);
           return;
         }
@@ -580,6 +724,10 @@ export function createHandler(state: EngineState) {
         return;
       }
 
+      if (pathname === "/v1/usage/summary" && req.method === "GET") {
+        sendJson(res, 200, await gateAdmin(state, "/usage/summary"));
+        return;
+      }
       if (pathname === "/v1/usage" && req.method === "GET") {
         const sessionId = url.searchParams.get("sessionId");
         const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";

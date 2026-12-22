@@ -6,10 +6,10 @@ use crate::sse::spawn_sse;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::ExecutableCommand;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap};
 use ratatui::Terminal;
 use serde_json::{json, Value};
 use std::fs;
@@ -17,13 +17,179 @@ use std::io::{stdout, Stdout};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const COPPER: Color = Color::Rgb(208, 138, 76);
-const GRAPHITE: Color = Color::Rgb(20, 18, 16);
-const PAPER: Color = Color::Rgb(239, 232, 220);
-const MUTED: Color = Color::Rgb(179, 168, 154);
-const YOU: Color = Color::Rgb(208, 138, 76);
+/// One skin of the terminal instrument. Dark is the Infaix brand palette, light keeps its purple (DESIGN.md).
+#[derive(Clone, Copy)]
+struct Palette {
+    ground: Color,
+    panel: Color,
+    line: Color,
+    paper: Color,
+    muted: Color,
+    accent: Color,
+    ok: Color,
+    danger: Color,
+}
+
+// Infaix brand palette (infaix.com globals.css): void ground, purple accent.
+const DARK: Palette = Palette {
+    ground: Color::Rgb(8, 7, 12),
+    panel: Color::Rgb(17, 16, 25),
+    line: Color::Rgb(48, 42, 61),
+    paper: Color::Rgb(240, 237, 245),
+    muted: Color::Rgb(155, 150, 165),
+    accent: Color::Rgb(179, 107, 255),
+    ok: Color::Rgb(126, 226, 176),
+    danger: Color::Rgb(224, 153, 153),
+};
+
+const LIGHT: Palette = Palette {
+    ground: Color::Rgb(246, 244, 250),
+    panel: Color::Rgb(255, 255, 255),
+    line: Color::Rgb(214, 207, 226),
+    paper: Color::Rgb(22, 19, 29),
+    muted: Color::Rgb(92, 86, 106),
+    accent: Color::Rgb(109, 46, 224),
+    ok: Color::Rgb(27, 122, 69),
+    danger: Color::Rgb(180, 35, 24),
+};
+
+fn palette(light: bool) -> Palette {
+    if light { LIGHT } else { DARK }
+}
+
+const WIPE_MS: u64 = 420;
+const COLLAPSE_MS: u64 = 240;
+const TOAST_MS: u64 = 4000;
+const CHECK_MS: u64 = 360;
+const TICK_MS: u64 = 800;
+
+struct Toast {
+    text: String,
+    danger: bool,
+    born: Instant,
+    closing: Option<Instant>,
+}
+
+/// Motion and skin state for the TUI. Every effect is time based and stops by itself.
+struct Fx {
+    light: bool,
+    reduced: bool,
+    wipe: Option<Instant>,
+    status_shown: String,
+    status_at: Instant,
+    cost_from: f64,
+    cost_to: f64,
+    cost_at: Instant,
+    settled_at: Option<Instant>,
+    toasts: Vec<Toast>,
+}
+
+impl Default for Fx {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            light: false,
+            reduced: std::env::var("INFAIX_REDUCED_MOTION").is_ok_and(|value| value == "1"),
+            wipe: None,
+            status_shown: String::new(),
+            status_at: now,
+            cost_from: 0.0,
+            cost_to: 0.0,
+            cost_at: now,
+            settled_at: None,
+            toasts: Vec::new(),
+        }
+    }
+}
+
+impl Fx {
+    fn progress(&self, start: Instant, ms: u64) -> f32 {
+        if self.reduced || ms == 0 {
+            return 1.0;
+        }
+        (start.elapsed().as_secs_f32() * 1000.0 / ms as f32).clamp(0.0, 1.0)
+    }
+
+    fn toast(&mut self, text: impl Into<String>, danger: bool) {
+        self.toasts.push(Toast { text: text.into(), danger, born: Instant::now(), closing: None });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn cost(&self) -> f64 {
+        let t = ease_out(self.progress(self.cost_at, TICK_MS)) as f64;
+        self.cost_from + (self.cost_to - self.cost_from) * t
+    }
+
+    fn set_cost(&mut self, value: f64) {
+        self.cost_from = self.cost();
+        self.cost_to = value;
+        self.cost_at = Instant::now();
+    }
+
+    /// Housekeeping before each frame: notice status changes, finish the wipe, retire toasts.
+    fn step(&mut self, status: &str) {
+        if status != self.status_shown {
+            self.status_shown = status.to_string();
+            self.status_at = Instant::now();
+        }
+        if let Some(start) = self.wipe {
+            if self.progress(start, WIPE_MS) >= 1.0 {
+                self.light = !self.light;
+                self.wipe = None;
+            }
+        }
+        let now = Instant::now();
+        for toast in &mut self.toasts {
+            if toast.closing.is_none() && now.duration_since(toast.born) > Duration::from_millis(TOAST_MS) {
+                toast.closing = Some(now);
+            }
+        }
+        let reduced = self.reduced;
+        self.toasts.retain(|toast| {
+            toast.closing.is_none_or(|at| !reduced && at.elapsed() < Duration::from_millis(COLLAPSE_MS))
+        });
+    }
+
+    fn start_wipe(&mut self) {
+        if self.reduced {
+            self.light = !self.light;
+        } else if self.wipe.is_none() {
+            self.wipe = Some(Instant::now());
+        }
+    }
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn ease_in_out(t: f32) -> f32 {
+    if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
+}
+
+/// Text decode: characters resolve left to right out of a short scramble.
+fn decode(text: &str, start: Instant, reduced: bool) -> String {
+    if reduced {
+        return text.to_string();
+    }
+    const GLYPHS: [char; 10] = ['#', '%', '&', '*', '+', '=', '/', '?', '~', ':'];
+    let elapsed = start.elapsed().as_millis() as usize;
+    text.chars()
+        .enumerate()
+        .map(|(index, ch)| {
+            if ch.is_whitespace() || elapsed >= 40 + index * 18 {
+                ch
+            } else {
+                GLYPHS[(index * 7 + elapsed / 40) % GLYPHS.len()]
+            }
+        })
+        .collect()
+}
+
 const MODES: [&str; 3] = ["default", "accept-edits", "plan"];
-const SLASH: [(&str, &str); 18] = [
+const SLASH: [(&str, &str); 24] = [
     ("/help", "this list"),
     ("/new", "start a new session"),
     ("/sessions", "list sessions"),
@@ -40,6 +206,12 @@ const SLASH: [(&str, &str); 18] = [
     ("/abort", "stop the active run"),
     ("/doctor", "run diagnostics"),
     ("/clear", "clear the transcript"),
+    ("/theme", "switch dark and light (Ctrl+T)"),
+    ("/skills", "list Infaix skills: /skills [search]"),
+    ("/skill", "pin or unpin a skill for your messages: /skill <name>"),
+    ("/loop", "mission loop until done: /loop [--check <cmd> ;] <goal>"),
+    ("/missions", "list mission loops"),
+    ("/stop", "stop a mission loop: /stop <id prefix>"),
     ("/quit", "leave the TUI; engine keeps running"),
     ("/exit", "same as /quit"),
 ];
@@ -53,6 +225,8 @@ struct App {
     cost_usd: f64,
     status: String,
     lines: Vec<String>,
+    /// The last line is an answer still being written.
+    live: bool,
     todos: Vec<String>,
     input: String,
     cursor: usize,
@@ -66,6 +240,9 @@ struct App {
     picker: Option<Vec<(String, String, String)>>,
     picker_idx: usize,
     first_prompt: Option<String>,
+    fx: Fx,
+    /// Skill ids pinned to every message (at most four).
+    skills: Vec<String>,
 }
 
 struct TerminalGuard;
@@ -103,7 +280,8 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
         ctx: None,
         cost_usd: 0.0,
         status: "idle".into(),
-        lines: vec!["InfaixCode  ·  Enter send  ·  Esc stop  ·  y/n approve  ·  /help".into()],
+        lines: vec!["No messages yet. Enter sends. Esc stops. y or n answers an approval. /help lists commands.".into()],
+        live: false,
         todos: Vec::new(),
         input: String::new(),
         cursor: 0,
@@ -117,6 +295,8 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
         picker: None,
         picker_idx: 0,
         first_prompt: args.prompt.as_ref().map(|text| text.trim().to_string()).filter(|text| !text.is_empty()),
+        fx: Fx::default(),
+        skills: Vec::new(),
     };
 
     let mut last_id = None;
@@ -132,13 +312,16 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
     spawn_sse(client.discovery.port, client.discovery.token.clone(), last_id, tx);
     if !args.resume_pick {
         if let Some(prompt) = app.first_prompt.take() {
-            send_prompt(client, &mut app, &prompt)?;
+            // A first prompt that is a slash command runs as one: infaix "/loop make the tests pass".
+            if !(prompt.starts_with('/') && handle_slash(client, &mut app, &prompt)?) {
+                send_prompt(client, &mut app, &prompt)?;
+            }
         }
     }
 
     enable_raw_mode().map_err(|err| err.to_string())?;
-    stdout().execute(EnterAlternateScreen).map_err(|err| err.to_string())?;
     let _guard = TerminalGuard;
+    stdout().execute(EnterAlternateScreen).map_err(|err| err.to_string())?;
     let mut terminal = Terminal::new(ratatui::backend::CrosstermBackend::new(stdout())).map_err(|err| err.to_string())?;
     event_loop(&mut terminal, client, &mut app, rx)?;
     Ok(0)
@@ -159,14 +342,22 @@ fn event_loop(
             }
             apply_event(app, &event);
         }
+        let status = app.status.clone();
+        app.fx.step(&status);
         terminal.draw(|frame| draw(frame, app)).map_err(|err| err.to_string())?;
         if event::poll(Duration::from_millis(50)).map_err(|err| err.to_string())? {
             if let Event::Key(key) = event::read().map_err(|err| err.to_string())? {
                 if !accept_key(key.kind) {
                     continue;
                 }
-                if handle_key(client, app, key)? {
-                    break;
+                match handle_key(client, app, key) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(err) => {
+                        app.lines.push(format!("  fail  {err}"));
+                        app.status = "error".into();
+                        app.fx.toast(err, true);
+                    }
                 }
             }
         }
@@ -227,18 +418,16 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
             send_prompt(client, app, &text)?;
         }
         KeyCode::Backspace => {
-            if app.cursor > 0 {
-                app.cursor -= 1;
-                app.input.remove(app.cursor);
-            }
+            let prev = prev_boundary(&app.input, app.cursor);
+            app.input.replace_range(prev..app.cursor, "");
+            app.cursor = prev;
         }
         KeyCode::Delete => {
-            if app.cursor < app.input.len() {
-                app.input.remove(app.cursor);
-            }
+            let next = next_boundary(&app.input, app.cursor);
+            app.input.replace_range(app.cursor..next, "");
         }
-        KeyCode::Left => app.cursor = app.cursor.saturating_sub(1),
-        KeyCode::Right => app.cursor = (app.cursor + 1).min(app.input.len()),
+        KeyCode::Left => app.cursor = prev_boundary(&app.input, app.cursor),
+        KeyCode::Right => app.cursor = next_boundary(&app.input, app.cursor),
         KeyCode::Home => app.cursor = 0,
         KeyCode::End => app.cursor = app.input.len(),
         KeyCode::Up => history_step(app, -1),
@@ -246,6 +435,7 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
         KeyCode::PageUp => app.scroll = app.scroll.saturating_add(8),
         KeyCode::PageDown => app.scroll = app.scroll.saturating_sub(8),
         KeyCode::BackTab => cycle_mode(client, app)?,
+        KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => app.fx.start_wipe(),
         KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.expand_tools = !app.expand_tools;
             app.lines.push(if app.expand_tools {
@@ -268,7 +458,12 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
 fn handle_picker(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, String> {
     let len = app.picker.as_ref().map(Vec::len).unwrap_or(0);
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => return Ok(true),
+        KeyCode::Esc | KeyCode::Char('q') => {
+            app.picker = None;
+            if app.session_id.is_empty() {
+                app.lines.push("no session open. /sessions picks one, /new starts one".into());
+            }
+        }
         KeyCode::Up => app.picker_idx = app.picker_idx.saturating_sub(1),
         KeyCode::Down => {
             if len > 0 {
@@ -303,6 +498,18 @@ fn handle_picker(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, 
         _ => {}
     }
     Ok(false)
+}
+
+/// Byte index of the char before `cursor`; never splits a UTF-8 character.
+fn prev_boundary(text: &str, cursor: usize) -> usize {
+    let cursor = cursor.min(text.len());
+    text[..cursor].char_indices().last().map(|(index, _)| index).unwrap_or(0)
+}
+
+/// Byte index just after the char at `cursor`.
+fn next_boundary(text: &str, cursor: usize) -> usize {
+    let cursor = cursor.min(text.len());
+    text[cursor..].chars().next().map(|ch| cursor + ch.len_utf8()).unwrap_or(cursor)
 }
 
 fn insert_char(app: &mut App, ch: char) {
@@ -380,8 +587,9 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
             let _ = client.post_empty(&format!("/v1/sessions/{}/abort", app.session_id));
             app.lines.push("abort requested".into());
         }
+        "/theme" => app.fx.start_wipe(),
         "/clear" => {
-            app.lines = vec!["InfaixCode  ·  Enter send  ·  Esc stop  ·  y/n approve  ·  /help".into()];
+            app.lines = vec!["No messages yet. Enter sends. Esc stops. y or n answers an approval. /help lists commands.".into()];
         }
         "/new" => {
             let session = client.post(
@@ -450,7 +658,7 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
                 }
             }
             app.cost_usd = cost;
-            app.lines.push(format!("{count} request(s) · {tokens} tokens · ${cost:.6}"));
+            app.lines.push(format!("{count} request(s), {tokens} tokens, ${cost:.6}"));
         }
         "/todos" => {
             let todos = client.get(&format!("/v1/sessions/{}/todos", app.session_id))?;
@@ -481,6 +689,88 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
             app.lines.push("compaction requested".into());
         }
         "/rewind" => rewind_cmd(client, app, rest)?,
+        "/skills" => {
+            let rows = client.get(&format!("/v1/skills?root={}", urlencode(&app.project)))?;
+            let needle = rest.to_lowercase();
+            let mut shown = 0;
+            for row in rows.as_array().into_iter().flatten() {
+                let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                let desc = row.get("description").and_then(Value::as_str).unwrap_or("");
+                if !needle.is_empty() && !id.to_lowercase().contains(&needle) && !desc.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                let pin = if app.skills.iter().any(|s| s == id) { "*" } else { " " };
+                let brief: String = desc.chars().take(90).collect();
+                app.lines.push(format!("{pin} {id:<28} {brief}"));
+                shown += 1;
+                if shown >= 40 {
+                    app.lines.push("  ... narrow it: /skills <search>".into());
+                    break;
+                }
+            }
+            if shown == 0 {
+                app.lines.push("no skills match".into());
+            }
+        }
+        "/skill" => {
+            if rest.is_empty() {
+                let list = if app.skills.is_empty() { "none".to_string() } else { app.skills.join(", ") };
+                app.lines.push(format!("pinned skills: {list}"));
+            } else if let Some(i) = app.skills.iter().position(|s| s == rest) {
+                app.skills.remove(i);
+                app.fx.toast(format!("unpinned {rest}"), true);
+            } else if app.skills.len() >= 4 {
+                app.lines.push("four skills at most: unpin one first with /skill <name>".into());
+            } else {
+                client.get(&format!("/v1/skills/{}?root={}", urlencode(rest), urlencode(&app.project)))?;
+                app.skills.push(rest.to_string());
+                app.fx.toast(format!("pinned {rest}"), true);
+            }
+        }
+        "/loop" => {
+            let (check, goal) = match rest.strip_prefix("--check ") {
+                Some(more) => match more.split_once(';') {
+                    Some((check, goal)) => (check.trim(), goal.trim()),
+                    None => (more.trim(), ""),
+                },
+                None => ("", rest),
+            };
+            if goal.is_empty() {
+                app.lines.push("usage: /loop <goal>   or   /loop --check npm test ; <goal>".into());
+            } else {
+                let body = json!({ "sessionId": app.session_id, "goal": goal, "check": check, "model": app.model, "skills": app.skills });
+                let mission = client.post("/v1/missions", body)?;
+                let id = mission.get("id").and_then(Value::as_str).unwrap_or("");
+                let rounds = mission.get("maxRounds").and_then(Value::as_u64).unwrap_or(0);
+                app.lines.push(format!("loop {}  up to {rounds} rounds  {goal}", tail6(id)));
+                app.fx.toast("mission loop started", true);
+            }
+        }
+        "/missions" => {
+            let rows = client.get("/v1/missions")?;
+            let mut any = false;
+            for row in rows.as_array().into_iter().flatten().take(15) {
+                any = true;
+                app.lines.push(mission_line(row));
+            }
+            if !any {
+                app.lines.push("no missions yet: /loop <goal>".into());
+            }
+        }
+        "/stop" => {
+            let rows = client.get("/v1/missions")?;
+            let found = rows.as_array().into_iter().flatten().find(|row| {
+                let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                !rest.is_empty() && id.to_lowercase().ends_with(&rest.to_lowercase())
+            });
+            match found.and_then(|row| row.get("id").and_then(Value::as_str)) {
+                Some(id) => {
+                    client.post(&format!("/v1/missions/{id}/stop"), json!({}))?;
+                    app.lines.push(format!("stopped {rest}"));
+                }
+                None => app.lines.push("no mission ends with that id: see /missions".into()),
+            }
+        }
         "/doctor" => {
             let report = client.get("/v1/doctor")?;
             app.lines.push(format!("doctor ok={}", report.get("ok").and_then(Value::as_bool).unwrap_or(false)));
@@ -522,7 +812,7 @@ fn rewind_cmd(client: &Client, app: &mut App, rest: &str) -> Result<(), String> 
         json!({ "checkpointId": checkpoint_id, "scope": scope }),
     )?;
     app.lines.push(format!(
-        "rewound · restored {} · deleted {} · events {}",
+        "rewound. restored {}, deleted {}, events {}",
         result.get("restored").and_then(Value::as_array).map(Vec::len).unwrap_or(0),
         result.get("deleted").and_then(Value::as_array).map(Vec::len).unwrap_or(0),
         result.get("eventsRemoved").and_then(Value::as_u64).unwrap_or(0)
@@ -538,7 +828,7 @@ fn send_prompt(client: &Client, app: &mut App, text: &str) -> Result<(), String>
     }
     client.post(
         &format!("/v1/sessions/{}/messages", app.session_id),
-        json!({ "text": text, "model": app.model, "mode": app.mode }),
+        json!({ "text": text, "model": app.model, "mode": app.mode, "skills": app.skills }),
     )?;
     app.running = true;
     app.status = "running".into();
@@ -585,7 +875,8 @@ fn load_session(client: &Client, app: &mut App, session_id: &str) -> Result<Opti
     let session = client.get(&format!("/v1/sessions/{session_id}"))?;
     let transcript = client.get(&format!("/v1/sessions/{session_id}/transcript"))?;
     app.session_id = json_str(&session, "id");
-    app.lines = vec!["InfaixCode  ·  Enter send  ·  Esc stop  ·  y/n approve  ·  /help".into()];
+    app.live = false;
+    app.lines.clear();
     app.todos.clear();
     app.running = false;
     app.status = "idle".into();
@@ -595,6 +886,9 @@ fn load_session(client: &Client, app: &mut App, session_id: &str) -> Result<Opti
         for event in events {
             apply_event(app, event);
         }
+    }
+    if app.lines.is_empty() {
+        app.lines.push("No messages yet. Enter sends. Esc stops. y or n answers an approval. /help lists commands.".into());
     }
     Ok(transcript
         .get("events")
@@ -619,33 +913,68 @@ fn project_id_for(client: &Client, project: &str) -> Result<String, String> {
         .ok_or_else(|| "project not found; send a message first so the engine creates it".into())
 }
 
+/// Last six characters of an id, safe for any text.
+fn tail6(id: &str) -> String {
+    let n = id.chars().count();
+    id.chars().skip(n.saturating_sub(6)).collect()
+}
+
+fn mission_line(row: &Value) -> String {
+    let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+    let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+    let round = row.get("round").and_then(Value::as_u64).unwrap_or(0);
+    let max = row.get("maxRounds").and_then(Value::as_u64).unwrap_or(0);
+    let goal: String = row.get("goal").and_then(Value::as_str).unwrap_or("").chars().take(60).collect();
+    let reason = row.get("reason").and_then(Value::as_str).unwrap_or("");
+    let tail = if reason.is_empty() { String::new() } else { format!("  ({reason})") };
+    format!("loop {}  {status:<9} {round}/{max}  {goal}{tail}", tail6(id))
+}
+
+fn urlencode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 fn apply_event(app: &mut App, event: &Value) {
     let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
     let payload = event.get("payload").cloned().unwrap_or(Value::Null);
     match kind {
+        "mission.updated" => {
+            // Only status changes are worth a line; per-round updates show in the transcript itself.
+            if let Some(m) = payload.get("mission") {
+                let status = m.get("status").and_then(Value::as_str).unwrap_or("");
+                if status != "running" {
+                    app.lines.push(mission_line(m));
+                    if matches!(status, "done" | "stuck" | "exhausted" | "paused" | "failed") {
+                        app.fx.toast(format!("mission {status}"), status == "done");
+                    }
+                }
+            }
+        }
         "message.user" => {
             let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+            app.live = false;
             app.lines.push(format!("you  {text}"));
         }
         "message.assistant.delta" => {
             let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-            if let Some(last) = app.lines.last_mut() {
-                if last.starts_with("ai   ") {
-                    last.push_str(text);
-                    return;
-                }
+            match app.lines.last_mut() {
+                Some(last) if app.live => last.push_str(text),
+                _ => app.lines.push(format!("ai   {text}")),
             }
-            app.lines.push(format!("ai   {text}"));
+            app.live = true;
         }
         "message.assistant.final" => {
             let text = payload.get("content").and_then(Value::as_str).unwrap_or("");
-            if let Some(last) = app.lines.last_mut() {
-                if last.starts_with("ai   ") {
-                    *last = format!("ai   {text}");
-                    return;
-                }
+            if std::mem::take(&mut app.live) {
+                app.lines.pop();
             }
-            if !text.is_empty() {
+            if !text.trim().is_empty() {
                 app.lines.push(format!("ai   {text}"));
             }
         }
@@ -673,6 +1002,7 @@ fn apply_event(app: &mut App, event: &Value) {
             let tool = payload.pointer("/request/tool").and_then(Value::as_str).unwrap_or("tool");
             app.pending_approval = Some((id, tool.to_string()));
             app.lines.push(format!("approval  {tool}  y allow, n deny"));
+            app.fx.toast(format!("{tool} needs approval: y allows, n denies"), false);
             app.status = "approval".into();
         }
         "approval.decided" => {
@@ -706,6 +1036,7 @@ fn apply_event(app: &mut App, event: &Value) {
         }
         "usage.recorded" => {
             app.cost_usd += payload.get("costUsd").and_then(Value::as_f64).unwrap_or(0.0);
+            app.fx.set_cost(app.cost_usd);
         }
         "mode.changed" => {
             if let Some(mode) = payload.get("mode").and_then(Value::as_str) {
@@ -714,11 +1045,13 @@ fn apply_event(app: &mut App, event: &Value) {
         }
         "agent.settled" => {
             app.running = false;
-            app.status = if payload.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                "idle".into()
+            let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            app.status = if ok { "done".into() } else { "error".into() };
+            if ok {
+                app.fx.settled_at = Some(Instant::now());
             } else {
-                "error".into()
-            };
+                app.fx.toast("turn failed, see the transcript", true);
+            }
         }
         _ => {}
     }
@@ -739,7 +1072,49 @@ fn slash_matches(input: &str) -> Vec<String> {
         .collect()
 }
 
+fn panel(title: &str, focused: bool, p: Palette) -> Block<'_> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(title, Style::default().fg(if focused { p.accent } else { p.muted })))
+        .border_style(Style::default().fg(if focused { p.accent } else { p.line }))
+        .style(Style::default().bg(p.panel).fg(p.paper))
+}
+
+/// Splits a stored transcript line into a styled tag and body.
+fn transcript_line(line: &str, p: Palette) -> Line<'static> {
+    let tag = |text: &'static str, color: Color| Span::styled(text, Style::default().fg(color).add_modifier(Modifier::BOLD));
+    if let Some(rest) = line.strip_prefix("you  ") {
+        return Line::from(vec![tag("you  ", p.accent), Span::styled(rest.to_string(), Style::default().fg(p.paper))]);
+    }
+    if let Some(rest) = line.strip_prefix("ai   ") {
+        return Line::from(vec![tag("ai   ", p.muted), Span::styled(rest.to_string(), Style::default().fg(p.paper))]);
+    }
+    let color = if line.contains("  fail  ") || line.starts_with("  denied") {
+        p.danger
+    } else if line.contains("  ok  ") {
+        p.ok
+    } else {
+        p.muted
+    };
+    Line::from(Span::styled(line.to_string(), Style::default().fg(color)))
+}
+
+/// Check mark drawn as a stroke: the down stroke, then the up stroke, then the settled glyph.
+fn check_frame(progress: f32) -> &'static str {
+    if progress < 0.34 {
+        "╲ "
+    } else if progress < 0.67 {
+        "╲╱"
+    } else {
+        "✓ "
+    }
+}
+
 fn draw(frame: &mut ratatui::Frame, app: &App) {
+    let p = palette(app.fx.light);
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(p.ground).fg(p.paper)), area);
     let matches = slash_matches(&app.input);
     let todo_height = if app.todos.is_empty() { 0 } else { (app.todos.len() as u16) + 2 };
     let slash_height = if matches.is_empty() { 0 } else { (matches.len() as u16).min(8) + 2 };
@@ -747,40 +1122,49 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(6),
             Constraint::Length(picker_height),
             Constraint::Length(slash_height),
             Constraint::Length(todo_height),
-            Constraint::Length(4),
+            Constraint::Length(3),
             Constraint::Length(1),
         ])
-        .split(frame.area());
+        .split(area);
 
-    let visible = chunks[0].height.saturating_sub(2) as usize;
+    // Header: wordmark, folder, and the model the next message goes to.
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" InfaixCode ", Style::default().fg(p.paper).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {} ", app.project), Style::default().fg(p.muted)),
+        ]))
+        .style(Style::default().bg(p.ground)),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("model ", Style::default().fg(p.muted)),
+            Span::styled(format!("{} ", app.model), Style::default().fg(p.accent)),
+        ]))
+        .alignment(Alignment::Right),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled("─".repeat(area.width as usize), Style::default().fg(p.line))),
+        chunks[1],
+    );
+
+    let visible = chunks[2].height as usize;
     let end = app.lines.len().saturating_sub(app.scroll);
     let start = end.saturating_sub(visible);
     let transcript: Vec<ListItem> = app.lines[start..end]
         .iter()
-        .map(|line| {
-            let style = if line.starts_with("you  ") {
-                Style::default().fg(YOU)
-            } else if line.starts_with("ai   ") {
-                Style::default().fg(PAPER)
-            } else {
-                Style::default().fg(MUTED)
-            };
-            ListItem::new(Line::from(Span::styled(line.clone(), style)))
-        })
+        .map(|line| ListItem::new(transcript_line(line, p)))
         .collect();
     frame.render_widget(
-        List::new(transcript).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" InfaixCode ")
-                .border_style(Style::default().fg(COPPER))
-                .style(Style::default().bg(GRAPHITE)),
-        ),
-        chunks[0],
+        List::new(transcript).block(Block::default().padding(Padding::horizontal(1))).style(Style::default().bg(p.ground)),
+        chunks[2],
     );
 
     if let Some(rows) = &app.picker {
@@ -788,69 +1172,145 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             .iter()
             .enumerate()
             .map(|(i, (id, status, title))| {
-                let mark = if i == app.picker_idx { ">" } else { " " };
-                ListItem::new(format!("{mark} {}  {id}  {status}  {title}", i + 1))
+                let chosen = i == app.picker_idx;
+                ListItem::new(Line::from(vec![
+                    Span::styled(if chosen { "› " } else { "  " }, Style::default().fg(p.accent)),
+                    Span::styled(format!("{}  ", i + 1), Style::default().fg(p.muted)),
+                    Span::styled(title.clone(), Style::default().fg(if chosen { p.accent } else { p.paper })),
+                    Span::styled(format!("  {status}  {id}"), Style::default().fg(p.muted)),
+                ]))
             })
             .collect();
-        frame.render_widget(
-            List::new(items).block(Block::default().borders(Borders::ALL).title(" sessions ").border_style(Style::default().fg(COPPER))),
-            chunks[1],
-        );
+        frame.render_widget(List::new(items).block(panel(" sessions  Enter opens, Esc closes ", true, p)), chunks[3]);
     }
 
     if !matches.is_empty() {
-        let items: Vec<ListItem> = matches.iter().take(8).map(|row| ListItem::new(row.as_str())).collect();
-        frame.render_widget(
-            List::new(items).block(Block::default().borders(Borders::ALL).title(" commands ")),
-            chunks[2],
-        );
+        let items: Vec<ListItem> = matches
+            .iter()
+            .take(8)
+            .map(|row| {
+                let (cmd, help) = row.split_once("  ").unwrap_or((row.as_str(), ""));
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{cmd:<11}"), Style::default().fg(p.accent)),
+                    Span::styled(help.trim().to_string(), Style::default().fg(p.muted)),
+                ]))
+            })
+            .collect();
+        frame.render_widget(List::new(items).block(panel(" commands ", true, p)), chunks[4]);
     }
 
     if !app.todos.is_empty() {
-        let items: Vec<ListItem> = app.todos.iter().map(|todo| ListItem::new(todo.as_str())).collect();
-        frame.render_widget(
-            List::new(items).block(Block::default().borders(Borders::ALL).title(" todos ")),
-            chunks[3],
-        );
+        let items: Vec<ListItem> = app
+            .todos
+            .iter()
+            .map(|todo| {
+                let (status, text) = todo.split_once(' ').unwrap_or(("pending", todo.as_str()));
+                let (mark, color) = match status {
+                    "completed" | "done" => ("✓ ", p.ok),
+                    "in_progress" | "doing" => ("◐ ", p.accent),
+                    _ => ("○ ", p.muted),
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(mark, Style::default().fg(color)),
+                    Span::styled(text.to_string(), Style::default().fg(p.paper)),
+                ]))
+            })
+            .collect();
+        frame.render_widget(List::new(items).block(panel(" todos ", false, p)), chunks[5]);
     }
 
-    let composer_title = if app.pending_approval.is_some() {
-        " approval "
-    } else {
-        " composer "
-    };
-    let composer = if app.pending_approval.is_some() {
+    let approval = app.pending_approval.is_some();
+    let composer_title = if approval { " approval " } else { " message  Enter sends, Ctrl+T theme " };
+    let composer = if approval {
         "y allow    n deny".to_string()
+    } else if app.input.is_empty() {
+        "Ask about this folder".to_string()
     } else {
-        format!("> {}", app.input)
+        app.input.clone()
     };
+    let composer_style = if app.input.is_empty() && !approval { Style::default().fg(p.muted) } else { Style::default().fg(p.paper) };
     frame.render_widget(
         Paragraph::new(composer)
+            .style(composer_style)
             .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(composer_title)
-                    .border_style(Style::default().fg(COPPER)),
-            ),
-        chunks[4],
+            .block(panel(composer_title, true, p).border_style(Style::default().fg(if approval { p.danger } else { p.accent }))),
+        chunks[6],
     );
-    if app.pending_approval.is_none() && app.picker.is_none() {
+    if !approval && app.picker.is_none() {
         let cols = app.input[..app.cursor.min(app.input.len())].chars().count() as u16;
-        let x = chunks[4].x + 3 + cols;
-        let y = chunks[4].y + 1;
-        frame.set_cursor_position((x.min(chunks[4].x + chunks[4].width.saturating_sub(2)), y));
+        let x = chunks[6].x + 1 + cols;
+        frame.set_cursor_position((x.min(chunks[6].x + chunks[6].width.saturating_sub(2)), chunks[6].y + 1));
     }
 
-    let ctx = app.ctx.map(|pct| format!(" · ctx {pct}%")).unwrap_or_default();
-    let status = format!(
-        " {} · {} · {}{} · ${:.4} · engine ok · {} ",
-        app.model, app.mode, app.status, ctx, app.cost_usd, app.session_id
-    );
+    // Status line: mode, context gauge, a rolling cost readout, and the decoded status.
+    let mut spans = vec![
+        Span::styled(format!(" {} ", app.mode), Style::default().fg(p.ground).bg(p.accent)),
+        Span::raw("  "),
+    ];
+    if let Some(pct) = app.ctx {
+        let filled = ((pct.min(100) as usize) + 5) / 10;
+        spans.push(Span::styled("ctx ", Style::default().fg(p.muted)));
+        spans.push(Span::styled("▰".repeat(filled), Style::default().fg(if pct > 80 { p.danger } else { p.accent })));
+        spans.push(Span::styled("▱".repeat(10 - filled), Style::default().fg(p.line)));
+        spans.push(Span::styled(format!(" {pct}%  "), Style::default().fg(p.muted)));
+    }
+    spans.push(Span::styled(format!("${:.4}  ", app.fx.cost()), Style::default().fg(p.paper)));
+    if app.status == "done" {
+        if let Some(at) = app.fx.settled_at {
+            spans.push(Span::styled(check_frame(app.fx.progress(at, CHECK_MS)), Style::default().fg(p.ok)));
+        }
+    }
+    let status_color = if app.status == "error" { p.danger } else { p.muted };
+    spans.push(Span::styled(decode(&app.status, app.fx.status_at, app.fx.reduced), Style::default().fg(status_color)));
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(p.ground)), chunks[7]);
     frame.render_widget(
-        Paragraph::new(status).style(Style::default().fg(MUTED).add_modifier(Modifier::DIM)),
-        chunks[5],
+        Paragraph::new(Span::styled(format!("{} ", app.session_id), Style::default().fg(p.muted))).alignment(Alignment::Right),
+        chunks[7],
     );
+
+    // Toast stack, top right: newest on top, slides in, collapses as it leaves.
+    let width = 46.min(area.width.saturating_sub(2));
+    let mut y = chunks[2].y;
+    for toast in app.fx.toasts.iter().rev() {
+        let enter = ease_out(app.fx.progress(toast.born, 200));
+        let collapse = toast.closing.map(|at| app.fx.progress(at, COLLAPSE_MS)).unwrap_or(0.0);
+        let height = (3.0 * (1.0 - collapse)).round() as u16;
+        if height == 0 || y + height > chunks[6].y {
+            continue;
+        }
+        let slide = ((1.0 - enter) * width as f32 / 2.0) as u16;
+        let x = area.width.saturating_sub(width + 1) + slide;
+        let rect = Rect { x, y, width: width.saturating_sub(slide), height };
+        let color = if toast.danger { p.danger } else { p.accent };
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(Span::styled(toast.text.clone(), Style::default().fg(p.paper)))
+                .block(
+                    Block::default()
+                        .borders(if height >= 3 { Borders::ALL } else { Borders::TOP | Borders::BOTTOM })
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(color))
+                        .style(Style::default().bg(p.panel)),
+                ),
+            rect,
+        );
+        y += height;
+    }
+
+    // Dark/light wipe: the next skin's ground sweeps left to right, then the skin swaps.
+    if let Some(start) = app.fx.wipe {
+        let next = palette(!app.fx.light);
+        let cols = (area.width as f32 * ease_in_out(app.fx.progress(start, WIPE_MS))) as u16;
+        if cols > 0 {
+            let rect = Rect { x: 0, y: 0, width: cols.min(area.width), height: area.height };
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Block::default().style(Style::default().bg(next.ground)), rect);
+            if cols < area.width {
+                let edge = Rect { x: cols, y: 0, width: 1, height: area.height };
+                frame.render_widget(Block::default().style(Style::default().bg(next.accent)), edge);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -875,6 +1335,7 @@ mod tests {
             cost_usd: 0.0,
             status: "idle".into(),
             lines: Vec::new(),
+            live: false,
             todos: Vec::new(),
             input: String::new(),
             cursor: 0,
@@ -888,6 +1349,8 @@ mod tests {
             picker: None,
             picker_idx: 0,
             first_prompt: None,
+            fx: Fx::default(),
+            skills: Vec::new(),
         };
         apply_event(&mut app, &json!({"type":"message.user","payload":{"text":"hello"}}));
         apply_event(&mut app, &json!({"type":"message.assistant.delta","payload":{"text":"Echo"}}));
@@ -895,6 +1358,13 @@ mod tests {
         apply_event(&mut app, &json!({"type":"agent.settled","payload":{"ok":true}}));
         assert_eq!(app.lines[0], "you  hello");
         assert_eq!(app.lines[1], "ai   Echo mode");
+        // A second answer straight after the first gets its own line.
+        apply_event(&mut app, &json!({"type":"message.assistant.delta","payload":{"text":"part "}}));
+        apply_event(&mut app, &json!({"type":"message.assistant.delta","payload":{"text":"two"}}));
+        assert_eq!(app.lines[2], "ai   part two");
+        apply_event(&mut app, &json!({"type":"message.assistant.final","payload":{"content":"part two"}}));
+        assert_eq!(app.lines[1], "ai   Echo mode");
+        assert_eq!(app.lines[2], "ai   part two");
         assert!(!app.running);
     }
 }

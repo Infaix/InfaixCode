@@ -36,23 +36,55 @@ export function checkBudget(
     if (!policy.allowPaid) return { allowed: false, reason: "paid use is disabled in policy.json" };
     const today = new Date().toISOString().slice(0, 10);
     const daySpent = sum(db, "SELECT SUM(cost_usd) AS value FROM usage WHERE ts LIKE ?", `${today}%`);
-    const dayReserved = sum(db, "SELECT SUM(est_cost) AS value FROM reservations WHERE session_id = ?", sessionId);
+    // Every session's pending requests count: subagents run at the same time in sessions of their own.
+    // No date filter: a request that began before midnight is still running and will be booked today.
+    const dayReserved = sum(db, "SELECT SUM(est_cost) AS value FROM reservations");
     if (daySpent + dayReserved + estimatedUsd > policy.maxUsdPerDay) return { allowed: false, reason: "daily budget would be exceeded" };
-    const sessionSpent = sum(db, "SELECT SUM(cost_usd) AS value FROM usage WHERE session_id = ?", sessionId);
-    const sessionReserved = sum(db, "SELECT SUM(est_cost) AS value FROM reservations WHERE session_id = ?", sessionId);
+    // The cap covers a session together with every subagent it started, whichever of them is asking.
+    const root = (db.prepare("SELECT root_id FROM session_roots WHERE session_id = ?").get(sessionId) as { root_id: string } | undefined)?.root_id ?? sessionId;
+    const family = "(session_id = ? OR session_id IN (SELECT session_id FROM session_roots WHERE root_id = ?))";
+    const sessionSpent = sum(db, `SELECT SUM(cost_usd) AS value FROM usage WHERE ${family}`, root, root);
+    const sessionReserved = sum(db, `SELECT SUM(est_cost) AS value FROM reservations WHERE ${family}`, root, root);
     if (sessionSpent + sessionReserved + estimatedUsd > policy.maxUsdPerSession) return { allowed: false, reason: "session budget would be exceeded" };
   }
   return { allowed: true };
 }
 
-export function reserve(db: DatabaseSync, id: string, sessionId: string, model: string, estimatedUsd: number): void {
-  db.prepare("INSERT INTO reservations (id, session_id, model, est_cost, created_at) VALUES (?, ?, ?, ?, ?)").run(
+export function reserve(db: DatabaseSync, id: string, sessionId: string, model: string, estimatedUsd: number, grantId?: string): void {
+  db.prepare("INSERT INTO reservations (id, session_id, model, est_cost, created_at, grant_id) VALUES (?, ?, ?, ?, ?, ?)").run(
     id,
     sessionId,
     model,
     estimatedUsd,
     new Date().toISOString(),
+    grantId ?? null,
   );
+}
+
+/**
+ * Books requests that a crashed gate left unfinished. The provider may have billed them, so they count at their
+ * estimate instead of being forgotten. Call once at start, after claiming the port: then nothing can be running.
+ */
+export function settleUnfinished(db: DatabaseSync): number {
+  const rows = db.prepare("SELECT id, session_id, model, est_cost, created_at, grant_id FROM reservations").all() as Array<{
+    id: string; session_id: string; model: string; est_cost: number; created_at: string; grant_id: string | null;
+  }>;
+  db.exec("BEGIN");
+  try {
+    for (const row of rows) {
+      // Ignored when the crash came after the usage was booked but before the reservation was cleared.
+      const booked = db
+        .prepare("INSERT OR IGNORE INTO usage (id, ts, session_id, provider, model, input_tokens, output_tokens, cost_usd, estimated) VALUES (?, ?, ?, 'unknown', ?, 0, 0, ?, 1)")
+        .run(row.id, row.created_at, row.session_id, row.model, row.est_cost);
+      if (booked.changes && row.grant_id) incrementGrantUsage(db, row.grant_id, row.est_cost);
+      release(db, row.id);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+  return rows.length;
 }
 
 export function release(db: DatabaseSync, id: string): void {

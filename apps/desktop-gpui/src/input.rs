@@ -9,7 +9,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
     WindowOptions, actions, black, div, fill, hsla, opaque_grey, point, prelude::*, px, relative,
-    rgb, rgba, size, white, yellow,
+    Rgba, rgb, rgba, size, white, yellow,
 };
 use unicode_segmentation::*;
 
@@ -43,6 +43,29 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    pub colors: InputColors,
+}
+
+/// Colors the shell sets from the active skin.
+#[derive(Clone, Copy)]
+pub struct InputColors {
+    pub bg: Rgba,
+    pub text: Rgba,
+    pub placeholder: Rgba,
+    pub caret: Rgba,
+    pub selection: Rgba,
+}
+
+impl Default for InputColors {
+    fn default() -> Self {
+        Self {
+            bg: rgb(0x0d0d1e),
+            text: rgb(0xf2f2f2),
+            placeholder: rgb(0x9ea0c7),
+            caret: rgb(0x8585ff),
+            selection: rgba(0x8585ff40),
+        }
+    }
 }
 
 impl TextInput {
@@ -149,7 +172,7 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace("\n", " "), window, cx);
+            self.replace_text_in_range(None, &text.replace("\r\n", " ").replace(['\r', '\n'], " "), window, cx);
         }
     }
 
@@ -505,10 +528,11 @@ impl Element for TextElement {
         let content = input.content.clone();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
+        let colors = input.colors;
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 0., 0.2))
+            (input.placeholder.clone(), colors.placeholder.into())
         } else {
             (content, style.color)
         };
@@ -562,7 +586,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    gpui::blue(),
+                    colors.caret,
                 )),
             )
         } else {
@@ -578,7 +602,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x3311ff30),
+                    colors.selection,
                 )),
                 None,
             )
@@ -636,7 +660,11 @@ impl Element for TextElement {
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("text-input")
             .flex()
+            .role(gpui::Role::TextInput)
+            .aria_label(self.placeholder.clone())
+            .aria_value(self.content.clone())
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -657,15 +685,17 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .bg(rgb(0xeeeeee))
-            .line_height(px(30.))
-            .text_size(px(24.))
+            .bg(self.colors.bg)
+            .text_color(self.colors.text)
+            .line_height(px(22.))
+            .text_size(px(14.))
             .child(
                 div()
-                    .h(px(30. + 4. * 2.))
+                    .h(px(36.))
                     .w_full()
-                    .p(px(4.))
-                    .bg(white())
+                    .px(px(8.))
+                    .py(px(6.))
+                    .bg(self.colors.bg)
                     .child(TextElement { input: cx.entity() }),
             )
     }
@@ -680,7 +710,7 @@ impl Focusable for TextInput {
 impl TextInput {
     pub fn new(placeholder: &str, cx: &mut Context<Self>) -> Self {
         TextInput {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             content: "".into(),
             placeholder: placeholder.to_string().into(),
             selected_range: 0..0,
@@ -689,10 +719,21 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            colors: InputColors::default(),
         }
     }
     pub fn text(&self) -> SharedString {
         self.content.clone()
+    }
+
+    /// Replaces the text and puts the caret at the end (voice dictation, settings fields).
+    pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.content = text.to_string().into();
+        let end = self.content.len();
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
     }
 
     pub fn take_text(&mut self, window: &Window, cx: &mut Context<Self>) -> String {

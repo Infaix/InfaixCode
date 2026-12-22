@@ -40,6 +40,14 @@ const HARDLINE: Array<{ re: RegExp; reason: string }> = [
   { re: /Remove-Item[^;|]*-(?:Recurse|Force)[^;|]*[a-z]:\\/i, reason: "recursive delete of a drive root" },
 ];
 
+/**
+ * Files that decide what runs without asking: project settings, hooks and commands (.infaix) and git's own config and
+ * hooks (.git). `~1` style segments are Windows short names, which can stand for either.
+ */
+export function isProtectedPath(file: string): boolean {
+  return file.split(/[\\/]/).some((part) => /^\.(infaix|git)$/i.test(part.replace(/[. ]+$/, "").split(":")[0]) || /~\d/.test(part));
+}
+
 export function isHardlineCommand(command: string): string | undefined {
   for (const rule of HARDLINE) {
     if (rule.re.test(command)) return rule.reason;
@@ -64,6 +72,9 @@ export function evaluateTool(request: ToolRequest, context: PolicyContext): Poli
   }
   if (context.mode === "plan" && !READ_TOOLS.has(request.tool)) {
     return { decision: "deny", reason: "plan mode is read-only" };
+  }
+  if (EDIT_TOOLS.has(request.tool) && isProtectedPath(request.path ?? "")) {
+    return { decision: "ask", reason: "this file controls what runs without asking, so changing it always needs approval" };
   }
   if (context.mode === "bypass") {
     return { decision: "allow", reason: "bypass mode (inside workspace)" };

@@ -1,0 +1,153 @@
+// One model request through the spend gate: sends it, reads the JSON or SSE reply, and reports failures as errors.
+import type { AgentRunOptions } from "./types.ts";
+
+export interface ChatMessage {
+  role: string;
+  content: string | null;
+  tool_calls?: unknown[];
+  tool_call_id?: string;
+}
+
+export interface RawToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface AgentUsage {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  provider: string;
+  model: string;
+  estimated: boolean;
+}
+
+export interface GateTurn {
+  content: string;
+  toolCalls: RawToolCall[];
+  usage: AgentUsage;
+  /** "length" means the reply was cut off at max_tokens. */
+  finishReason?: string;
+}
+
+export class GateError extends Error {
+  readonly status: number;
+  constructor(status: number, detail: string) {
+    super(`gate ${status}: ${detail.slice(0, 500)}`);
+    this.status = status;
+  }
+
+  /** The provider said the request does not fit the model's context window. Budget refusals (402) never count. */
+  get contextOverflow(): boolean {
+    return (
+      this.status !== 402 &&
+      /context[_ ]?(length|window|limit|size)|maximum context|too many (input )?tokens|(prompt|input|request) is too (long|large)/i.test(this.message)
+    );
+  }
+
+  /** Refused before the model ran, so asking again with a smaller output limit cannot pay twice. */
+  get refused(): boolean {
+    return this.status === 402 || /provider returned 4(00|13|22)\b/.test(this.message);
+  }
+}
+
+export function emptyUsage(model: string): AgentUsage {
+  return { inputTokens: 0, outputTokens: 0, costUsd: 0, provider: model.split("/")[0] ?? "unknown", model, estimated: true };
+}
+
+function applyChunk(turn: GateTurn, chunk: Record<string, unknown>): void {
+  if (chunk.error) {
+    const error = chunk.error as { message?: unknown };
+    throw new GateError(502, typeof error === "object" && typeof error.message === "string" ? error.message : JSON.stringify(chunk.error));
+  }
+  const choice = ((chunk.choices ?? []) as Array<Record<string, unknown>>)[0] ?? {};
+  if (typeof choice.finish_reason === "string") turn.finishReason = choice.finish_reason;
+  const delta = (choice.delta ?? choice.message ?? {}) as Record<string, unknown>;
+  if (typeof delta.content === "string") turn.content += delta.content;
+  const toolCalls = (delta.tool_calls ?? []) as Array<Record<string, unknown>>;
+  toolCalls.forEach((call, position) => {
+    // Streamed pieces carry an index. Whole replies do not, so there the position in the list is the index.
+    const index = typeof call.index === "number" ? call.index : position;
+    const fn = (call.function ?? {}) as Record<string, unknown>;
+    const existing = turn.toolCalls[index] ?? { id: "", name: "", arguments: "" };
+    if (typeof call.id === "string" && call.id) existing.id = call.id;
+    if (typeof fn.name === "string" && fn.name) existing.name = fn.name;
+    if (typeof fn.arguments === "string") existing.arguments += fn.arguments;
+    else if (fn.arguments && typeof fn.arguments === "object") existing.arguments = JSON.stringify(fn.arguments);
+    turn.toolCalls[index] = existing;
+  });
+  const usage = chunk.usage as Record<string, unknown> | undefined;
+  if (usage) {
+    turn.usage.inputTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? turn.usage.inputTokens);
+    turn.usage.outputTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? turn.usage.outputTokens);
+    turn.usage.estimated = false;
+  }
+  const infaix = chunk.infaix as Record<string, unknown> | undefined;
+  if (infaix) {
+    if (typeof infaix.provider === "string") turn.usage.provider = infaix.provider;
+    if (typeof infaix.model === "string") turn.usage.model = infaix.model;
+    if (typeof infaix.costUsd === "number") turn.usage.costUsd = infaix.costUsd;
+    if (typeof infaix.estimated === "boolean") turn.usage.estimated = infaix.estimated;
+  }
+}
+
+export async function callGate(
+  opts: Pick<AgentRunOptions, "gateUrl" | "routeToken" | "sessionId" | "model" | "signal">,
+  messages: ChatMessage[],
+  tools: unknown[],
+  maxTokens: number,
+  /** Called with each piece of the answer as it arrives. */
+  onText: (text: string) => void = () => {},
+): Promise<GateTurn> {
+  const response = await fetch(`${opts.gateUrl.replace(/\/$/, "")}/v1/chat/completions`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${opts.routeToken}`,
+      "x-infaix-session": opts.sessionId,
+    },
+    body: JSON.stringify({ model: opts.model, messages, tools, stream: true, max_tokens: maxTokens, temperature: 0.2 }),
+    signal: opts.signal,
+  });
+  if (!response.ok) throw new GateError(response.status, await response.text());
+
+  const turn: GateTurn = { content: "", toolCalls: [], usage: emptyUsage(opts.model) };
+  const contentType = response.headers.get("content-type") ?? "";
+  if (!contentType.includes("text/event-stream") || !response.body) {
+    applyChunk(turn, (await response.json()) as Record<string, unknown>);
+    if (turn.content) onText(turn.content);
+    turn.toolCalls = turn.toolCalls.filter(Boolean);
+    return turn;
+  }
+
+  let finished = false;
+  const readLine = (raw: string) => {
+    const line = raw.trim();
+    if (!line.startsWith("data:")) return;
+    const data = line.slice(5).trim();
+    if (data === "[DONE]") finished = true;
+    if (!data || data === "[DONE]") return;
+    let chunk: Record<string, unknown>;
+    try {
+      chunk = JSON.parse(data) as Record<string, unknown>;
+    } catch {
+      return; // one malformed chunk; a reply that never finishes is caught below
+    }
+    const before = turn.content.length;
+    applyChunk(turn, chunk);
+    if (turn.content.length > before) onText(turn.content.slice(before));
+  };
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for await (const value of response.body as unknown as AsyncIterable<Uint8Array>) {
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    lines.forEach(readLine);
+  }
+  if (buffer) readLine(buffer);
+  if (!finished && !turn.finishReason) throw new GateError(502, "the reply stopped before it was complete");
+  turn.toolCalls = turn.toolCalls.filter(Boolean);
+  return turn;
+}

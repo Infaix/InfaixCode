@@ -1,0 +1,221 @@
+//! Small controls shared by the tabs and the settings page. Each one is a focusable element:
+//! Tab reaches it, Enter or Space clicks it (GPUI's keyboard click), and the focus ring shows
+//! only for keyboard focus. Callers attach the behaviour with `.on_click`.
+use crate::theme::{Theme, alpha};
+use gpui::{
+    AnyView, App, Context, Div, ElementId, FontWeight, Render, Role, SharedString, Stateful, Toggled, Window, div,
+    prelude::*, px,
+};
+
+pub const MONO: &str = "Consolas";
+pub const DISPLAY: &str = "Space Grotesk";
+pub const UI: &str = "Inter";
+
+/// Base for anything clickable: pointer, keyboard focus, visible focus ring, accessible name.
+pub fn control(t: &Theme, id: impl Into<ElementId>, name: impl Into<SharedString>) -> Stateful<Div> {
+    let ring = t.accent;
+    div()
+        .id(id)
+        .focusable()
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(name)
+        .cursor_pointer()
+        .focus_visible(move |style| style.border_color(ring).shadow_none())
+}
+
+pub fn ghost(t: &Theme, id: impl Into<ElementId>, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text = text.into();
+    let hover = t.panel_2;
+    let press = t.line;
+    control(t, id, text.clone())
+        .px(px(10.))
+        .py(px(5.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(t.line)
+        .text_size(px(13.))
+        .text_color(t.text)
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(press))
+        .child(text)
+}
+
+pub fn primary(t: &Theme, id: impl Into<ElementId>, text: impl Into<SharedString>, enabled: bool) -> Stateful<Div> {
+    let text = text.into();
+    let fill = t.fill;
+    let edge = t.on_fill;
+    control(t, id, text.clone())
+        .px(px(14.))
+        .py(px(7.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(if enabled { fill } else { t.line })
+        .bg(if enabled { t.fill } else { t.panel_2 })
+        .text_color(if enabled { t.on_fill } else { t.muted })
+        .text_size(px(13.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .focus_visible(move |style| style.border_color(edge))
+        .when(enabled, move |el| el.hover(move |style| style.bg(alpha(fill, 0.85))))
+        .when(!enabled, |el| el.cursor_not_allowed())
+        .child(text)
+}
+
+/// Switch: knob slides, track fills. `label` is the setting's name for assistive tech.
+pub fn toggle(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    control(t, id, label)
+        .role(Role::Switch)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .w(px(36.))
+        .h(px(20.))
+        .flex_none()
+        .rounded_full()
+        .border_1()
+        .border_color(if on { t.fill } else { t.line })
+        .bg(if on { t.fill } else { t.panel_2 })
+        .flex()
+        .items_center()
+        .px(px(2.))
+        .when(on, |el| el.justify_end())
+        .child(div().size(px(14.)).rounded_full().bg(if on { t.on_fill } else { t.muted }))
+}
+
+pub fn checkbox(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, checked: bool) -> Stateful<Div> {
+    control(t, id, label)
+        .role(Role::CheckBox)
+        .aria_toggled(if checked { Toggled::True } else { Toggled::False })
+        .size(px(16.))
+        .flex_none()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(if checked { t.fill } else { t.muted })
+        .bg(if checked { t.fill } else { alpha(t.panel, 0.0) })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(t.on_fill)
+        .when(checked, |el| el.child("✓"))
+}
+
+/// Radio row: the circle and its label are one control, so the whole row is the hit target.
+pub fn radio(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+    let label = label.into();
+    let hover = t.panel_2;
+    control(t, id, label.clone())
+        .role(Role::RadioButton)
+        .aria_toggled(if selected { Toggled::True } else { Toggled::False })
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(alpha(t.line, 0.0))
+        .hover(move |style| style.bg(hover))
+        .child(
+            div()
+                .size(px(16.))
+                .rounded_full()
+                .border_1()
+                .border_color(if selected { t.fill } else { t.muted })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |el| el.child(div().size(px(8.)).rounded_full().bg(t.fill))),
+        )
+        .child(div().text_size(px(13.)).child(label))
+}
+
+/// One stepper button (minus or plus). The value sits between two of these.
+pub fn step_button(t: &Theme, id: impl Into<ElementId>, label: &'static str, glyph: &'static str, enabled: bool) -> Stateful<Div> {
+    let hover = t.panel_2;
+    control(t, id, label)
+        .size(px(26.))
+        .flex_none()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(t.line)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(if enabled { t.text } else { t.muted })
+        .when(enabled, move |el| el.hover(move |style| style.bg(hover)))
+        .when(!enabled, |el| el.cursor_not_allowed())
+        .child(glyph)
+}
+
+pub fn progress_bar(t: &Theme, fraction: f32, color: gpui::Rgba) -> Div {
+    div()
+        .h(px(4.))
+        .w_full()
+        .rounded_full()
+        .bg(t.panel_2)
+        .overflow_hidden()
+        .child(div().h_full().w(gpui::relative(fraction.clamp(0.0, 1.0))).rounded_full().bg(color))
+}
+
+/// Status or category label. Real states only (mission status, skill source), never decoration.
+pub fn tag(t: &Theme, text: impl Into<SharedString>, color: gpui::Rgba) -> Div {
+    div()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(2.))
+        .border_1()
+        .border_color(alpha(color, 0.5))
+        .text_size(px(11.))
+        .text_color(color)
+        .font_family(MONO)
+        .child(text.into())
+        .bg(alpha(t.panel, 0.0))
+}
+
+/// Initials avatar: stands for a role or the profile name, never an invented face.
+pub fn avatar(t: &Theme, initials: impl Into<SharedString>, side: f32, accent: bool) -> Div {
+    div()
+        .size(px(side))
+        .flex_none()
+        .rounded_full()
+        .border_1()
+        .border_color(if accent { t.accent } else { t.line })
+        .bg(t.panel_2)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(side * 0.38))
+        .font_family(DISPLAY)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if accent { t.accent } else { t.text })
+        .child(initials.into())
+}
+
+pub struct Tip {
+    text: SharedString,
+    t: Theme,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(3.))
+            .bg(self.t.panel_2)
+            .border_1()
+            .border_color(self.t.line)
+            .shadow_md()
+            .text_size(px(12.))
+            .font_family(UI)
+            .text_color(self.t.text)
+            .child(self.text.clone())
+    }
+}
+
+/// Tooltip builder for `.tooltip(...)`: one line saying what a control does and its shortcut.
+pub fn tip(t: &Theme, text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    let t = *t;
+    move |_, cx| cx.new(|_| Tip { text: text.clone(), t }).into()
+}

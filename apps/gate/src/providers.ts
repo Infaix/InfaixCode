@@ -1,5 +1,7 @@
 import { ApiError, ErrorCodes } from "#contracts";
 import { redactSecrets } from "#security";
+import { readCompletionStream } from "./stream.ts";
+import type { StreamHooks } from "./stream.ts";
 
 export interface ProviderModel {
   model: string;
@@ -8,6 +10,8 @@ export interface ProviderModel {
   free: boolean;
   classification: string;
   local: boolean;
+  /** Context window in tokens, when the provider says. */
+  contextTokens?: number;
 }
 
 export interface AccountContext {
@@ -118,6 +122,16 @@ function perMillion(value: unknown): number | null {
   return n === null ? null : n / 1_000_000;
 }
 
+/** Context window from the field names providers use. Where several are given, the smallest is the one that holds. */
+export function contextTokens(model: Record<string, unknown>): { contextTokens?: number } {
+  const provider = (model.top_provider ?? {}) as Record<string, unknown>;
+  const limit = (model.limit ?? {}) as Record<string, unknown>;
+  const sizes = [model.context_length, provider.context_length, limit.context, model.context_window, model.max_context_length, model.max_model_len]
+    .map(Number)
+    .filter((n) => Number.isInteger(n) && n >= 1_024 && n <= 20_000_000);
+  return sizes.length ? { contextTokens: Math.min(...sizes) } : {};
+}
+
 async function getJson(url: string, headers: Record<string, string>): Promise<Record<string, unknown>> {
   const response = await fetch(url, { headers });
   if (!response.ok) {
@@ -160,6 +174,7 @@ export async function listModels(kind: string, account: AccountContext): Promise
         return {
           model: model.id as string,
           ...prices,
+          ...contextTokens(model),
           local: false,
         };
       });
@@ -170,10 +185,10 @@ export async function listModels(kind: string, account: AccountContext): Promise
     }
     const data = await getJson(`${baseUrlFor("nvidia", account)}/models`, bearerHeaders(account.apiKey));
     return asModelList(data)
-      .map((model) => modelId(model))
-      .filter(Boolean)
+      .filter((model) => modelId(model))
       .map((model) => ({
-        model,
+        model: modelId(model),
+        ...contextTokens(model),
         priceIn: null,
         priceOut: null,
         free: false,
@@ -190,7 +205,7 @@ export async function listModels(kind: string, account: AccountContext): Promise
     for (const model of asModelList(data)) {
       const id = modelId(model);
       if (!id) continue;
-      rows.push({ model: id, ...parseListedPrices(model), local: false });
+      rows.push({ model: id, ...parseListedPrices(model), ...contextTokens(model), local: false });
     }
     return rows;
   }
@@ -207,7 +222,7 @@ export async function listModels(kind: string, account: AccountContext): Promise
       if (typeof model.type === "string" && model.type !== "chat") continue;
       const id = modelId(model);
       if (!id) continue;
-      rows.push({ model: id, ...parseOpenCodeGoPrices(model), local: false });
+      rows.push({ model: id, ...parseOpenCodeGoPrices(model), ...contextTokens(model), local: false });
     }
     return rows;
   }
@@ -215,10 +230,10 @@ export async function listModels(kind: string, account: AccountContext): Promise
     try {
       const data = await getJson(`${trimBase(account.baseUrl)}/models`, bearerHeaders(account.apiKey));
       return asModelList(data)
-        .map((model) => modelId(model))
-        .filter(Boolean)
+        .filter((model) => modelId(model))
         .map((model) => ({
-          model,
+          model: modelId(model),
+          ...contextTokens(model),
           priceIn: null,
           priceOut: null,
           free: false,
@@ -382,17 +397,89 @@ function echoReply(body: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
+/** The only origin a DeepSeek key is ever sent to (pattern from DS-Bot's deepseek-services). */
+export const DEEPSEEK_ORIGIN = "https://api.deepseek.com";
+// Only replies that mean "not processed" are retried: a 5xx can arrive after the provider already billed
+// the completion, and sending it again would pay twice.
+const RETRY_STATUS = new Set([429]);
+const RETRY_NET = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
+export const RETRY = { attempts: 3, initialMs: 500, capMs: 10_000 };
+
+/** Wait before retry n (0-based): Retry-After when it fits under the cap, else doubling backoff. undefined = do not retry. */
+export function retryDelayMs(attempt: number, retryAfter: string | null, now = Date.now()): number | undefined {
+  if (attempt + 1 >= RETRY.attempts) return undefined;
+  if (retryAfter) {
+    const secs = Number(retryAfter);
+    const ms = Number.isFinite(secs) ? secs * 1000 : Date.parse(retryAfter) - now;
+    if (Number.isFinite(ms)) return ms > RETRY.capMs ? undefined : Math.max(0, ms);
+  }
+  return Math.min(RETRY.initialMs * 2 ** attempt, RETRY.capMs);
+}
+
+/** DeepSeek rejects reasoning_content sent back in history, so it is dropped from earlier assistant turns. */
+export function deepseekBody(body: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(body.messages)) return body;
+  const messages = body.messages.map((m) => {
+    if (!m || typeof m !== "object" || !("reasoning_content" in m)) return m;
+    const { reasoning_content: _r, ...rest } = m as Record<string, unknown>;
+    return rest;
+  });
+  return { ...body, messages };
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(new ApiError(ErrorCodes.PROVIDER_ERROR, "request aborted", 499));
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(new ApiError(ErrorCodes.PROVIDER_ERROR, "request aborted", 499));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Some providers answer 200 with an error body, or with HTML. Neither is a reply. */
+export function parseCompletion(text: string): Record<string, unknown> {
+  let json: Record<string, unknown> | undefined;
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    // reported below
+  }
+  if (!json || typeof json !== "object" || json.error || !Array.isArray(json.choices)) {
+    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider sent no completion: ${text.slice(0, 400)}`, 502);
+  }
+  return json;
+}
+
+/** With `hooks`, the reply is streamed: text is handed on as it arrives. The result is the whole reply either way. */
 export async function chat(
   kind: string,
   account: AccountContext,
   body: Record<string, unknown>,
   signal: AbortSignal,
   sessionId?: string,
+  hooks?: StreamHooks,
 ): Promise<ChatResult> {
   if (kind === "echo") return { json: echoReply(body) };
 
   if (!account.baseUrl) {
     throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider '${kind}' has no base URL`, 502);
+  }
+  if (kind === "deepseek" && account.apiKey) {
+    let origin = "";
+    try {
+      origin = new URL(account.baseUrl).origin;
+    } catch {
+      // invalid URL falls through to the refusal
+    }
+    if (origin !== DEEPSEEK_ORIGIN) {
+      throw new ApiError(ErrorCodes.PROVIDER_ERROR, `a DeepSeek key is only sent to ${DEEPSEEK_ORIGIN}; this provider points at '${origin || account.baseUrl}'`, 502);
+    }
   }
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (account.apiKey) headers.authorization = `Bearer ${account.apiKey}`;
@@ -404,15 +491,41 @@ export async function chat(
     headers["user-agent"] = INFAIX_UA;
     if (sessionId && !/[\r\n]/.test(sessionId)) headers["x-opencode-session"] = sessionId;
   }
-  const response = await fetch(`${account.baseUrl.replace(/\/$/, "")}/chat/completions`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ ...body, stream: false }),
-    signal,
-  });
-  const text = await response.text();
-  if (!response.ok) {
-    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider returned ${response.status}: ${text.slice(0, 400)}`, 502);
+  const base = kind === "deepseek" ? deepseekBody(body) : body;
+  let askForUsage = Boolean(hooks);
+  const payload = () => {
+    const { stream_options: _ignored, ...rest } = base;
+    return JSON.stringify({ ...rest, stream: Boolean(hooks), ...(askForUsage ? { stream_options: { include_usage: true } } : {}) });
+  };
+  const url = `${account.baseUrl.replace(/\/$/, "")}/chat/completions`;
+  // Bounded retry for rate limits and provider hiccups: 3 attempts, 500 ms doubling, 10 s cap, Retry-After honoured.
+  for (let attempt = 0; ; attempt++) {
+    let response: Response;
+    try {
+      response = await fetch(url, { method: "POST", headers, body: payload(), signal });
+    } catch (err) {
+      // Retry only failures that happen before the request left: refused connection or failed DNS.
+      const code = String((err as { cause?: { code?: unknown } })?.cause?.code ?? "");
+      const wait = signal.aborted || !RETRY_NET.has(code) ? undefined : retryDelayMs(attempt, null);
+      if (wait === undefined) throw err;
+      await sleep(wait, signal);
+      continue;
+    }
+    if (response.ok && hooks && response.body && (response.headers.get("content-type") ?? "").includes("text/event-stream")) {
+      return { json: await readCompletionStream(response.body as unknown as AsyncIterable<Uint8Array>, hooks) };
+    }
+    const text = await response.text();
+    if (askForUsage && (response.status === 400 || response.status === 422) && /stream_options|include_usage/.test(text)) {
+      // An older server that does not know this option. It refused the request, so nothing was billed.
+      askForUsage = false;
+      attempt -= 1;
+      continue;
+    }
+    if (response.ok) return { json: parseCompletion(text) };
+    const wait = RETRY_STATUS.has(response.status) ? retryDelayMs(attempt, response.headers.get("retry-after")) : undefined;
+    if (wait === undefined) {
+      throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider returned ${response.status}: ${text.slice(0, 400)}`, 502);
+    }
+    await sleep(wait, signal);
   }
-  return { json: JSON.parse(text) as Record<string, unknown> };
 }

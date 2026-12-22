@@ -28,6 +28,11 @@ const state = {
   filePath: "",
   mentionOpen: false,
   providerNotes: {},
+  usageSummary: null,
+  changes: [],
+  openTabs: [],
+  editorMode: "file",
+  activeChange: "",
 };
 
 const CODE_PANE_TOOLS = new Set(["write", "edit", "multi_edit", "read", "bash", "ls"]);
@@ -40,32 +45,89 @@ function setEmptyState(container, text) {
   container.replaceChildren(el("p", "empty-state muted", text));
 }
 
+const THEMES = ["hermes", "studio", "ocean", "sky", "tree", "city", "cyberpunk", "gaming"];
+
+function formatTokens(n) {
+  return Number(n || 0).toLocaleString();
+}
+
+function formatCost(n) {
+  return `$${Number(n || 0).toFixed(4)}`;
+}
+
+function periodLine(period) {
+  if (!period) return "No usage yet.";
+  return `${formatTokens(period.tokens)} tokens · ${formatCost(period.costUsd)}`;
+}
+
+function applyTheme(name) {
+  const theme = THEMES.includes(name) ? name : "hermes";
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem("infaix_theme", theme);
+  const select = $("#themeSelect");
+  if (select) select.value = theme;
+}
+
+function setEditorMode(mode) {
+  state.editorMode = mode === "diff" ? "diff" : "file";
+  $("#viewFileBtn").classList.toggle("active", state.editorMode === "file");
+  $("#viewDiffBtn").classList.toggle("active", state.editorMode === "diff");
+  $("#codePane").classList.toggle("hidden", state.editorMode !== "file");
+  $("#diffView").classList.toggle("hidden", state.editorMode !== "diff");
+}
+
+function rememberTab(path) {
+  if (!path) return;
+  if (!state.openTabs.includes(path)) state.openTabs.push(path);
+  const tabs = $("#editorTabs");
+  tabs.replaceChildren();
+  for (const tabPath of state.openTabs) {
+    const button = el("button", `editor-tab${tabPath === path ? " active" : ""}`, tabPath);
+    button.type = "button";
+    button.onclick = () => void previewFile(tabPath).catch((err) => toast(err.message, true));
+    tabs.append(button);
+  }
+}
+
 function resetCodePane() {
   const pane = $("#codePane");
   if (!pane) return;
   pane.textContent = "No file output yet.";
   pane.classList.add("is-empty");
   pane.classList.remove("is-fail");
+  $("#editorTabs").replaceChildren(el("p", "empty-state muted", "Open a file, or pick a change to compare before and after."));
+  state.openTabs = [];
+  $("#diffBefore").textContent = "No change selected.";
+  $("#diffAfter").textContent = "No change selected.";
 }
 
 function showCodePane(name, output, ok) {
   if (!CODE_PANE_TOOLS.has(name)) return;
   const pane = $("#codePane");
   if (!pane) return;
+  setEditorMode("file");
   pane.classList.remove("is-empty");
   pane.classList.toggle("is-fail", ok === false);
   pane.textContent = output ? `${name}\n${output}` : name;
 }
 
 function showTab(name) {
+  showRail("tools");
   document.querySelectorAll(".tabs button").forEach((button) => button.classList.toggle("active", button.dataset.tab === name));
   document.querySelectorAll(".tab-body").forEach((panel) => panel.classList.toggle("hidden", panel.dataset.panel !== name));
 }
 
 function showRail(name) {
-  document.querySelectorAll(".rail-tabs button").forEach((button) => button.classList.toggle("active", button.dataset.rail === name));
+  document.body.classList.remove("explorer-collapsed");
+  $("#toggleExplorer").setAttribute("aria-pressed", "false");
+  $("#toggleExplorer").textContent = "Hide side";
+  document.querySelectorAll(".activity button[data-rail]").forEach((button) => button.classList.toggle("active", button.dataset.rail === name));
   $("#filesRail").classList.toggle("hidden", name !== "files");
   $("#sessionsRail").classList.toggle("hidden", name !== "sessions");
+  $("#changesRail").classList.toggle("hidden", name !== "changes");
+  $("#toolsRail").classList.toggle("hidden", name !== "tools");
+  if (name === "changes") void refreshChanges().catch((err) => toast(err.message, true));
+  if (name === "tools") void refreshUsage().catch(() => undefined);
 }
 
 function setProjectRoot(root) {
@@ -545,10 +607,73 @@ async function previewFile(relative) {
   const query = new URLSearchParams({ root: state.projectRoot, path: relative });
   const data = await req(`/v1/file?${query}`);
   const pane = $("#codePane");
+  setEditorMode("file");
   pane.classList.remove("is-empty");
   pane.classList.remove("is-fail");
-  pane.textContent = data.truncated ? `${data.path}\n${data.text}\n…` : `${data.path}\n${data.text}`;
+  pane.textContent = data.truncated ? `${data.text}\n…` : data.text;
   $("#codePaneTitle").textContent = data.path;
+  rememberTab(data.path);
+}
+
+function renderDiffLines(before, after) {
+  const left = String(before ?? "").split("\n");
+  const right = String(after ?? "").split("\n");
+  const max = Math.max(left.length, right.length);
+  const beforePane = $("#diffBefore");
+  const afterPane = $("#diffAfter");
+  beforePane.replaceChildren();
+  afterPane.replaceChildren();
+  for (let i = 0; i < max; i += 1) {
+    const a = left[i];
+    const b = right[i];
+    const leftLine = el("span", `diff-line${a !== b ? " del" : ""}`, a ?? "");
+    const rightLine = el("span", `diff-line${a !== b ? " add" : ""}`, b ?? "");
+    beforePane.append(leftLine, document.createTextNode("\n"));
+    afterPane.append(rightLine, document.createTextNode("\n"));
+  }
+}
+
+function showChange(change) {
+  state.activeChange = change.path;
+  setEditorMode("diff");
+  rememberTab(change.path);
+  if (change.binary) {
+    $("#diffBefore").textContent = "Binary file. Text diff is not shown.";
+    $("#diffAfter").textContent = "Binary file. Text diff is not shown.";
+    return;
+  }
+  const before = change.existedBefore ? change.before ?? "" : "";
+  const after = change.existsAfter ? change.after ?? "" : "";
+  renderDiffLines(before, after);
+  if (change.truncated) {
+    $("#diffAfter").append(el("span", "muted", "\nDiff truncated."));
+  }
+}
+
+async function refreshChanges() {
+  const list = $("#changeList");
+  if (!state.current) {
+    setEmptyState(list, "Open a session to see AI file changes.");
+    return;
+  }
+  try {
+    const data = await req(`/v1/sessions/${state.current.id}/changes`);
+    state.changes = data.files || [];
+  } catch (err) {
+    setEmptyState(list, err.message);
+    throw err;
+  }
+  list.replaceChildren();
+  if (state.changes.length === 0) {
+    setEmptyState(list, "No AI file changes in this session yet.");
+    return;
+  }
+  for (const change of state.changes) {
+    const button = el("button", "file-item file", change.path);
+    button.type = "button";
+    button.onclick = () => showChange(change);
+    list.append(button);
+  }
 }
 
 async function openWorkspace(rootPath) {
@@ -683,19 +808,45 @@ async function refreshApprovals() {
   }
 }
 
+function renderUsageCards(summary) {
+  const cards = $("#usageCards");
+  cards.replaceChildren();
+  const periods = [
+    ["Today", summary.today],
+    ["This week", summary.week],
+    ["This month", summary.month],
+    ["All time", summary.all],
+  ];
+  for (const [label, period] of periods) {
+    const card = el("div", "usage-card");
+    card.append(el("h3", null, label));
+    card.append(el("div", "tokens", `${formatTokens(period.tokens)} tokens`));
+    card.append(el("div", "cost", `${period.requests} requests · ${formatCost(period.costUsd)}`));
+    cards.append(card);
+  }
+  $("#tokenToday").textContent = periodLine(summary.today);
+  $("#tokenWeek").textContent = periodLine(summary.week);
+  $("#tokenMonth").textContent = periodLine(summary.month);
+}
+
 async function refreshUsage() {
   const list = $("#usageList");
   try {
-    state.usage = await req("/v1/usage");
+    state.usageSummary = await req("/v1/usage/summary");
+    state.usage = state.usageSummary.recent || [];
   } catch (err) {
     $("#usageSummary").textContent = err.message;
+    $("#tokenToday").textContent = err.message;
+    $("#tokenWeek").textContent = err.message;
+    $("#tokenMonth").textContent = err.message;
+    setEmptyState($("#usageCards"), err.message);
     setEmptyState(list, err.message);
     throw err;
   }
+  renderUsageCards(state.usageSummary);
   list.replaceChildren();
-  const totalCost = state.usage.reduce((sum, row) => sum + Number(row.cost_usd ?? 0), 0);
-  const tokens = state.usage.reduce((sum, row) => sum + Number(row.input_tokens ?? 0) + Number(row.output_tokens ?? 0), 0);
-  $("#usageSummary").textContent = `${state.usage.length} requests · ${tokens} tokens · $${totalCost.toFixed(4)}`;
+  const all = state.usageSummary.all;
+  $("#usageSummary").textContent = `${all.requests} requests · ${formatTokens(all.tokens)} tokens · ${formatCost(all.costUsd)}`;
   if (state.usage.length === 0) {
     list.append(el("p", "empty-state muted", "No usage recorded yet."));
     return;
@@ -964,6 +1115,7 @@ async function openSession(id) {
   $("#sessionTitle").textContent = data.session.title || "Session";
   renderTranscript(data.events || []);
   await refreshSessions();
+  void refreshChanges().catch(() => undefined);
   
   // Project of this session: root for /commands and /init, id for trust.
   state.projectId = data.session.projectId || "";
@@ -1097,6 +1249,9 @@ function handleEvent(event) {
   if (event.type === "tool.finished") {
     appendToolCard(payload.name || "tool", payload.output || "", payload.ok);
     showCodePane(payload.name || "", payload.output || "", payload.ok);
+    if (payload.name === "write" || payload.name === "edit" || payload.name === "multi_edit") {
+      void refreshChanges().catch(() => undefined);
+    }
     return;
   }
   if (event.type === "tool.denied") {
@@ -1150,6 +1305,8 @@ function handleEvent(event) {
     setAbortEnabled(false);
     if (payload.error) appendMessage("assistant", `Run failed: ${payload.error}`);
     void refreshSessions();
+    void refreshUsage().catch(() => undefined);
+    void refreshChanges().catch(() => undefined);
   }
 }
 
@@ -1206,6 +1363,31 @@ function wire() {
   $("#newSession").onclick = () => void newSession().catch((err) => toast(err.message, true));
   $("#doctorBtn").onclick = () => showTab("doctor");
   $("#keysBtn").onclick = () => showTab("providers");
+  applyTheme(localStorage.getItem("infaix_theme") || "hermes");
+  $("#themeSelect").onchange = (event) => applyTheme(event.target.value);
+  $("#toggleExplorer").onclick = () => {
+    const collapsed = document.body.classList.toggle("explorer-collapsed");
+    $("#toggleExplorer").setAttribute("aria-pressed", collapsed ? "true" : "false");
+    $("#toggleExplorer").textContent = collapsed ? "Show side" : "Hide side";
+  };
+  $("#toggleAgent").onclick = () => {
+    const collapsed = document.body.classList.toggle("agent-collapsed");
+    $("#toggleAgent").setAttribute("aria-pressed", collapsed ? "true" : "false");
+    $("#toggleAgent").textContent = collapsed ? "Show chat" : "Hide chat";
+  };
+  $("#viewFileBtn").onclick = () => setEditorMode("file");
+  $("#viewDiffBtn").onclick = () => {
+    if (state.changes.length === 0) {
+      toast("No AI file changes to compare yet.");
+      return;
+    }
+    const current = state.changes.find((change) => change.path === state.activeChange) || state.changes[0];
+    showChange(current);
+  };
+  $("#refreshChanges").onclick = () => void refreshChanges().catch((err) => toast(err.message, true));
+  for (const chip of document.querySelectorAll(".token-chip")) {
+    chip.onclick = () => showTab("usage");
+  }
   $("#openFolder").onclick = () => void openWorkspace($("#projectPath").value).catch((err) => toast(err.message, true));
   $("#browseFolder").onclick = () => void browseWorkspace().catch((err) => toast(err.message, true));
   $("#projectPath").addEventListener("keydown", (event) => {
@@ -1223,7 +1405,7 @@ function wire() {
   };
   $("#openKeysFolder").onclick = () => void openKeysFolder().catch((err) => toast(err.message, true));
   $("#reloadKeys").onclick = () => void reloadKeys().catch((err) => toast(err.message, true));
-  for (const tab of document.querySelectorAll(".rail-tabs button")) {
+  for (const tab of document.querySelectorAll(".activity button[data-rail]")) {
     tab.onclick = () => showRail(tab.dataset.rail);
   }
 
@@ -1417,6 +1599,7 @@ function wire() {
 }
 
 state.token = tokenFromUrl();
+applyTheme(localStorage.getItem("infaix_theme") || "hermes");
 wire();
 if (state.token) void init();
 else showTokenGate();

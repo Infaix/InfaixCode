@@ -99,7 +99,7 @@ Order: NA-01 → NA-02 → (NA-03 ∥ NA-04) → NA-05 → NA-06 → P4-01…P4-
 | ID | Task | Status | Gate | Writer / review |
 |---|---|---|---|---|
 | NA-01 | GPUI spike on Windows 11 → `docs/spikes/NA-01.md` | **review 2026-12-21** (pass: window, 10k list at 165 fps; partial: IME, high-DPI; a11y gap found) | — | spike folder only |
-| NA-02 | `apps/desktop-gpui` shell: engine attach, tabs, palette, approvals tray | review 2026-12-21 (reduced: attach, three tabs, engine stays up on close. No tray, no single-instance, palette not bound) | NA-01 | single |
+| NA-02 | `apps/desktop-gpui` shell: engine attach, tabs, palette, approvals tray | review 2026-12-21 (reduced: attach, three tabs, Commands strip, engine stays up on close. No tray, no single-instance, Ctrl+K not bound) | NA-01 | single |
 | NA-03 | Chat tab | review 2026-12-21 (reduced: send and show the echo turn. No compare, no promote) | NA-02 | ∥ NA-04 |
 | NA-04 | ACP adapter (`infaix acp` in `apps/cli-rs`, not the engine) | review 2026-12-21 | — | security review |
 | NA-05 | Dev tab: editor, file tree, agent panel, activity timeline, hunk review | review 2026-12-21 (reduced: file list, ropey preview, activity lines. No hunks, no tree-sitter) | NA-02 | single |

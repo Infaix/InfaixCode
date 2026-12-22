@@ -1,4 +1,4 @@
-import { PROVIDER_ENV, getSecret, readProviderKeyFromFile } from "#platform";
+import { getSecret, providerEnvNames, readProviderKeyFromFile } from "#platform";
 
 export interface ResolvedKey {
   value?: string;
@@ -13,7 +13,7 @@ export function resolveProviderKey(kind: string, keyRef: string | null | undefin
     const stored = getSecret(keyRef);
     if (stored) return { value: stored, source: "keyring" };
   }
-  const names = PROVIDER_ENV[kind] ?? [`INFAIX_${kind.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_KEY`];
+  const names = providerEnvNames(kind);
   for (const name of names) {
     const value = process.env[name];
     if (value) return { value, source: "env" };

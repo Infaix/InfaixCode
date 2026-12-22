@@ -18,19 +18,23 @@ import { ApiError, ErrorCodes, errorBody, ulid } from "#contracts";
 import { redactSecrets } from "#security";
 import { DEFAULT_BASE_URLS, chat, isLocalProvider, listModels } from "./providers.ts";
 import { estimateCost, evaluateEligibility } from "./eligibility.ts";
-import { checkBudget, recordUsage, release, reserve, incrementGrantUsage, getGrant } from "./ledger.ts";
+import { checkBudget, settleUnfinished, recordUsage, release, reserve, incrementGrantUsage, getGrant } from "./ledger.ts";
 import { resolveProviderKey } from "./credentials.ts";
+import { PROVIDER_KIND, clampMaxTokens, forwardBody, parseGrant } from "./validate.ts";
 import { listCatalog, saveProviderKey } from "./accounts.ts";
 import {
   addProvider,
   createGrant,
+  contextTokensFor,
   createRouteToken,
   deleteProvider,
   getProvider,
+  grantsWithPending,
   listGrants,
   listModels as listModelRows,
   listProviders,
   listUsage,
+  summarizeUsage,
   lookupRouteToken,
   openGateDb,
   resolveRoute,
@@ -165,8 +169,12 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
   }
   if (action === "providers" && method === "PUT" && segments[2] && segments[3] === "key") {
     const body = await readBody(req);
+    const kind = decodeURIComponent(segments[2]);
+    if (!PROVIDER_KIND.test(kind)) {
+      throw new ApiError(ErrorCodes.BAD_REQUEST, "'kind' must be lowercase letters, digits, and dashes");
+    }
     const result = await saveProviderKey(db, {
-      kind: decodeURIComponent(segments[2]),
+      kind,
       apiKey: typeof body.apiKey === "string" ? body.apiKey : "",
       name: typeof body.name === "string" ? body.name : undefined,
       baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : undefined,
@@ -182,15 +190,26 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     const body = await readBody(req);
     requireStrings(body, ["kind"]);
     const kind = String(body.kind);
-    const baseUrl = typeof body.baseUrl === "string" && body.baseUrl ? body.baseUrl : DEFAULT_BASE_URLS[kind] ?? "";
-    if (kind !== "echo" && !baseUrl) throw new ApiError(ErrorCodes.BAD_REQUEST, "baseUrl is required for this provider kind");
-    const keyRef = typeof body.apiKey === "string" && body.apiKey ? `provider:${ulid()}` : typeof body.keyRef === "string" ? body.keyRef : null;
-    if (keyRef && typeof body.apiKey === "string" && body.apiKey) {
-      const { setSecret, writeProviderKeyToFile } = await import("#platform");
-      setSecret(keyRef, body.apiKey);
-      writeProviderKeyToFile(kind, body.apiKey);
+    if (!PROVIDER_KIND.test(kind)) {
+      throw new ApiError(ErrorCodes.BAD_REQUEST, "'kind' must be lowercase letters, digits, and dashes");
     }
+    const knownUrl = Object.hasOwn(DEFAULT_BASE_URLS, kind) ? DEFAULT_BASE_URLS[kind] : "";
+    const baseUrl = typeof body.baseUrl === "string" && body.baseUrl ? body.baseUrl : knownUrl;
+    if (kind !== "echo" && !baseUrl) throw new ApiError(ErrorCodes.BAD_REQUEST, "baseUrl is required for this provider kind");
+    const apiKey = typeof body.apiKey === "string" && body.apiKey ? body.apiKey : "";
+    const keyRef = apiKey ? `provider:${ulid()}` : typeof body.keyRef === "string" ? body.keyRef : null;
+    // Insert the row first: a refused row must not leave a stored key behind.
     const provider = addProvider(db, { kind, name: typeof body.name === "string" ? body.name : undefined, baseUrl, keyRef });
+    if (keyRef && apiKey) {
+      const { setSecret, writeProviderKeyToFile } = await import("#platform");
+      try {
+        setSecret(keyRef, apiKey);
+        writeProviderKeyToFile(kind, apiKey);
+      } catch (err) {
+        deleteProvider(db, provider.id);
+        throw err;
+      }
+    }
     let synced = 0;
     let syncError: string | undefined;
     try {
@@ -210,6 +229,10 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     sendJson(res, 200, listModelRows(db));
     return;
   }
+  if (action === "usage" && method === "GET" && segments[2] === "summary") {
+    sendJson(res, 200, summarizeUsage(db));
+    return;
+  }
   if (action === "usage" && method === "GET") {
     const url = new URL(req.url ?? "/", `http://${HOST}`);
     sendJson(res, 200, listUsage(db, url.searchParams.get("sessionId") ?? undefined));
@@ -220,8 +243,11 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     requireStrings(body, ["sessionId"]);
     const token = randomToken(32);
     const budgetUsd = typeof body.budgetUsd === "number" && body.budgetUsd >= 0 ? body.budgetUsd : undefined;
-    createRouteToken(db, String(body.sessionId), token, budgetUsd);
-    sendJson(res, 201, { token });
+    const parentSessionId = typeof body.parentSessionId === "string" ? body.parentSessionId : undefined;
+    createRouteToken(db, String(body.sessionId), token, budgetUsd, parentSessionId);
+    // The engine sizes the conversation to this; absent means unknown.
+    const contextTokens = typeof body.model === "string" ? contextTokensFor(db, body.model) : undefined;
+    sendJson(res, 201, { token, contextTokens });
     return;
   }
   if (action === "routes" && method === "DELETE" && segments[2]) {
@@ -235,13 +261,7 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
   }
   if (action === "grants" && method === "POST") {
     const body = await readBody(req);
-    if (!Array.isArray(body.routes)) throw new ApiError(ErrorCodes.BAD_REQUEST, "'routes' must be an array");
-    const grant = createGrant(db, {
-      routes: body.routes as Array<{ provider?: string; model: string }>,
-      maxUsd: Number(body.maxUsd ?? 0),
-      expiresAt: typeof body.expiresAt === "string" ? body.expiresAt : new Date(Date.now() + 7_200_000).toISOString(),
-      evidence: body.evidence,
-    });
+    const grant = createGrant(db, { ...parseGrant(body), evidence: body.evidence });
     sendJson(res, 201, grant);
     return;
   }
@@ -258,19 +278,19 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
   throw new ApiError(ErrorCodes.NOT_FOUND, "unknown admin route", 404);
 }
 
+const SSE_HEADERS = { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" };
+
+/** Ends a streamed reply: whatever text was not sent live, then tool calls, finish reason and cost. */
 function streamCompletion(
   res: ServerResponse,
   json: Record<string, unknown>,
-  meta: { provider: string; model: string; costUsd: number; classification: string; inputTokens: number; outputTokens: number; estimated: boolean },
+  meta: { provider: string; model: string; costUsd: number; classification: string; inputTokens: number; outputTokens: number; cacheReadTokens?: number; estimated: boolean },
+  sentLive: boolean,
 ): void {
-  res.writeHead(200, {
-    "content-type": "text/event-stream",
-    "cache-control": "no-cache",
-    connection: "keep-alive",
-  });
+  if (!res.headersSent) res.writeHead(200, SSE_HEADERS);
   const choices = (json.choices ?? []) as Array<Record<string, unknown>>;
   const message = (choices[0]?.message ?? {}) as Record<string, unknown>;
-  const content = typeof message.content === "string" ? message.content : "";
+  const content = !sentLive && typeof message.content === "string" ? message.content : "";
   for (let index = 0; index < content.length; index += 64) {
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(index, index + 64) } }] })}\n\n`);
   }
@@ -281,6 +301,10 @@ function streamCompletion(
         choices: [{ delta: { tool_calls: toolCalls.map((call, index) => ({ index, ...call })) } }],
       })}\n\n`,
     );
+  }
+  // Without this the agent cannot tell a finished reply from one cut off at max_tokens.
+  if (typeof choices[0]?.finish_reason === "string") {
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: choices[0].finish_reason }] })}\n\n`);
   }
   res.write(
     `data: ${JSON.stringify({
@@ -309,8 +333,10 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
     });
   }
 
-  const maxTokens = Math.min(Math.max(Number(body.max_tokens ?? 2048), 1), 32_768);
-  const promptChars = JSON.stringify(body.messages ?? []).length;
+  // The estimate and the upstream request must use the same output cap, or the budget check can be bypassed.
+  const maxTokens = clampMaxTokens(body.max_tokens);
+  // Tool descriptions are sent, and billed, with every request.
+  const promptChars = JSON.stringify(body.messages ?? []).length + JSON.stringify(body.tools ?? []).length;
   const estimatedCostUsd = estimateCost(
     { priceIn: route.price_in, priceOut: route.price_out },
     promptChars,
@@ -332,7 +358,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
     freeVerifyTtlMs: 24 * 60 * 60 * 1000,
     priceTtlMs: 7 * 24 * 60 * 60 * 1000,
     estimatedCostUsd,
-    grants: listGrants(db),
+    grants: grantsWithPending(db),
   });
   if (!eligibility.allowed) {
     throw new ApiError(ErrorCodes.SPEND_DENIED, eligibility.reason, 402, {
@@ -357,28 +383,49 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
   }
 
   const reservationId = ulid();
-  reserve(db, reservationId, routeToken.session_id, route.model, estimatedCostUsd);
+  reserve(db, reservationId, routeToken.session_id, route.model, estimatedCostUsd, eligibility.grantId);
   const controller = new AbortController();
   const onClose = () => controller.abort();
-  req.on("close", onClose);
+  // The response, not the request: a request emits no "close" on disconnect once its body has been read.
+  res.on("close", onClose);
+  // Headers go out with the first piece from the provider, so refusals before that keep their HTTP status.
+  let replied = false;
+  let sentLive = false;
+  let lastWrite = 0;
+  const write = (text: string) => {
+    if (res.destroyed) return;
+    if (!res.headersSent) res.writeHead(200, SSE_HEADERS);
+    res.write(text);
+    lastWrite = Date.now();
+  };
+  const hooks = {
+    onText: (text: string) => {
+      sentLive = true;
+      write(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`);
+    },
+    // A model can think for minutes without visible text. A comment line keeps the connection from timing out.
+    onActivity: () => {
+      replied = true;
+      if (Date.now() - lastWrite > 5_000) write(": working\n\n");
+    },
+  };
   try {
     const result = await chat(
       route.kind,
       { kind: route.kind, baseUrl: route.base_url, apiKey: key.value },
-      body,
+      forwardBody(body, route.model, maxTokens),
       controller.signal,
       routeToken.session_id,
+      body.stream ? hooks : undefined,
     );
     const usage = (result.json.usage ?? {}) as Record<string, unknown>;
     const inputTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || Math.ceil(promptChars / 4);
-    const outputTokens =
-      Number(usage.completion_tokens ?? usage.output_tokens ?? 0) ||
-      Math.ceil(
-        String(
-          ((result.json.choices as Array<Record<string, unknown>> | undefined)?.[0]?.message as Record<string, unknown> | undefined)?.content ?? "",
-        ).length / 4,
-      );
+    const outputTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || estimateOutputTokens(result.json);
     const costUsd = route.price_in === null || route.price_out === null ? 0 : inputTokens * route.price_in + outputTokens * route.price_out;
+    // Prefix-cache hits (DeepSeek reports prompt_cache_hit_tokens, OpenAI-style APIs cached_tokens). Billed at the full
+    // input price above, so the budget errs high; the count is passed on so the app can show cache use.
+    const details = usage.prompt_tokens_details as Record<string, unknown> | undefined;
+    const cacheReadTokens = Number(usage.prompt_cache_hit_tokens ?? details?.cached_tokens ?? 0) || 0;
     const estimated = !result.json.usage;
     const meta = {
       provider: route.kind,
@@ -387,6 +434,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
       classification: eligibility.classification,
       inputTokens,
       outputTokens,
+      cacheReadTokens,
       estimated,
     };
     recordUsage(db, {
@@ -405,20 +453,42 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
     release(db, reservationId);
 
     if (body.stream) {
-      streamCompletion(res, result.json, meta);
+      streamCompletion(res, result.json, meta, sentLive);
     } else {
       sendJson(res, 200, {
         ...result.json,
         usage: { prompt_tokens: inputTokens, completion_tokens: outputTokens },
-        infaix: { provider: route.kind, model: route.model, costUsd, classification: eligibility.classification, estimated },
+        infaix: { provider: route.kind, model: route.model, costUsd, classification: eligibility.classification, estimated, cacheReadTokens },
       });
     }
   } catch (err) {
+    if (replied || (controller.signal.aborted && !(err instanceof ApiError))) {
+      // Stopped or broken off while the provider was working. It may still bill, so count the reserved amount: the budget errs high.
+      recordUsage(db, {
+        id: reservationId,
+        sessionId: routeToken.session_id,
+        provider: route.kind,
+        model: route.model,
+        inputTokens: Math.ceil(promptChars / 4),
+        outputTokens: 0,
+        costUsd: estimatedCostUsd,
+        estimated: true,
+      });
+      if (eligibility.classification === "paid_approved" && eligibility.grantId) incrementGrantUsage(db, eligibility.grantId, estimatedCostUsd);
+    }
     release(db, reservationId);
     throw err;
   } finally {
-    req.off("close", onClose);
+    res.off("close", onClose);
   }
+}
+
+/** For replies without a usage report. Counts reasoning and tool arguments too, which are billed like text. */
+function estimateOutputTokens(json: Record<string, unknown>): number {
+  const message = ((json.choices as Array<Record<string, unknown>> | undefined)?.[0]?.message ?? {}) as Record<string, unknown>;
+  const text = [message.content, message.reasoning_content, message.reasoning].filter((part) => typeof part === "string").join("");
+  const calls = Array.isArray(message.tool_calls) ? JSON.stringify(message.tool_calls).length : 0;
+  return Math.ceil((text.length + calls + (Number(json.hidden_chars) || 0)) / 4);
 }
 
 const server = createServer(async (req, res) => {
@@ -442,11 +512,18 @@ const server = createServer(async (req, res) => {
     const status = err instanceof ApiError ? err.status : 500;
     const body = errorBody(err);
     if (body.error.message) body.error.message = redactSecrets(body.error.message);
+    if (res.headersSent) {
+      // Part of the reply is already out, so the failure has to travel in the stream.
+      if (!res.writableEnded) res.end(`data: ${JSON.stringify({ error: { message: body.error.message } })}\n\n`);
+      return;
+    }
     sendJson(res, status, body);
   }
 });
 
 server.listen(PORT, HOST, () => {
+  const unfinished = settleUnfinished(db);
+  if (unfinished > 0) console.log(`[gate] counted ${unfinished} request(s) a previous run left unfinished`);
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : PORT;
   ensureDir(dataPath("run"));

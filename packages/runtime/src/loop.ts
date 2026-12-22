@@ -1,152 +1,63 @@
+// The agent loop: ask the model, run the tools it calls, repeat until it answers.
+// Recovery rules follow DeepSeek Harness (prune, then compact, then retry on overflow) and Hermes (cut-off replies,
+// empty replies, repeated calls, one last answer at the step limit).
 import { createEvent } from "#contracts";
+import { compactMessages, estimateTokens, pruneToolResults, shouldCompact } from "./compaction.ts";
+import type { ContextUsage } from "./compaction.ts";
+import { GateError, callGate, emptyUsage } from "./gate-client.ts";
+import type { AgentUsage, ChatMessage, GateTurn, RawToolCall } from "./gate-client.ts";
+import { RepeatGuard } from "./guardrails.ts";
+import { headTail } from "./output.ts";
+import { parseToolArguments } from "./tool-args.ts";
 import { createToolHost } from "./tools.ts";
-import { compactMessages, contextUsage, shouldCompact } from "./compaction.ts";
-import type { AgentRunOptions, ToolCallRequest } from "./types.ts";
+import type { AgentRunOptions, ToolHost, ToolResult } from "./types.ts";
 
-interface ChatMessage {
-  role: string;
-  content: string | null;
-  tool_calls?: unknown[];
-  tool_call_id?: string;
-}
-
-interface ToolCallAccumulator {
-  id: string;
-  name: string;
-  arguments: string;
-}
-
-export interface AgentUsage {
-  inputTokens: number;
-  outputTokens: number;
-  costUsd: number;
-  provider: string;
-  model: string;
-  estimated: boolean;
-}
+export type { AgentUsage } from "./gate-client.ts";
 
 export interface AgentResult {
   text: string;
   usage: AgentUsage;
   turns: number;
+  /** "max_turns": the step limit ended the run, not the model. */
+  stopReason: "done" | "max_turns";
 }
 
-interface GateTurn {
-  content: string;
-  toolCalls: ToolCallAccumulator[];
-  usage: AgentUsage;
+/** Output limit per reply. Doubled when a reply is cut off, up to the maximum. */
+const OUTPUT_TOKENS = 4_096;
+const MAX_OUTPUT_TOKENS = 16_384;
+const MAX_CONTINUATIONS = 3;
+const MAX_TOOL_OUTPUT = 64 * 1024;
+const MAX_PARALLEL_TASKS = 3;
+
+const CONTINUE = "Your reply was cut off at the length limit. Continue from exactly where it stopped, without repeating anything.";
+const EMPTY = "Your last reply was empty. Continue the task, or give your final answer.";
+
+export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
+  return new AgentRun(opts).run();
 }
 
-function estimateTokens(text: string): number {
-  return Math.max(1, Math.ceil(text.length / 4));
-}
-
-function emptyUsage(model: string): AgentUsage {
-  return { inputTokens: 0, outputTokens: 0, costUsd: 0, provider: model.split("/")[0] ?? "unknown", model, estimated: true };
-}
-
-function applyChunk(turn: GateTurn, chunk: Record<string, unknown>): void {
-  const choices = (chunk.choices ?? []) as Array<Record<string, unknown>>;
-  const choice = choices[0] ?? {};
-  const delta = (choice.delta ?? choice.message ?? {}) as Record<string, unknown>;
-  const content = delta.content;
-  if (typeof content === "string" && content.length > 0) turn.content += content;
-  const toolCalls = (delta.tool_calls ?? []) as Array<Record<string, unknown>>;
-  for (const call of toolCalls) {
-    const index = typeof call.index === "number" ? call.index : 0;
-    const fn = (call.function ?? {}) as Record<string, unknown>;
-    const existing = turn.toolCalls[index] ?? { id: "", name: "", arguments: "" };
-    if (typeof call.id === "string" && call.id) existing.id = call.id;
-    if (typeof fn.name === "string" && fn.name) existing.name = fn.name;
-    if (typeof fn.arguments === "string") existing.arguments += fn.arguments;
-    turn.toolCalls[index] = existing;
-  }
-  const usage = chunk.usage as Record<string, unknown> | undefined;
-  if (usage) {
-    turn.usage.inputTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? turn.usage.inputTokens);
-    turn.usage.outputTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? turn.usage.outputTokens);
-    turn.usage.estimated = false;
-  }
-  const infaix = chunk.infaix as Record<string, unknown> | undefined;
-  if (infaix) {
-    if (typeof infaix.provider === "string") turn.usage.provider = infaix.provider;
-    if (typeof infaix.model === "string") turn.usage.model = infaix.model;
-    if (typeof infaix.costUsd === "number") turn.usage.costUsd = infaix.costUsd;
-  }
-}
-
-async function callGate(opts: AgentRunOptions, messages: ChatMessage[], tools: unknown[]): Promise<GateTurn> {
-  const response = await fetch(`${opts.gateUrl.replace(/\/$/, "")}/v1/chat/completions`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${opts.routeToken}`,
-      "x-infaix-session": opts.sessionId,
-    },
-    body: JSON.stringify({ model: opts.model, messages, tools, stream: true, max_tokens: 2048, temperature: 0.2 }),
-    signal: opts.signal,
-  });
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error(`gate ${response.status}: ${detail.slice(0, 500)}`);
-  }
-  const turn: GateTurn = { content: "", toolCalls: [], usage: emptyUsage(opts.model) };
-  const contentType = response.headers.get("content-type") ?? "";
-  if (!contentType.includes("text/event-stream") || !response.body) {
-    applyChunk(turn, (await response.json()) as Record<string, unknown>);
-    turn.toolCalls = turn.toolCalls.filter(Boolean);
-    return turn;
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let newline = buffer.indexOf("\n");
-    while (newline >= 0) {
-      const line = buffer.slice(0, newline).trim();
-      buffer = buffer.slice(newline + 1);
-      if (line.startsWith("data:")) {
-        const data = line.slice(5).trim();
-        if (data && data !== "[DONE]") {
-          try {
-            applyChunk(turn, JSON.parse(data) as Record<string, unknown>);
-          } catch {
-            // ignore malformed chunk
-          }
-        }
-      }
-      newline = buffer.indexOf("\n");
-    }
-  }
-  turn.toolCalls = turn.toolCalls.filter(Boolean);
-  return turn;
+/** Manual /compact: summarise the whole stored history except the last exchange. */
+export async function compactHistory(opts: AgentRunOptions, focus?: string): Promise<{ summary: string; costUsd: number }> {
+  const messages: ChatMessage[] = [{ role: "system", content: opts.systemPrompt }];
+  for (const item of opts.history) messages.push({ role: item.role, content: item.content });
+  return compactInPlace(opts, messages, { focus, keepLast: 2 });
 }
 
 /** Summarise older messages through the gate (metered like any request, OD-10) and replace them in place. */
 async function compactInPlace(
   opts: AgentRunOptions,
   messages: ChatMessage[],
-  focus?: string,
-  keepLast?: number,
+  extra: { focus?: string; keepLast?: number; task?: string },
 ): Promise<{ summary: string; costUsd: number }> {
   let costUsd = 0;
+  const ctx = { sessionId: opts.sessionId, agentId: opts.agentId };
   const result = await compactMessages(messages, {
-    keepLast,
-    focus,
+    ...extra,
     preCompact: opts.preCompact,
     summarize: async (prompt, transcript) => {
-      const turn = await callGate(opts, [{ role: "system", content: prompt }, { role: "user", content: transcript }], []);
+      const turn = await callGate(opts, [{ role: "system", content: prompt }, { role: "user", content: transcript }], [], OUTPUT_TOKENS);
       costUsd += turn.usage.costUsd;
-      opts.emit(
-        createEvent(
-          "usage.recorded",
-          { ...turn.usage, purpose: "compaction" },
-          { sessionId: opts.sessionId, agentId: opts.agentId },
-        ),
-      );
+      opts.emit(createEvent("usage.recorded", { ...turn.usage, purpose: "compaction" }, ctx));
       return turn.content;
     },
   });
@@ -164,129 +75,253 @@ async function compactInPlace(
             .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && !m.content.startsWith("[Conversation summary]"))
             .map((m) => ({ role: m.role, content: m.content })),
         },
-        { sessionId: opts.sessionId, agentId: opts.agentId },
+        ctx,
       ),
     );
   }
   return { summary: result.summary, costUsd };
 }
 
-/** Manual /compact: summarise the whole stored history except the last exchange. */
-export async function compactHistory(opts: AgentRunOptions, focus?: string): Promise<{ summary: string; costUsd: number }> {
-  const messages: ChatMessage[] = [{ role: "system", content: opts.systemPrompt }];
-  for (const item of opts.history) messages.push({ role: item.role, content: item.content });
-  return compactInPlace(opts, messages, focus, 2);
+interface PreparedCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+  error?: string;
 }
 
-export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
-  const host = createToolHost({
-    projectRoot: opts.projectRoot,
-    mode: opts.mode,
-    policy: opts.policy,
-    sessionId: opts.sessionId,
-    signal: opts.signal,
-    emit: opts.emit,
-    requestApproval: opts.requestApproval,
-    beforeMutation: opts.beforeMutation,
-    preToolUse: opts.preToolUse,
-    postToolUse: opts.postToolUse,
-    extraTools: opts.extraTools,
-    allowedTools: opts.allowedTools,
-  });
+class AgentRun {
+  private readonly opts: AgentRunOptions;
+  private readonly host: ToolHost;
+  private readonly messages: ChatMessage[];
+  private readonly total: AgentUsage;
+  private readonly guard = new RepeatGuard();
+  private readonly usedIds = new Set<string>();
+  private readonly limit: number;
+  private readonly toolOutputMax: number;
+  private requests = 0;
+  private outputTokens = OUTPUT_TOKENS;
+  private canGrowOutput = true;
+  /** Prompt size the provider last reported, and how many messages it covered. More exact than the estimate. */
+  private measured: { tokens: number; messages: number } | undefined;
+  /** After a failed compaction, wait until the conversation has grown before paying for another. */
+  private nextCompactionAt = 0;
 
-  const messages: ChatMessage[] = [{ role: "system", content: opts.systemPrompt }];
-  for (const item of opts.history) messages.push({ role: item.role, content: item.content });
-  messages.push({ role: "user", content: opts.text });
+  constructor(opts: AgentRunOptions) {
+    this.opts = opts;
+    this.host = createToolHost(opts);
+    this.messages = [
+      { role: "system", content: opts.systemPrompt },
+      ...opts.history.map((item) => ({ role: item.role, content: item.content })),
+      { role: "user", content: opts.text },
+    ];
+    this.total = emptyUsage(opts.model);
+    this.limit = opts.contextLimit ?? 32_000;
+    // One result may use at most a quarter of the context window (4 characters per token).
+    this.toolOutputMax = Math.min(MAX_TOOL_OUTPUT, Math.max(4_000, this.limit));
+  }
 
-  const total: AgentUsage = emptyUsage(opts.model);
-  let lastText = "";
-  let turns = 0;
+  async run(): Promise<AgentResult> {
+    let turns = 0;
+    let lastText = "";
+    let cutOff = ""; // text of a reply being continued
+    let continuations = 0;
+    let emptyReplies = 0;
 
-  while (turns < opts.maxTurns) {
-    if (opts.signal.aborted) throw new Error("aborted");
-    turns += 1;
-    const limit = opts.contextLimit ?? 32_000;
-    let usage = contextUsage(messages, limit);
-    if (shouldCompact(usage, opts.compactThreshold ?? 0.85)) {
-      const compacted = await compactInPlace(opts, messages);
-      total.costUsd += compacted.costUsd;
-      usage = contextUsage(messages, limit);
-    }
-    opts.emit(createEvent("context.usage", usage, { sessionId: opts.sessionId, agentId: opts.agentId }));
-    const turn = await callGate(opts, messages, host.specs);
+    while (turns < this.opts.maxTurns) {
+      turns += 1;
+      const turn = await this.ask(this.host.specs);
+      if (turn.content) lastText = cutOff + turn.content;
 
-    if (!turn.usage.estimated) {
-      total.inputTokens += turn.usage.inputTokens;
-      total.outputTokens += turn.usage.outputTokens;
-    } else {
-      total.inputTokens += estimateTokens(messages.map((m) => m.content ?? "").join(" "));
-      total.outputTokens += estimateTokens(turn.content);
-    }
-    total.costUsd += turn.usage.costUsd;
-    total.provider = turn.usage.provider;
-    total.model = turn.usage.model;
-
-    if (turn.content) {
-      opts.emit(createEvent("message.assistant.delta", { text: turn.content }, { sessionId: opts.sessionId, agentId: opts.agentId }));
-      lastText = turn.content;
-    }
-    opts.emit(
-      createEvent(
-        "message.assistant.final",
-        { content: turn.content, toolCalls: turn.toolCalls.map((call) => call.name) },
-        { sessionId: opts.sessionId, agentId: opts.agentId },
-      ),
-    );
-    opts.emit(
-      createEvent(
-        "usage.recorded",
-        {
-          provider: turn.usage.provider,
-          model: turn.usage.model,
-          inputTokens: turn.usage.inputTokens,
-          outputTokens: turn.usage.outputTokens,
-          costUsd: turn.usage.costUsd,
-          estimated: turn.usage.estimated,
-        },
-        { sessionId: opts.sessionId, agentId: opts.agentId },
-      ),
-    );
-
-    if (turn.toolCalls.length === 0) {
-      return { text: lastText, usage: total, turns };
-    }
-
-    messages.push({
-      role: "assistant",
-      content: turn.content || null,
-      tool_calls: turn.toolCalls.map((call) => ({
-        id: call.id,
-        type: "function",
-        function: { name: call.name, arguments: call.arguments },
-      })),
-    });
-
-    for (const call of turn.toolCalls) {
-      if (opts.signal.aborted) throw new Error("aborted");
-      let args: Record<string, unknown> = {};
-      try {
-        args = call.arguments ? (JSON.parse(call.arguments) as Record<string, unknown>) : {};
-      } catch {
-        args = {};
+      if (turn.toolCalls.length > 0) {
+        cutOff = "";
+        emptyReplies = 0;
+        if (turn.finishReason === "length") this.growOutput();
+        await this.runTools(turn);
+        continue;
       }
-      const request: ToolCallRequest = { id: call.id || `call_${turns}`, name: call.name, arguments: args };
-      opts.emit(createEvent("tool.requested", { id: request.id, name: request.name, arguments: args }, { sessionId: opts.sessionId, agentId: opts.agentId }));
-      const result = await host.run(request);
-      opts.emit(
-        createEvent(
-          "tool.finished",
-          { id: request.id, name: request.name, ok: result.ok, output: result.output.slice(0, 8000) },
-          { sessionId: opts.sessionId, agentId: opts.agentId },
-        ),
-      );
-      messages.push({ role: "tool", tool_call_id: request.id, content: result.output });
+      if (turn.finishReason === "length" && turn.content && continuations < MAX_CONTINUATIONS) {
+        continuations += 1;
+        cutOff += turn.content;
+        this.growOutput();
+        this.messages.push({ role: "assistant", content: turn.content }, { role: "user", content: CONTINUE });
+        continue;
+      }
+      if (!turn.content.trim() && !cutOff) {
+        emptyReplies += 1;
+        if (emptyReplies === 1) {
+          this.growOutput(turn.finishReason === "length");
+          this.messages.push({ role: "user", content: EMPTY });
+          continue;
+        }
+        // Reporting success with no answer would hide the failure from the user and from mission loops.
+        if (!lastText) throw new Error("the model returned an empty reply twice");
+      }
+      return { text: lastText, usage: this.total, turns, stopReason: "done" };
+    }
+    return { text: await this.lastAnswer(turns, lastText), usage: this.total, turns, stopReason: "max_turns" };
+  }
+
+  /** The step limit is reached: one more request without tools, so the user gets a summary instead of silence. */
+  private async lastAnswer(turns: number, lastText: string): Promise<string> {
+    this.messages.push({
+      role: "user",
+      content: `You have reached the limit of ${turns} steps for this run and cannot call more tools. Say briefly what is done, what is not, and the next step.`,
+    });
+    try {
+      const turn = await this.ask([]);
+      if (turn.content.trim()) return turn.content;
+    } catch (err) {
+      if (this.opts.signal.aborted) throw err;
+    }
+    const text = `Stopped at the limit of ${turns} steps before finishing.`;
+    this.emit("message.assistant.final", { content: text, toolCalls: [] });
+    return lastText ? `${lastText}\n\n${text}` : text;
+  }
+
+  /** One model request, including context upkeep, recovery, accounting and events. */
+  private async ask(tools: unknown[]): Promise<GateTurn> {
+    this.throwIfAborted();
+    await this.fitContext(tools);
+    this.emit("context.usage", this.usage(tools));
+    const turn = await this.request(tools);
+    const { usage } = turn;
+    this.total.estimated = this.requests++ > 0 ? this.total.estimated || usage.estimated : usage.estimated;
+    if (usage.inputTokens === 0 && usage.outputTokens === 0) {
+      this.total.inputTokens += estimateTokens(this.messages);
+      this.total.outputTokens += Math.max(1, Math.ceil(turn.content.length / 4));
+    } else {
+      this.total.inputTokens += usage.inputTokens;
+      this.total.outputTokens += usage.outputTokens;
+      this.measured = { tokens: usage.inputTokens, messages: this.messages.length };
+    }
+    this.total.costUsd += usage.costUsd;
+    this.total.provider = usage.provider;
+    this.total.model = usage.model;
+
+    this.emit("message.assistant.final", { content: turn.content, toolCalls: turn.toolCalls.map((call) => call.name) });
+    this.emit("usage.recorded", { ...usage });
+    return turn;
+  }
+
+  private async request(tools: unknown[]): Promise<GateTurn> {
+    let overflowHandled = false;
+    for (;;) {
+      this.throwIfAborted();
+      let shown = "";
+      try {
+        return await callGate(this.opts, this.messages, tools, this.outputTokens, (text) => {
+          shown += text;
+          this.emit("message.assistant.delta", { text });
+        });
+      } catch (err) {
+        if (shown) {
+          // Close the half-written answer, so clients and the stored history keep what the user saw.
+          this.emit("message.assistant.final", { content: shown, toolCalls: [], partial: true });
+          this.throwIfAborted();
+          throw err;
+        }
+        this.throwIfAborted();
+        if (!(err instanceof GateError)) throw err;
+        if (this.outputTokens > OUTPUT_TOKENS && err.refused) {
+          // The larger output limit was refused (budget, or more than the model allows): go back to the normal one.
+          this.outputTokens = OUTPUT_TOKENS;
+          this.canGrowOutput = false;
+          continue;
+        }
+        if (err.contextOverflow && !overflowHandled) {
+          overflowHandled = true;
+          const before = estimateTokens(this.messages);
+          await this.fitContext(tools, true);
+          if (estimateTokens(this.messages) < before) continue;
+        }
+        throw err;
+      }
     }
   }
 
-  return { text: lastText, usage: total, turns };
+  private growOutput(when = true): void {
+    if (when && this.canGrowOutput) this.outputTokens = Math.min(this.outputTokens * 2, MAX_OUTPUT_TOKENS);
+  }
+
+  private usage(tools: unknown[]): ContextUsage {
+    const estimate = estimateTokens(this.messages) + (tools.length ? Math.ceil(JSON.stringify(tools).length / 4) : 0);
+    const measured = this.measured ? this.measured.tokens + estimateTokens(this.messages.slice(this.measured.messages)) : 0;
+    const used = Math.max(estimate, measured);
+    return { used, limit: this.limit, pct: used / this.limit };
+  }
+
+  /** Keep the conversation inside the context window: drop old tool output first (free), then summarise (a paid call). */
+  private async fitContext(tools: unknown[], force = false): Promise<void> {
+    // Leave room for the reply: on small models a fixed share alone would not.
+    const threshold = Math.min(this.opts.compactThreshold ?? 0.85, Math.max(0.5, 1 - (this.outputTokens + 500) / this.limit));
+    if (!force && !shouldCompact(this.usage(tools), threshold)) return;
+
+    const saved = pruneToolResults(this.messages, force ? { keepLast: 2, clipKept: 4_000 } : {});
+    if (saved > 0) {
+      this.measured = undefined;
+      this.emit("context.pruned", { savedChars: saved });
+      if (!force && !shouldCompact(this.usage(tools), threshold)) return;
+    }
+    if (!force && this.messages.length < this.nextCompactionAt) return;
+    try {
+      const { summary, costUsd } = await compactInPlace(this.opts, this.messages, { task: this.opts.text });
+      this.total.costUsd += costUsd;
+      if (summary) this.measured = undefined;
+      this.nextCompactionAt = this.messages.length + (summary ? 2 : 6);
+    } catch (err) {
+      this.throwIfAborted();
+      // A failed summary must not end the run: the request itself may still fit.
+      this.nextCompactionAt = this.messages.length + 6;
+      this.emit("context.compact_failed", { reason: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  private prepare(call: RawToolCall, cutOff: boolean): PreparedCall {
+    // Some providers send no id, or the same id every time. Results are matched by id, so make each one unique.
+    let id = call.id || "call";
+    for (let n = 2; this.usedIds.has(id); n += 1) id = `${call.id || "call"}_${n}`;
+    this.usedIds.add(id);
+    const parsed = parseToolArguments(call.arguments, cutOff);
+    return { id, name: call.name, args: parsed.args ?? {}, error: parsed.error };
+  }
+
+  private async runTools(turn: GateTurn): Promise<void> {
+    const calls = turn.toolCalls.map((call) => this.prepare(call, turn.finishReason === "length"));
+    this.messages.push({
+      role: "assistant",
+      content: turn.content || null,
+      // Re-serialised, so broken JSON from the model is never sent back to the provider.
+      tool_calls: calls.map((call) => ({ id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.args) } })),
+    });
+    for (let i = 0; i < calls.length; ) {
+      this.throwIfAborted();
+      // Subagents have their own context and budget, so neighbouring task calls run side by side. Everything else runs in order.
+      let end = i + 1;
+      if (calls[i].name === "task") while (end < calls.length && end - i < MAX_PARALLEL_TASKS && calls[end].name === "task") end += 1;
+      const batch = calls.slice(i, end);
+      const outputs = await Promise.all(batch.map((call) => this.runTool(call)));
+      batch.forEach((call, n) => this.messages.push({ role: "tool", tool_call_id: call.id, content: outputs[n] }));
+      i = end;
+    }
+  }
+
+  private async runTool(call: PreparedCall): Promise<string> {
+    this.emit("tool.requested", { id: call.id, name: call.name, arguments: call.args });
+    const refusal = call.error ?? this.guard.refuse(call.name, call.args);
+    const result: ToolResult = refusal
+      ? { ok: false, output: refusal }
+      : await this.host.run({ id: call.id, name: call.name, arguments: call.args });
+    const note = refusal ? undefined : this.guard.observe(call.name, call.args, result);
+    const output = headTail(result.output, this.toolOutputMax);
+    this.emit("tool.finished", { id: call.id, name: call.name, ok: result.ok, output: headTail(result.output, 8_000) });
+    return note ? `${output}\n\n${note}` : output;
+  }
+
+  private throwIfAborted(): void {
+    if (this.opts.signal.aborted) throw new Error("aborted");
+  }
+
+  private emit(type: string, payload: unknown): void {
+    this.opts.emit(createEvent(type, payload, { sessionId: this.opts.sessionId, agentId: this.opts.agentId }));
+  }
 }

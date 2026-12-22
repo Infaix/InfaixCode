@@ -6,6 +6,10 @@ function realpathLoose(target: string): string {
   let current = path.resolve(target);
   const rest: string[] = [];
   while (!fs.existsSync(current)) {
+    // A link whose target does not exist yet: writing through it would create a file wherever it points.
+    if (fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new ApiError(ErrorCodes.BAD_REQUEST, `path goes through a broken link: ${target}`);
+    }
     const parent = path.dirname(current);
     if (parent === current) break;
     rest.unshift(path.basename(current));

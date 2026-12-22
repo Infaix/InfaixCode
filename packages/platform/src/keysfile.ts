@@ -125,6 +125,15 @@ export function parseKeysFile(text: string): Record<string, string> {
   return out;
 }
 
+/**
+ * Env-style names that hold a provider kind's key. Own keys only, so "constructor" and other
+ * inherited object names fall back to INFAIX_<KIND>_KEY instead of resolving to Object members.
+ */
+export function providerEnvNames(kind: string): string[] {
+  if (Object.hasOwn(PROVIDER_ENV, kind)) return PROVIDER_ENV[kind];
+  return [`INFAIX_${kind.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_KEY`];
+}
+
 export function loadKeysFile(): Record<string, string> {
   ensureKeysFolder();
   try {
@@ -135,7 +144,7 @@ export function loadKeysFile(): Record<string, string> {
 }
 
 export function readProviderKeyFromFile(kind: string): string | undefined {
-  const names = PROVIDER_ENV[kind] ?? [`INFAIX_${kind.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_KEY`];
+  const names = providerEnvNames(kind);
   const parsed = loadKeysFile();
   for (const name of names) {
     const value = parsed[name];
@@ -145,8 +154,7 @@ export function readProviderKeyFromFile(kind: string): string | undefined {
 }
 
 export function writeProviderKeyToFile(kind: string, value: string): void {
-  const names = PROVIDER_ENV[kind];
-  const envName = names?.[0] ?? `INFAIX_${kind.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_KEY`;
+  const envName = providerEnvNames(kind)[0];
   writeKeysFileValue(envName, value);
 }
 
@@ -176,6 +184,18 @@ export function writeKeysFileValue(envName: string, value: string): void {
   }
   const body = next.join("\n").replace(/\n*$/, "\n");
   writeFileAtomic(file, body, { mode: 0o600 });
+}
+
+/**
+ * Empties every keys-file line that holds a key for this provider kind.
+ * The lines stay, empty, so the file keeps its template layout. Lines for other kinds are untouched.
+ */
+export function clearProviderKeyInFile(kind: string): void {
+  const names = providerEnvNames(kind);
+  const parsed = loadKeysFile();
+  for (const name of names) {
+    if (parsed[name]) writeKeysFileValue(name, "");
+  }
 }
 
 export function keysFileHasKind(kind: string): boolean {

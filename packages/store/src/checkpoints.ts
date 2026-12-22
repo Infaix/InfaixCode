@@ -266,6 +266,91 @@ export function rewind(
   return { restored, deleted, eventsRemoved, bashSideEffects };
 }
 
+const CHANGE_TEXT_CAP = 120_000;
+
+export interface SessionChange {
+  path: string;
+  existedBefore: boolean;
+  existsAfter: boolean;
+  before: string | null;
+  after: string | null;
+  binary: boolean;
+  truncated: boolean;
+}
+
+function decodeChangeBytes(buf: Buffer): { text: string | null; binary: boolean; truncated: boolean } {
+  if (buf.includes(0)) return { text: null, binary: true, truncated: false };
+  let text = buf.toString("utf8");
+  const truncated = text.length > CHANGE_TEXT_CAP;
+  if (truncated) text = text.slice(0, CHANGE_TEXT_CAP);
+  return { text, binary: false, truncated };
+}
+
+/** Before = first checkpoint snapshot of this path in the session. After = bytes on disk now. */
+export function listSessionChanges(db: Db, blobDir: string, sessionId: string, root?: string): SessionChange[] {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT cf.path FROM checkpoint_files cf
+       JOIN checkpoints c ON cf.checkpoint_id = c.id
+       WHERE c.session_id = ?
+       ORDER BY cf.path`,
+    )
+    .all(sessionId) as Array<{ path: string }>;
+
+  const changes: SessionChange[] = [];
+  for (const row of rows) {
+    const absPath = row.path;
+    if (root && !insideRoot(root, absPath)) continue;
+    const first = db
+      .prepare(
+        `SELECT cf.blob_sha, cf.existed FROM checkpoint_files cf
+         JOIN checkpoints c ON cf.checkpoint_id = c.id
+         WHERE c.session_id = ? AND cf.path = ?
+         ORDER BY c.id ASC LIMIT 1`,
+      )
+      .get(sessionId, absPath) as { blob_sha: string | null; existed: number } | undefined;
+    if (!first) continue;
+
+    let before: string | null = first.existed === 1 ? "" : null;
+    let after: string | null = null;
+    let binary = false;
+    let truncated = false;
+
+    if (first.existed === 1 && first.blob_sha) {
+      const blobPath = path.join(blobDir, first.blob_sha);
+      if (fs.existsSync(blobPath)) {
+        const decoded = decodeChangeBytes(fs.readFileSync(blobPath));
+        before = decoded.text;
+        binary = binary || decoded.binary;
+        truncated = truncated || decoded.truncated;
+      }
+    }
+
+    const existsAfter = fs.existsSync(absPath) && fs.statSync(absPath).isFile();
+    if (existsAfter) {
+      const decoded = decodeChangeBytes(fs.readFileSync(absPath));
+      after = decoded.text;
+      binary = binary || decoded.binary;
+      truncated = truncated || decoded.truncated;
+    }
+
+    const sameText = before === after && Boolean(first.existed) === existsAfter;
+    if (sameText && !binary) continue;
+
+    const rel = root ? path.relative(root, absPath).replaceAll("\\", "/") : absPath.replaceAll("\\", "/");
+    changes.push({
+      path: rel,
+      existedBefore: first.existed === 1,
+      existsAfter,
+      before,
+      after,
+      binary,
+      truncated,
+    });
+  }
+  return changes;
+}
+
 export function saveTodos(db: Db, sessionId: string, todos: unknown): void {
   const now = new Date().toISOString();
   db.prepare(

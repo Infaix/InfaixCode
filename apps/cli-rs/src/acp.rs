@@ -48,7 +48,13 @@ fn run_acp_inner(client: &Client) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let message: Value = serde_json::from_str(trimmed).map_err(|err| format!("invalid JSON-RPC: {err}"))?;
+        let message: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
+            Err(err) => {
+                write_rpc(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("parse error: {err}") } }))?;
+                continue;
+            }
+        };
         if message.get("method").is_none() {
             continue;
         }
@@ -108,7 +114,7 @@ fn load_session(client: &Client, params: &Value, sessions: &mut HashMap<String, 
     sessions.insert(session_id.to_string(), session_id.to_string());
     if let Some(events) = transcript.get("events").and_then(Value::as_array) {
         for event in events {
-            emit_engine_event(session_id, event)?;
+            emit_engine_event(session_id, event, true)?;
         }
     }
     Ok(json!({}))
@@ -166,7 +172,7 @@ fn prompt(
                     }
                     continue;
                 }
-                emit_engine_event(session_id, &event)?;
+                emit_engine_event(session_id, &event, false)?;
                 if kind == "agent.settled" {
                     let aborted = event.pointer("/payload/aborted").and_then(Value::as_bool).unwrap_or(false) || cancelled;
                     let ok = event.pointer("/payload/ok").and_then(Value::as_bool).unwrap_or(false);
@@ -226,15 +232,27 @@ fn ask_permission(
     Ok(false)
 }
 
-fn emit_engine_event(session_id: &str, event: &Value) -> Result<(), String> {
+fn emit_engine_event(session_id: &str, event: &Value, replay: bool) -> Result<(), String> {
+    if let Some(update) = session_update(event, replay) {
+        write_rpc(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": session_id, "update": update }
+        }))?;
+    }
+    Ok(())
+}
+
+fn session_update(event: &Value, replay: bool) -> Option<Value> {
     let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
     let payload = event.get("payload").cloned().unwrap_or(Value::Null);
-    let update = match kind {
+    match kind {
         "message.assistant.delta" => Some(json!({
             "sessionUpdate": "agent_message_chunk",
             "content": { "type": "text", "text": payload.get("text").and_then(Value::as_str).unwrap_or("") }
         })),
-        "message.assistant.final" => Some(json!({
+        // Live, this repeats text already sent as chunks. A replayed session has no chunks, only this.
+        "message.assistant.final" if replay => Some(json!({
             "sessionUpdate": "agent_message_chunk",
             "content": { "type": "text", "text": payload.get("content").and_then(Value::as_str).unwrap_or("") }
         })),
@@ -245,15 +263,7 @@ fn emit_engine_event(session_id: &str, event: &Value) -> Result<(), String> {
             "status": if kind == "tool.finished" { "completed" } else { "in_progress" }
         })),
         _ => None,
-    };
-    if let Some(update) = update {
-        write_rpc(json!({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": { "sessionId": session_id, "update": update }
-        }))?;
     }
-    Ok(())
 }
 
 fn prompt_text(params: &Value) -> String {
@@ -286,6 +296,15 @@ mod tests {
     fn prompt_text_joins_text_blocks() {
         let params = json!({ "prompt": [{ "type": "text", "text": "hello" }, { "type": "text", "text": "world" }] });
         assert_eq!(prompt_text(&params), "hello\nworld");
+    }
+
+    #[test]
+    fn an_answer_is_sent_once() {
+        let delta = json!({ "type": "message.assistant.delta", "payload": { "text": "hi" } });
+        let done = json!({ "type": "message.assistant.final", "payload": { "content": "hi" } });
+        assert!(session_update(&delta, false).is_some());
+        assert!(session_update(&done, false).is_none());
+        assert_eq!(session_update(&done, true).unwrap()["content"]["text"], "hi");
     }
 
     #[test]

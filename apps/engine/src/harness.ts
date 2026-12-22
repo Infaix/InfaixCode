@@ -14,6 +14,7 @@ import {
   getSession,
   lastSessionForProject,
   listCheckpoints,
+  listSessionChanges,
   listEvents,
   listSessionsForProject,
   loadTodos,
@@ -322,7 +323,7 @@ export function checkpointForTurn(db: Db, sessionId: string, userEventId: string
 export function subagentRunner(
   deps: () => SupervisorDeps,
   db: Db,
-  createRoute: (sessionId: string, budgetUsd?: number) => Promise<string>,
+  createRoute: (sessionId: string, model: string, budgetUsd: number, parentSessionId: string) => Promise<{ token: string; contextLimit?: number }>,
 ): NonNullable<SupervisorDeps["runTask"]> {
   return async (parent, task) => {
     const agents = new Map(
@@ -334,12 +335,14 @@ export function subagentRunner(
       { subagent: task.subagent, prompt: task.prompt },
       {
         agents,
-        allTools: ALL_TOOLS,
+        // A restricted parent cannot get more tools by delegating.
+        allTools: parent.tools ? ALL_TOOLS.filter((tool) => parent.tools!.includes(tool)) : ALL_TOOLS,
         budgetUsd: MAX_SUBAGENT_BUDGET_USD,
         spawnChild: async ({ def, tools, prompt, budgetUsd }) => {
           const child = createSession(db, { projectId: parent.projectId ?? null, title: `subagent: ${def.name}` });
           // Own route token with a USD cap enforced by the gate (HF §5.4): never the parent's token.
-          const routeToken = await createRoute(child.id, budgetUsd);
+          const model = def.model ?? parent.model;
+          const { token: routeToken, contextLimit } = await createRoute(child.id, model, budgetUsd, parent.sessionId);
           const request: RunRequest = {
             type: "run",
             sessionId: child.id,
@@ -347,7 +350,8 @@ export function subagentRunner(
             projectRoot: parent.projectRoot,
             text: prompt,
             history: [],
-            model: def.model ?? parent.model,
+            model,
+            contextLimit,
             mode: parent.mode === "bypass" ? "default" : parent.mode,
             maxTurns: parent.maxTurns,
             gateUrl: parent.gateUrl,
@@ -361,8 +365,8 @@ export function subagentRunner(
             checkpoint: parent.checkpoint,
           };
           const outcome = await new Promise<{ ok: boolean; text?: string; error?: string }>((resolve) => {
-            if (!startRun(deps(), request, resolve)) resolve({ ok: false, error: "could not start subagent" });
-          });
+            if (!startRun(deps(), request, resolve, parent.sessionId)) resolve({ ok: false, error: "could not start subagent" });
+          }).finally(() => deps().revokeRoute(routeToken));
           const cost = db
             .prepare("SELECT COALESCE(SUM(est_cost_usd), 0) AS c FROM usage_mirror WHERE session_id = ?")
             .get(child.id) as { c: number };
@@ -429,7 +433,7 @@ export async function handleHarnessRoute(
 
   if (await handleGlobalRoute(ctx, req, res, url)) return true;
 
-  const match = /^\/v1\/sessions\/([^/]+)\/(fork|checkpoints|rewind|compact|todos|mode|memory|command)$/.exec(pathname);
+  const match = /^\/v1\/sessions\/([^/]+)\/(fork|checkpoints|changes|rewind|compact|todos|mode|memory|command)$/.exec(pathname);
   if (!match) return false;
   const sessionId = decodeURIComponent(match[1]);
   const session = getSession(db, sessionId);
@@ -458,6 +462,11 @@ export async function handleHarnessRoute(
   }
   if (action === "checkpoints" && req.method === "GET") {
     sendJson(res, 200, listCheckpoints(db, sessionId));
+    return true;
+  }
+  if (action === "changes" && req.method === "GET") {
+    if (!project) throw new ApiError(ErrorCodes.BAD_REQUEST, "session has no project to diff");
+    sendJson(res, 200, { files: listSessionChanges(db, checkpointBlobDir(), sessionId, project.rootPath) });
     return true;
   }
   if (action === "todos" && req.method === "GET") {

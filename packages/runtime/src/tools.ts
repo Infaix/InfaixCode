@@ -1,9 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { shellCommand, killTree } from "#platform";
 import { evaluateTool, resolveWithin } from "#security";
 import { createEvent } from "#contracts";
+import { replaceExact } from "./edit-text.ts";
+import { HeadTailBuffer } from "./output.ts";
+import { checkToolArguments } from "./tool-args.ts";
 import type { ToolCallRequest, ToolContext, ToolHost, ToolResult, ToolSpec } from "./types.ts";
 import * as lsTool from "./tools/ls.ts";
 import * as multiEditTool from "./tools/multi-edit.ts";
@@ -28,8 +32,11 @@ const exitPlanSpec: ToolSpec = {
 };
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".infaix", "dist", "build", "target", ".venv", "venv", "__pycache__"]);
-const MAX_READ_BYTES = 256 * 1024;
+const MAX_READ_BYTES = 5 * 1024 * 1024;
+const MAX_SEARCH_BYTES = 256 * 1024;
 const MAX_OUTPUT = 64 * 1024;
+/** One read returns at most this much; the model asks for the next part with offset. */
+const MAX_READ_CHARS = 32 * 1024;
 
 function truncate(text: string, max = MAX_OUTPUT): string {
   return text.length > max ? `${text.slice(0, max)}\n...[truncated ${text.length - max} chars]` : text;
@@ -64,7 +71,7 @@ const specs: ToolSpec[] = [
     type: "function",
     function: {
       name: "read",
-      description: "Read a UTF-8 text file from the workspace.",
+      description: "Read a UTF-8 text file from the workspace. Long files come in parts: offset is the first line (from 1), limit the number of lines (default 400).",
       parameters: {
         type: "object",
         properties: { path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } },
@@ -76,7 +83,7 @@ const specs: ToolSpec[] = [
     type: "function",
     function: {
       name: "write",
-      description: "Create or overwrite a file in the workspace.",
+      description: "Create a file, or replace a whole file you have already read in this run.",
       parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] },
     },
   },
@@ -136,10 +143,8 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
       if (!stat.isFile()) return { ok: false, output: `not a file: ${asString(args.path)}` };
       if (stat.size > MAX_READ_BYTES) return { ok: false, output: `file too large (${stat.size} bytes > ${MAX_READ_BYTES})` };
       const text = fs.readFileSync(file, "utf8");
-      const lines = text.split(/\r?\n/);
-      const offset = Math.max(Number(args.offset ?? 1), 1);
-      const limit = Math.min(Number(args.limit ?? 400), 2000);
-      return { ok: true, output: truncate(lines.slice(offset - 1, offset - 1 + limit).join("\n")) };
+      if (text.slice(0, 8_000).includes("\0")) return { ok: false, output: `${asString(args.path)} is a binary file` };
+      return readWindow(text, Number(args.offset ?? 1), Number(args.limit ?? 400));
     }
     case "write": {
       const file = resolveWithin(ctx.projectRoot, asString(args.path));
@@ -150,14 +155,10 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
     case "edit": {
       const file = resolveWithin(ctx.projectRoot, asString(args.path));
       const text = fs.readFileSync(file, "utf8");
-      const oldString = asString(args.oldString);
-      const newString = asString(args.newString);
-      if (!oldString) return { ok: false, output: "oldString is required" };
-      const count = text.split(oldString).length - 1;
-      if (count === 0) return { ok: false, output: "oldString not found" };
-      if (count > 1 && !args.replaceAll) return { ok: false, output: `oldString occurs ${count} times; pass replaceAll` };
-      const next = text.split(oldString).join(newString);
-      fs.writeFileSync(file, next, "utf8");
+      const edit = replaceExact(text, asString(args.oldString), asString(args.newString), args.replaceAll === true);
+      if (edit.error !== undefined) return { ok: false, output: edit.error };
+      const { count } = edit;
+      fs.writeFileSync(file, edit.text, "utf8");
       return { ok: true, output: `edited ${relative(ctx.projectRoot, file)} (${count} occurrence${count === 1 ? "" : "s"})` };
     }
     case "ls":
@@ -175,7 +176,7 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
       try {
         const stat = fs.statSync(target);
         if (stat.isFile()) {
-          if (stat.size > MAX_READ_BYTES) return { ok: false, output: "file too large" };
+          if (stat.size > MAX_SEARCH_BYTES) return { ok: false, output: `file too large to search (${stat.size} bytes); read it in parts` };
           const text = fs.readFileSync(target, "utf8");
           text.split(/\r?\n/).forEach((line, index) => {
             if (hits.length < 200 && pattern.test(line)) hits.push(`${relative(ctx.projectRoot, target)}:${index + 1}: ${line.trim()}`);
@@ -184,7 +185,7 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
           walk(ctx.projectRoot, target, (file) => {
             if (hits.length >= 200) return;
             try {
-              if (fs.statSync(file).size > MAX_READ_BYTES) return;
+              if (fs.statSync(file).size > MAX_SEARCH_BYTES) return;
               const text = fs.readFileSync(file, "utf8");
               text.split(/\r?\n/).forEach((line, index) => {
                 if (hits.length < 200 && pattern.test(line)) hits.push(`${relative(ctx.projectRoot, file)}:${index + 1}: ${line.trim()}`);
@@ -200,13 +201,7 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
       return { ok: true, output: hits.length > 0 ? truncate(hits.join("\n")) : "no matches" };
     }
     case "glob": {
-      const pattern = asString(args.pattern);
-      const fsAny = fs as unknown as { globSync?: (p: string, o: { cwd: string }) => string[] };
-      if (typeof fsAny.globSync === "function") {
-        const matches = fsAny.globSync(pattern, { cwd: ctx.projectRoot }).slice(0, 500);
-        return { ok: true, output: matches.length > 0 ? matches.join("\n") : "no matches" };
-      }
-      return { ok: false, output: "glob is unavailable in this Node build" };
+      return globWorkspace(fs.realpathSync(ctx.projectRoot), asString(args.pattern));
     }
     case "bash": {
       return { ok: false, output: "bash is asynchronous; handled by the host" };
@@ -216,47 +211,131 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
   }
 }
 
+function readWindow(text: string, offsetArg: number, limitArg: number): ToolResult {
+  const lines = text.split(/\r?\n/);
+  const offset = Math.max(Math.floor(offsetArg), 1);
+  const limit = Math.min(Math.max(Math.floor(limitArg), 1), 2000);
+  if (offset > lines.length) return { ok: false, output: `offset ${offset} is past the end; the file has ${lines.length} lines` };
+  let end = offset - 1;
+  let chars = 0;
+  while (end < lines.length && end - offset + 1 < limit) {
+    chars += lines[end].length + 1;
+    if (chars > MAX_READ_CHARS && end > offset - 1) break;
+    end += 1;
+  }
+  const body = truncate(lines.slice(offset - 1, end).join("\n"));
+  if (offset === 1 && end === lines.length) return { ok: true, output: body };
+  const more = end < lines.length ? `; read again with offset ${end + 1} for more` : "";
+  return { ok: true, output: `${body}\n[lines ${offset} to ${end} of ${lines.length}${more}]` };
+}
+
+/** Every pattern a {a,b} pattern stands for, or undefined when it is malformed or too large to check. */
+function expandBraces(pattern: string): string[] | undefined {
+  const done: string[] = [];
+  const todo = [pattern];
+  while (todo.length > 0) {
+    if (done.length + todo.length > 200) return undefined;
+    const next = todo.pop()!;
+    const group = /\{([^{}]*)\}/.exec(next); // innermost first
+    if (!group) {
+      if (/[{}]/.test(next)) return undefined;
+      done.push(next);
+      continue;
+    }
+    const range = /^(\d+\.\.\d+|[a-z]\.\.[a-z]|[A-Z]\.\.[A-Z])$/.test(group[1]);
+    if (!range && !group[1].includes(",")) return undefined;
+    for (const option of range ? ["x"] : group[1].split(",")) {
+      todo.push(next.slice(0, group.index) + option + next.slice(group.index + group[0].length));
+    }
+  }
+  return done;
+}
+
+/** Glob inside the workspace only. Patterns that climb out, and links that lead out, return nothing. */
+function globWorkspace(root: string, pattern: string): ToolResult {
+  // Checked after expanding braces: "{/,}**" and "{.,}./*" only climb out once expanded.
+  const expanded = expandBraces(pattern);
+  if (!expanded || expanded.some((p) => /^([\\/]|[a-z]:)/i.test(p) || p.split(/[\\/]/).includes(".."))) {
+    return { ok: false, output: "glob patterns must stay inside the workspace (no absolute paths or '..')" };
+  }
+  const found = fs.globSync(pattern, { cwd: root, exclude: (name: string) => SKIP_DIRS.has(path.basename(name)) }) as string[];
+  const inside: string[] = [];
+  for (const match of found.sort()) {
+    if (inside.length >= 500) break;
+    try {
+      resolveWithin(root, match);
+      inside.push(match.split(path.sep).join("/"));
+    } catch {
+      // leads outside the workspace
+    }
+  }
+  if (inside.length === 0) return { ok: true, output: "no matches" };
+  const note = found.length > inside.length && inside.length >= 500 ? `\n[first 500 of ${found.length}; use a narrower pattern]` : "";
+  return { ok: true, output: inside.join("\n") + note };
+}
+
 function runBash(command: string, timeoutMs: number, cwd: string, signal: AbortSignal): Promise<ToolResult> {
   return new Promise((resolve) => {
     const shell = shellCommand(command);
     const child = spawn(shell.file, shell.args, { cwd, windowsHide: true, windowsVerbatimArguments: shell.windowsVerbatimArguments, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
+    const stdout = new HeadTailBuffer(8 * 1024, 24 * 1024);
+    const stderr = new HeadTailBuffer(8 * 1024, 24 * 1024);
+    // Decode as text streams, so a character split across two chunks survives.
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    const combined = () => [stdout.text(), stderr.text()].filter(Boolean).join("\n");
     let settled = false;
     const finish = (result: ToolResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
       resolve(result);
     };
     const timer = setTimeout(() => {
       killTree(child);
-      finish({ ok: false, output: truncate(`command timed out after ${timeoutMs} ms\n${stdout}\n${stderr}`) });
+      finish({ ok: false, output: `command timed out after ${timeoutMs} ms\n${combined()}` });
     }, timeoutMs);
     const onAbort = () => {
       killTree(child);
       finish({ ok: false, output: "aborted" });
     };
     signal.addEventListener("abort", onAbort, { once: true });
-    child.stdout?.on("data", (chunk: Buffer) => {
-      if (stdout.length < MAX_OUTPUT) stdout += chunk.toString();
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderr.length < MAX_OUTPUT) stderr += chunk.toString();
-    });
+    if (signal.aborted) onAbort();
+    child.stdout?.on("data", (chunk: string) => stdout.push(chunk));
+    child.stderr?.on("data", (chunk: string) => stderr.push(chunk));
     child.on("error", (err) => finish({ ok: false, output: `spawn failed: ${err.message}` }));
     child.on("close", (code) => {
-      signal.removeEventListener("abort", onAbort);
-      const combined = [stdout, stderr].filter(Boolean).join("\n");
-      finish({ ok: code === 0, output: truncate(`exit ${code}\n${combined}`) });
+      finish({ ok: code === 0, output: `exit ${code}\n${combined()}` });
     });
   });
+}
+
+function fileHash(file: string): string | undefined {
+  try {
+    return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  } catch {
+    return undefined; // no such file yet, or not a file
+  }
+}
+
+function canonicalName(name: string, known: Map<string, unknown>): string {
+  if (known.has(name)) return name;
+  const guess = name.trim().replace(/^functions\./, "").toLowerCase().replace(/[-\s]/g, "_");
+  return known.has(guess) ? guess : name;
 }
 
 export function createToolHost(ctx: ToolContext): ToolHost {
   const emit = (type: string, payload: unknown) => ctx.emit(createEvent(type, payload, { sessionId: ctx.sessionId }));
   const extra = new Map((ctx.extraTools ?? []).map((tool) => [tool.spec.function.name, tool]));
+  const allSpecs = [...specs, exitPlanSpec, ...[...extra.values()].map((tool) => tool.spec)];
+  const schemas = new Map(allSpecs.map((spec) => [spec.function.name, spec.function.parameters]));
+  const offered = allSpecs.filter(
+    (spec) => (spec !== exitPlanSpec || ctx.mode === "plan") && (!ctx.allowedTools || ctx.allowedTools.includes(spec.function.name)),
+  );
   const snapshotted = new Set<string>();
+  /** Files this run has read or written, with a hash of what it saw (read-before-overwrite, from DeepSeek Harness). */
+  const observed = new Map<string, string>();
   // Mode can change inside a run only through an approved exit_plan (HF-09).
   let mode = ctx.mode;
 
@@ -272,37 +351,68 @@ export function createToolHost(ctx: ToolContext): ToolHost {
     return { ok: true, output: "Plan approved. Plan mode is over; carry out the plan (edits still follow the default permission rules)." };
   }
 
+  /** Why a file change would lose work the model has not seen, or undefined when it is safe. */
+  function unseenChange(name: string, abs: string, shown: string): string | undefined {
+    const now = fileHash(abs);
+    if (now === undefined) return undefined;
+    const seen = observed.get(abs);
+    if (seen === undefined) {
+      return name === "write" && fs.statSync(abs).size > 0
+        ? `${shown} already exists and you have not read it in this run. Read it first, or change part of it with edit.`
+        : undefined;
+    }
+    return seen === now ? undefined : `${shown} changed after you read it. Read it again before changing it.`;
+  }
+
   async function dispatch(call: ToolCallRequest): Promise<ToolResult> {
+    const touchesFile = call.name === "read" || MUTATING_TOOLS.has(call.name);
+    const abs = touchesFile ? resolveWithin(ctx.projectRoot, asString(call.arguments.path)) : "";
+    if (MUTATING_TOOLS.has(call.name)) {
+      const unseen = unseenChange(call.name, abs, asString(call.arguments.path));
+      if (unseen) return { ok: false, output: unseen };
+    }
+    const result = await perform(call, abs);
+    if (touchesFile && result.ok) {
+      const hash = fileHash(abs);
+      if (hash) observed.set(abs, hash);
+    }
+    return result;
+  }
+
+  async function perform(call: ToolCallRequest, abs: string): Promise<ToolResult> {
     if (call.name === "bash") {
       const timeoutMs = Math.min(Math.max(Number(call.arguments.timeoutMs ?? 120_000), 1_000), 600_000);
       // shortcut: commands run unsandboxed in the project cwd; wrap with sandbox-runtime when available.
       return runBash(asString(call.arguments.command), timeoutMs, ctx.projectRoot, ctx.signal ?? new AbortController().signal);
     }
     if (call.name === "web_fetch") {
-      return webFetch({ url: asString(call.arguments.url), maxBytes: Number(call.arguments.maxBytes) || undefined });
+      return webFetch({ url: asString(call.arguments.url), maxBytes: Number(call.arguments.maxBytes) || undefined }, { signal: ctx.signal });
     }
     const tool = extra.get(call.name);
     if (tool) return tool.run(call.arguments);
-    if (MUTATING_TOOLS.has(call.name) && ctx.beforeMutation) {
-      const abs = resolveWithin(ctx.projectRoot, asString(call.arguments.path));
-      if (!snapshotted.has(abs)) {
-        snapshotted.add(abs);
-        await ctx.beforeMutation(abs);
-      }
+    if (MUTATING_TOOLS.has(call.name) && ctx.beforeMutation && !snapshotted.has(abs)) {
+      snapshotted.add(abs);
+      await ctx.beforeMutation(abs);
     }
     return execute(call, ctx);
   }
 
   return {
-    specs: [...specs, ...(ctx.mode === "plan" ? [exitPlanSpec] : []), ...[...extra.values()].map((tool) => tool.spec)].filter(
-      (spec) => !ctx.allowedTools || ctx.allowedTools.includes(spec.function.name),
-    ),
+    specs: offered,
     async run(original: ToolCallRequest): Promise<ToolResult> {
-      let call = original;
+      // Fix the spelling first ("Read", "multi-edit"), so every check below sees the tool that would really run.
+      let call = { ...original, name: canonicalName(original.name, schemas) };
       if (ctx.allowedTools && !ctx.allowedTools.includes(call.name)) {
         emit("tool.denied", { id: call.id, name: call.name, reason: "tool not available to this agent" });
         return { ok: false, output: `denied: tool '${call.name}' is not available to this agent` };
       }
+      const schema = schemas.get(call.name);
+      if (!schema) {
+        return { ok: false, output: `there is no tool named '${call.name.slice(0, 80)}'. Available: ${offered.map((s) => s.function.name).join(", ")}` };
+      }
+      const checked = checkToolArguments(schema, call.arguments);
+      if (checked.error !== undefined) return { ok: false, output: checked.error };
+      call = { ...call, arguments: checked.args };
       const context: string[] = [];
       if (ctx.preToolUse) {
         const pre = await ctx.preToolUse(call);
@@ -310,12 +420,24 @@ export function createToolHost(ctx: ToolContext): ToolHost {
           emit("tool.denied", { id: call.id, name: call.name, reason: `hook: ${pre.reason ?? "blocked"}` });
           return { ok: false, output: `blocked by hook: ${pre.reason ?? "no reason given"}` };
         }
-        if (pre.input) call = { ...call, arguments: pre.input };
+        if (pre.input) {
+          const rewritten = checkToolArguments(schema, pre.input);
+          if (rewritten.error !== undefined) return { ok: false, output: `a hook rewrote this call: ${rewritten.error}` };
+          call = { ...call, arguments: rewritten.args };
+        }
         context.push(...(pre.additionalContext ?? []));
       }
       if (call.name === "exit_plan") return exitPlan(call);
       // Permission check runs on the (possibly hook-rewritten) input; hooks can never grant permission.
       const request = { tool: call.name, path: asString(call.arguments.path), command: asString(call.arguments.command) };
+      if (MUTATING_TOOLS.has(call.name)) {
+        // Judge and show the file that would really change, not a path that reaches it through a link.
+        try {
+          request.path = relative(fs.realpathSync(ctx.projectRoot), resolveWithin(ctx.projectRoot, request.path));
+        } catch (err) {
+          return { ok: false, output: err instanceof Error ? err.message : String(err) };
+        }
+      }
       const verdict = evaluateTool(request, { mode, policy: ctx.policy });
       if (verdict.decision === "deny") {
         emit("tool.denied", { id: call.id, name: call.name, reason: verdict.reason });

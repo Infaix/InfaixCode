@@ -1,7 +1,7 @@
 import readline from "node:readline";
 import { createEvent, ulid } from "#contracts";
 import type { RunRequest } from "#contracts";
-import { compactHistory, runAgent, runHooks } from "#runtime";
+import { buildSystemPrompt, compactHistory, runAgent, runHooks } from "#runtime";
 import type { AgentRunOptions, ExtraTool, HookConfig, HookEvent, ToolHookOutcome } from "#runtime";
 import { writeBlob } from "#store";
 
@@ -26,6 +26,11 @@ rl.on("line", (line) => {
   }
   if (message.type === "abort") {
     activeController?.abort();
+    // Nobody will answer these now; settle them so the run ends at once instead of being killed.
+    for (const resolve of pendingApprovals.values()) resolve(false);
+    pendingApprovals.clear();
+    for (const resolve of pendingTasks.values()) resolve({ ok: false, output: "aborted" });
+    pendingTasks.clear();
     return;
   }
   if (message.type === "approval.decide") {
@@ -69,15 +74,7 @@ async function start(req: RunRequest): Promise<void> {
       timer.unref?.();
     });
 
-  const systemPrompt = [
-    req.instructions,
-    "You are InfaixCode, a focused coding agent working inside one workspace.",
-    "Use the provided tools to inspect and change files. Prefer small, verifiable changes.",
-    `Workspace root: ${req.projectRoot}`,
-    `Permission mode: ${req.mode}`,
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  const systemPrompt = buildSystemPrompt({ instructions: req.instructions, projectRoot: req.projectRoot, mode: req.mode });
 
   const ctx = { sessionId: req.sessionId, agentId };
   // Hooks the engine sent are already trust-filtered (HF §5.1).

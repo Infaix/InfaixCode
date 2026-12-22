@@ -1,5 +1,5 @@
 use crate::http::Client;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use serde_json::{json, Value};
 use std::env;
@@ -170,6 +170,7 @@ fn read_api_key(kind: &str) -> Result<String, String> {
             Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
                 KeyCode::Enter => break Ok(buf),
                 KeyCode::Esc => break Err("cancelled".into()),
+                KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => break Err("cancelled".into()),
                 KeyCode::Backspace => {
                     buf.pop();
                 }

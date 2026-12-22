@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
-import { gateDbPath, ensureDir, deleteSecret } from "#platform";
+import { gateDbPath, ensureDir, deleteSecret, clearProviderKeyInFile } from "#platform";
 import { ulid } from "#contracts";
 import type { ProviderModel } from "./providers.ts";
 
@@ -22,6 +22,7 @@ export interface ModelRow {
   classification: string;
   verified_at: string | null;
   updated_at: string | null;
+  context_tokens: number | null;
 }
 
 export interface RouteRow extends ModelRow {
@@ -43,6 +44,9 @@ CREATE TABLE IF NOT EXISTS models (
 );
 CREATE TABLE IF NOT EXISTS route_tokens (
   token TEXT PRIMARY KEY, session_id TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_roots (
+  session_id TEXT PRIMARY KEY, root_id TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS usage (
   id TEXT PRIMARY KEY, ts TEXT NOT NULL, session_id TEXT, provider TEXT, model TEXT,
@@ -66,7 +70,10 @@ export function openGateDb(file: string = gateDbPath()): DatabaseSync {
   // Forward-only column add for existing gate DBs: per-route USD cap (subagent budget slices, HF-08).
   const routeCols = db.prepare("PRAGMA table_info(route_tokens)").all() as Array<{ name: string }>;
   if (!routeCols.some((c) => c.name === "budget_usd")) db.exec("ALTER TABLE route_tokens ADD COLUMN budget_usd REAL");
-  db.prepare("DELETE FROM reservations WHERE created_at < ?").run(new Date(Date.now() - 3_600_000).toISOString());
+  const reservationCols = db.prepare("PRAGMA table_info(reservations)").all() as Array<{ name: string }>;
+  if (!reservationCols.some((c) => c.name === "grant_id")) db.exec("ALTER TABLE reservations ADD COLUMN grant_id TEXT");
+  const modelCols = db.prepare("PRAGMA table_info(models)").all() as Array<{ name: string }>;
+  if (!modelCols.some((c) => c.name === "context_tokens")) db.exec("ALTER TABLE models ADD COLUMN context_tokens INTEGER");
   seedEcho(db);
   return db;
 }
@@ -137,18 +144,23 @@ export function deleteProvider(db: DatabaseSync, id: string): void {
   }
   db.prepare("DELETE FROM models WHERE provider_id = ?").run(id);
   db.prepare("DELETE FROM providers WHERE id = ?").run(id);
+  // The keys file holds one line per kind, shared by every provider of that kind.
+  // Clear it only when the last provider of the kind is gone, so the gate cannot fall back to it.
+  if (provider && !db.prepare("SELECT 1 FROM providers WHERE kind = ? LIMIT 1").get(provider.kind)) {
+    clearProviderKeyInFile(provider.kind);
+  }
 }
 
 export function upsertModels(db: DatabaseSync, providerId: string, models: ProviderModel[]): number {
   const now = new Date().toISOString();
   const statement = db.prepare(
-    "INSERT INTO models (provider_id, model, price_in, price_out, free, classification, verified_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
-      "ON CONFLICT(provider_id, model) DO UPDATE SET price_in=excluded.price_in, price_out=excluded.price_out, free=excluded.free, classification=excluded.classification, verified_at=excluded.verified_at, updated_at=excluded.updated_at",
+    "INSERT INTO models (provider_id, model, price_in, price_out, free, classification, verified_at, updated_at, context_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(provider_id, model) DO UPDATE SET price_in=excluded.price_in, price_out=excluded.price_out, free=excluded.free, classification=excluded.classification, verified_at=excluded.verified_at, updated_at=excluded.updated_at, context_tokens=excluded.context_tokens",
   );
   db.exec("BEGIN");
   try {
     for (const model of models) {
-      statement.run(providerId, model.model, model.priceIn, model.priceOut, model.free ? 1 : 0, model.classification, now, now);
+      statement.run(providerId, model.model, model.priceIn, model.priceOut, model.free ? 1 : 0, model.classification, now, now, model.contextTokens ?? null);
     }
     db.exec("COMMIT");
   } catch (err) {
@@ -182,7 +194,29 @@ export function resolveRoute(db: DatabaseSync, model: string): RouteRow | undefi
   return rows.find((row) => row.model === model) ?? rows.find((row) => `${row.kind}/${row.model}` === model);
 }
 
-export function createRouteToken(db: DatabaseSync, sessionId: string, token: string, budgetUsd?: number): void {
+/**
+ * Context window of a model in tokens, or undefined when nobody says. DeepSeek and OpenAI do not list sizes themselves,
+ * so theirs are looked up in the OpenRouter list when that has been synced.
+ */
+export function contextTokensFor(db: DatabaseSync, model: string): number | undefined {
+  const route = resolveRoute(db, model);
+  if (!route) return undefined;
+  if (route.context_tokens) return route.context_tokens;
+  if (route.kind !== "deepseek" && route.kind !== "openai") return undefined;
+  const same = db
+    .prepare("SELECT m.context_tokens AS size FROM models m JOIN providers p ON p.id = m.provider_id WHERE p.kind = 'openrouter' AND m.model = ? AND m.context_tokens IS NOT NULL")
+    .get(`${route.kind}/${route.model}`) as { size: number } | undefined;
+  // 128k is the smallest window DeepSeek's own API has served since its V3 models.
+  return same?.size ?? (route.kind === "deepseek" ? 128_000 : undefined);
+}
+
+/** `parentSessionId` is the session that started this one as a subagent; both then share the parent's session cap. */
+export function createRouteToken(db: DatabaseSync, sessionId: string, token: string, budgetUsd?: number, parentSessionId?: string): void {
+  if (parentSessionId && parentSessionId !== sessionId) {
+    const parent = db.prepare("SELECT root_id FROM session_roots WHERE session_id = ?").get(parentSessionId) as { root_id: string } | undefined;
+    // Kept after the run ends: what a subagent spent still counts.
+    db.prepare("INSERT OR IGNORE INTO session_roots (session_id, root_id) VALUES (?, ?)").run(sessionId, parent?.root_id ?? parentSessionId);
+  }
   db.prepare("INSERT INTO route_tokens (token, session_id, created_at, budget_usd) VALUES (?, ?, ?, ?)").run(
     token,
     sessionId,
@@ -192,7 +226,9 @@ export function createRouteToken(db: DatabaseSync, sessionId: string, token: str
 }
 
 export function lookupRouteToken(db: DatabaseSync, token: string): { session_id: string; budget_usd: number | null } | undefined {
-  return db.prepare("SELECT session_id, budget_usd FROM route_tokens WHERE token = ?").get(token) as
+  // Tokens are revoked when a run ends. The age limit covers runs that never got to do so (crash, shutdown).
+  const oldest = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  return db.prepare("SELECT session_id, budget_usd FROM route_tokens WHERE token = ? AND created_at > ?").get(token, oldest) as
     | { session_id: string; budget_usd: number | null }
     | undefined;
 }
@@ -205,6 +241,73 @@ export function listUsage(db: DatabaseSync, sessionId?: string): unknown[] {
   return sessionId
     ? db.prepare("SELECT * FROM usage WHERE session_id = ? ORDER BY ts DESC LIMIT 500").all(sessionId)
     : db.prepare("SELECT * FROM usage ORDER BY ts DESC LIMIT 500").all();
+}
+
+export interface UsagePeriod {
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  tokens: number;
+  costUsd: number;
+}
+
+export interface UsageSummary {
+  today: UsagePeriod;
+  week: UsagePeriod;
+  month: UsagePeriod;
+  all: UsagePeriod;
+  recent: unknown[];
+  generatedAt: string;
+  weekStartsOn: "monday";
+}
+
+function emptyPeriod(): UsagePeriod {
+  return { requests: 0, inputTokens: 0, outputTokens: 0, tokens: 0, costUsd: 0 };
+}
+
+/** Local calendar bounds. Week starts Monday. Returned as ISO strings for the UTC `ts` column. */
+export function periodStarts(now = new Date()): { today: string; week: string; month: string } {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const week = new Date(today);
+  const dow = today.getDay();
+  week.setDate(today.getDate() - (dow === 0 ? 6 : dow - 1));
+  const month = new Date(now.getFullYear(), now.getMonth(), 1);
+  return { today: today.toISOString(), week: week.toISOString(), month: month.toISOString() };
+}
+
+function sumSince(db: DatabaseSync, iso: string): UsagePeriod {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS requests,
+              COALESCE(SUM(input_tokens), 0) AS inputTokens,
+              COALESCE(SUM(output_tokens), 0) AS outputTokens,
+              COALESCE(SUM(cost_usd), 0) AS costUsd
+       FROM usage WHERE ts >= ?`,
+    )
+    .get(iso) as { requests: number; inputTokens: number; outputTokens: number; costUsd: number } | undefined;
+  if (!row) return emptyPeriod();
+  const inputTokens = Number(row.inputTokens) || 0;
+  const outputTokens = Number(row.outputTokens) || 0;
+  return {
+    requests: Number(row.requests) || 0,
+    inputTokens,
+    outputTokens,
+    tokens: inputTokens + outputTokens,
+    costUsd: Number(row.costUsd) || 0,
+  };
+}
+
+export function summarizeUsage(db: DatabaseSync, now = new Date()): UsageSummary {
+  const starts = periodStarts(now);
+  return {
+    today: sumSince(db, starts.today),
+    week: sumSince(db, starts.week),
+    month: sumSince(db, starts.month),
+    all: sumSince(db, "1970-01-01T00:00:00.000Z"),
+    recent: listUsage(db),
+    generatedAt: now.toISOString(),
+    weekStartsOn: "monday",
+  };
 }
 
 export interface StoredGrant {
@@ -230,6 +333,12 @@ export function listGrants(db: DatabaseSync): StoredGrant[] {
     usedUsd: row.used_usd,
     expiresAt: row.expires_at,
   }));
+}
+
+/** Grants as the spend check must see them: requests still running count as used, so parallel ones cannot overspend. */
+export function grantsWithPending(db: DatabaseSync): StoredGrant[] {
+  const pending = db.prepare("SELECT COALESCE(SUM(est_cost), 0) AS usd FROM reservations WHERE grant_id = ?");
+  return listGrants(db).map((grant) => ({ ...grant, usedUsd: grant.usedUsd + (pending.get(grant.id) as { usd: number }).usd }));
 }
 
 export function createGrant(

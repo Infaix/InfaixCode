@@ -21,7 +21,7 @@ import {
   writeJson,
 } from "#platform";
 import { acquireLock, releaseLock, removeDiscovery, writeDiscovery } from "./discovery.ts";
-import { createHandler, type EngineState } from "./server.ts";
+import { createHandler, missionsFor, type EngineState } from "./server.ts";
 import { shutdownRuns } from "./supervisor.ts";
 
 const VERSION = "0.1.0";
@@ -124,6 +124,8 @@ async function main(): Promise<void> {
   state.port = port;
   writeDiscovery({ pid: process.pid, port, token: state.token, version: VERSION, startedAt: new Date().toISOString() });
   console.log(`[engine] listening on http://127.0.0.1:${port}`);
+  // Missions are persistent: the ones that were running when the engine stopped carry on.
+  missionsFor(state).resumeAll();
 
   let shuttingDown = false;
   const shutdown = () => {

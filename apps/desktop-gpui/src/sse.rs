@@ -22,7 +22,6 @@ pub fn parse_sse_block(block: &str) -> Option<Value> {
 }
 
 pub fn spawn_sse(port: u16, token: String, since: Option<String>, tx: Sender<Value>) {
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let agent: Agent = Agent::config_builder()
             .timeout_global(None)
@@ -30,7 +29,14 @@ pub fn spawn_sse(port: u16, token: String, since: Option<String>, tx: Sender<Val
             .build()
             .into();
         let mut last_id = since;
-        let mut announced = false;
+        let mut last_state: Option<String> = None;
+        let mut announce = |tx: &Sender<Value>, state: String| {
+            if last_state.as_deref() != Some(state.as_str()) {
+                let ok = state == "live";
+                let _ = tx.send(serde_json::json!({ "type": "stream.state", "payload": { "ok": ok, "detail": state } }));
+                last_state = Some(state);
+            }
+        };
         loop {
             let mut url = format!("http://127.0.0.1:{port}/v1/events");
             if let Some(id) = last_id.as_ref().filter(|value| !value.is_empty()) {
@@ -41,17 +47,17 @@ pub fn spawn_sse(port: u16, token: String, since: Option<String>, tx: Sender<Val
                 .header("Authorization", format!("Bearer {token}"))
                 .call();
             let Ok(mut response) = response else {
+                announce(&tx, "engine unreachable, retrying".into());
                 thread::sleep(Duration::from_millis(400));
                 continue;
             };
-            if response.status().as_u16() != 200 {
+            let code = response.status().as_u16();
+            if code != 200 {
+                announce(&tx, if code == 401 { "engine token rejected, restart the app".into() } else { format!("event stream returned {code}, retrying") });
                 thread::sleep(Duration::from_millis(400));
                 continue;
             }
-            if !announced {
-                let _ = ready_tx.send(());
-                announced = true;
-            }
+            announce(&tx, "live".into());
             let reader = BufReader::new(response.body_mut().as_reader());
             let mut block = String::new();
             for line in reader.lines() {
@@ -76,7 +82,6 @@ pub fn spawn_sse(port: u16, token: String, since: Option<String>, tx: Sender<Val
             thread::sleep(Duration::from_millis(250));
         }
     });
-    let _ = ready_rx.recv_timeout(Duration::from_secs(8));
 }
 
 fn urlencoding_lite(value: &str) -> String {

@@ -1,3 +1,5 @@
+import { headTail } from "./output.ts";
+
 interface ChatMessageLike {
   role: string;
   content: string | null;
@@ -43,6 +45,41 @@ export function shouldCompact(usage: ContextUsage, threshold = 0.85): boolean {
   return usage.pct >= threshold;
 }
 
+const PRUNE_MIN_CHARS = 600;
+
+/**
+ * Replace old tool output with a one-line stub. Free, and usually enough to avoid a paid summary.
+ * The last `keepLast` messages stay whole; `clipKept` also shortens those, for a request that already overflowed.
+ * Subagent results stay, because repeating them costs money. Returns the number of characters saved.
+ */
+export function pruneToolResults(messages: ChatMessageLike[], opts: { keepLast?: number; clipKept?: number } = {}): number {
+  const calls = new Map<string, string>();
+  const names = new Map<string, string>();
+  for (const msg of messages) {
+    for (const call of (msg.tool_calls ?? []) as Array<{ id?: string; function?: { name?: string; arguments?: string } }>) {
+      if (!call.id || !call.function) continue;
+      names.set(call.id, call.function.name ?? "");
+      calls.set(call.id, `${call.function.name} ${(call.function.arguments ?? "").slice(0, 160)}`);
+    }
+  }
+  const keepFrom = messages.length - (opts.keepLast ?? 6);
+  let saved = 0;
+  messages.forEach((msg, i) => {
+    if (msg.role !== "tool" || !msg.content || msg.content.length < PRUNE_MIN_CHARS) return;
+    const id = msg.tool_call_id ?? "";
+    let next = msg.content;
+    if (i < keepFrom && names.get(id) !== "task") {
+      next = `[Old output of ${calls.get(id) ?? "a tool"} removed to save space (${msg.content.length} characters). Run it again if you need it.]`;
+    } else if (opts.clipKept) {
+      next = headTail(msg.content, opts.clipKept);
+    }
+    if (next.length >= msg.content.length) return;
+    saved += msg.content.length - next.length;
+    messages[i] = { ...msg, content: next };
+  });
+  return saved;
+}
+
 export const COMPACTION_PROMPT = `Summarize the conversation for context continuation. Focus on:
 - Core goals and decisions made
 - Files touched or created
@@ -53,6 +90,8 @@ Keep it concise and actionable.`;
 interface CompactionOptions {
   keepLast?: number;
   focus?: string;
+  /** The current request. Kept word for word, even when the message holding it is summarised away. */
+  task?: string;
   summarize: (prompt: string, transcript: string) => Promise<string>;
   preCompact?: () => Promise<string | void>;
 }
@@ -117,9 +156,9 @@ export async function compactMessages(
   const toCompact = messages.slice(systemEndIdx, adjustedStartIdx);
   const transcript = toCompact
     .map((msg) => {
-      let line = `${msg.role}: ${msg.content ?? ""}`;
+      let line = `${msg.role}: ${headTail(msg.content ?? "", 6_000)}`;
       if (msg.tool_calls) {
-        line += ` [tools: ${JSON.stringify(msg.tool_calls).slice(0, 100)}...]`;
+        line += ` [tools: ${JSON.stringify(msg.tool_calls).slice(0, 400)}]`;
       }
       if (msg.tool_call_id) {
         line += ` [tool_call_id: ${msg.tool_call_id}]`;
@@ -141,7 +180,11 @@ export async function compactMessages(
   }
 
   // Call the summarizer
-  const summary = await opts.summarize(prompt, transcript);
+  let summary = (await opts.summarize(prompt, transcript)).trim();
+  if (!summary) return { messages, before, after: before, summary: "" };
+  if (opts.task && !messages.slice(adjustedStartIdx).some((msg) => msg.role === "user" && msg.content === opts.task)) {
+    summary += `\n\n[Current request, word for word]\n${opts.task}`;
+  }
 
   // Build the new messages array
   const result: ChatMessageLike[] = [

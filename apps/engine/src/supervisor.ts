@@ -29,11 +29,15 @@ interface RunState {
   child: ChildProcess;
   routeToken: string;
   finished: boolean;
+  aborting: boolean;
+  /** Sessions of subagents started by this run. Stopping the run stops them too. */
+  children: Set<string>;
+  finish: (result: RunOutcome) => void;
 }
 
 const runs = new Map<string, RunState>();
 
-function cleanEnv(): Record<string, string | undefined> {
+export function cleanEnv(): Record<string, string | undefined> {
   const allowed = [
     "PATH",
     "Path",
@@ -70,22 +74,33 @@ export function getRun(sessionId: string): RunState | undefined {
   return runs.get(sessionId);
 }
 
-export function startRun(deps: SupervisorDeps, request: RunRequest, onFinish?: (result: RunOutcome) => void): boolean {
+export function startRun(
+  deps: SupervisorDeps,
+  request: RunRequest,
+  onFinish?: (result: RunOutcome) => void,
+  parentSessionId?: string,
+): boolean {
   if (runs.has(request.sessionId)) return false;
+  const parent = parentSessionId ? runs.get(parentSessionId) : undefined;
+  // The parent was stopped while this subagent was being prepared.
+  if (parentSessionId && (!parent || parent.finished || parent.aborting)) return false;
 
   const child = spawnNode(WORKER_PATH, {
     cwd: request.projectRoot,
     env: cleanEnv(),
     stdio: ["pipe", "pipe", "pipe"],
   });
-  const run: RunState = { sessionId: request.sessionId, child, routeToken: request.routeToken, finished: false };
+  const run: RunState = { sessionId: request.sessionId, child, routeToken: request.routeToken, finished: false, aborting: false, children: new Set(), finish: () => {} };
   runs.set(request.sessionId, run);
+  parent?.children.add(request.sessionId);
 
-  const finish = (result: RunOutcome) => {
+  const finish = (run.finish = (result: RunOutcome) => {
     if (run.finished) return;
     run.finished = true;
     onFinish?.(result);
-    runs.delete(request.sessionId);
+    if (runs.get(request.sessionId) === run) runs.delete(request.sessionId);
+    parent?.children.delete(request.sessionId);
+    for (const child of run.children) abortRun(deps, child);
     updateSessionStatus(deps.db, request.sessionId, "idle");
     deps.broadcast(
       createEvent(
@@ -106,11 +121,13 @@ export function startRun(deps: SupervisorDeps, request: RunRequest, onFinish?: (
       // already closed
     }
     setTimeout(() => killTree(child), 1500).unref?.();
-  };
+  });
 
   let buffer = "";
-  child.stdout?.on("data", (chunk: Buffer) => {
-    buffer += chunk.toString();
+  // Decode as a text stream, so a character split across two chunks survives.
+  child.stdout?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => {
+    buffer += chunk;
     let newline = buffer.indexOf("\n");
     while (newline >= 0) {
       const line = buffer.slice(0, newline).trim();
@@ -120,6 +137,8 @@ export function startRun(deps: SupervisorDeps, request: RunRequest, onFinish?: (
     }
   });
   child.stderr?.on("data", (chunk: Buffer) => logLine(`[worker stderr] ${chunk.toString().trim()}`));
+  // Writing to a worker that has just ended fails later, as an event. Unhandled, it would take the whole engine down.
+  child.stdin?.on("error", (err) => logLine(`[supervisor] worker stdin: ${err.message}`));
   child.on("error", (err) => finish({ ok: false, error: `worker failed to start: ${err.message}` }));
   child.on("exit", (code) => {
     if (!run.finished) finish({ ok: false, error: `worker exited with code ${code}` });
@@ -228,18 +247,18 @@ function recordSideEffects(db: Db, request: RunRequest, event: InfaixEvent): voi
 export function abortRun(deps: SupervisorDeps, sessionId: string): boolean {
   const run = runs.get(sessionId);
   if (!run) return false;
+  run.aborting = true;
+  for (const child of run.children) abortRun(deps, child);
   try {
     run.child.stdin?.write(`${JSON.stringify({ type: "abort" })}\n`);
   } catch {
     killTree(run.child);
   }
   setTimeout(() => {
-    if (runs.has(sessionId)) {
-      killTree(run.child);
-      runs.delete(sessionId);
-      updateSessionStatus(deps.db, sessionId, "idle");
-      deps.broadcast(createEvent("agent.settled", { ok: false, aborted: true, text: "" }, { sessionId }));
-    }
+    // Check this run, not the session: a new run may have started in it since.
+    if (run.finished) return;
+    killTree(run.child);
+    run.finish({ ok: false, aborted: true, text: "" });
   }, 5000).unref?.();
   return true;
 }

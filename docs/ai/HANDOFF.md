@@ -11,7 +11,7 @@ Written 2026-12-17 after the P1-11…P3-10 build. Read this whole file once (10 
    ```bash
    git branch --show-current
    git log --oneline main..P1-11-P3-10-harness-features   # what is not on main yet
-   git status --short        # currently dirty: uncommitted P2-07 paste-key, P2-03 desktop, Rust CLI, UI redesign
+   git status --short        # currently dirty: uncommitted Rust UI redesign plus the web IDE, token tracker, and themes
    ```
    If Cedric has not merged it yet, **ask him** whether to merge before you branch for new work. Never merge, push or create remotes yourself (AGENTS.md rule 9).
 3. Check the toolchain and the baseline:
@@ -36,9 +36,9 @@ Written 2026-12-17 after the P1-11…P3-10 build. Read this whole file once (10 
 | Gate | `apps/gate/src/` | spend gate, own DB, providers (echo, ollama, openrouter, deepseek, nvidia, experiential, **opencode-go**), catalog + paste-key upsert, eligibility, budgets, route tokens with optional USD cap |
 | Worker | `apps/worker/src/main.ts` | one child process per run, JSONL over stdio, env scrubbed |
 | Engine | `apps/engine/src/` | HTTP API + SSE (`server.ts`), harness routes (`harness.ts`), supervisor, settings, instructions, commands, `/init`, subagents, contained `/v1/files` `/v1/file` `/v1/mentions` `/v1/workspace`, keys path proxy |
-| CLI | `apps/cli/src/` and `apps/cli-rs/` | Node REPL kept for existing tests. Rust TUI/headless client (`infaix`) attaches over HTTP+SSE. `infaix acp` speaks Agent Client Protocol on stdio and drives the engine. OD-24, OD-28 |
-| Web app | `apps/engine/public/` | three-column workbench (files/sessions, conversation, code + Providers first). Folder Open/Browse, file preview, `@` mentions, paste-key cards including OpenCode Go, visible keys folder. Design data: `DESIGN.md` (Hermes navy) |
-| Desktop | `apps/desktop/src-tauri/` and `apps/desktop-gpui/` | Tauri shell still opens the web UI. GPUI app (OD-26, OD-28) has Chat, Dev, and Cowork tabs, attaches to the engine, and leaves it running on close. The terminal client stays `apps/cli-rs`. Dev has a separate user PTY. No tray or single-instance on the GPUI app yet |
+| CLI | `apps/cli/src/` and `apps/cli-rs/` | Node REPL kept for existing tests. Rust TUI/headless client (`infaix`) attaches over HTTP+SSE. TUI is navy: header, transcript, message composer, status line. `infaix acp` speaks Agent Client Protocol on stdio and drives the engine. OD-24, OD-28 |
+| Web app | `apps/engine/public/` | IDE workbench: activity rail, files/sessions/changes/tools, editor with before/after, agent chat. Token strip for today, this week, and this month from `GET /v1/usage/summary`. Themes: Hermes, Studio, Ocean, Sky, Tree, City, Cyberpunk, Gaming. Folder Open/Browse, `@` mentions, paste-key cards including OpenCode Go. Design data: `DESIGN.md` |
+| Desktop | `apps/desktop/src-tauri/` and `apps/desktop-gpui/` | Tauri shell still opens the web UI. GPUI app (OD-26, OD-28) has Chat (sessions, conversation, activity), Dev (files, code, agent, separate terminal), and Cowork (team, board). Navy chrome. Commands strip. Attaches to the engine and leaves it running on close. The terminal client stays `apps/cli-rs`. No tray or single-instance on the GPUI app yet |
 | Tests | `tests/*.test.ts` | `node:test`; `tests/e2e-harness.test.ts` runs real engine+gate+worker processes |
 
 Feature status by ticket: `docs/ai/TASKS.md` (the "Pulled forward" table lists every HF ticket with what exists and what doesn't). HF spec: `docs/HARNESS_FEATURES.md`.

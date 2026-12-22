@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
 import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
@@ -81,16 +82,25 @@ describe("e2e harness", { timeout: 120_000 }, () => {
   let sessionId = "";
   let projectId = "";
 
-  it("runs a write through the tool host and records a checkpoint", async () => {
+  it("runs an edit through the tool host and records a checkpoint", async () => {
     const session = (await api("POST", "/v1/sessions", { projectRoot: repo })).body;
     sessionId = session.id;
     projectId = session.projectId;
-    const events = await send(sessionId, `tool write ${JSON.stringify({ path: "a.txt", content: "changed\n" })}`);
+    const events = await send(sessionId, `tool edit ${JSON.stringify({ path: "a.txt", oldString: "original", newString: "changed" })}`);
     assert.equal(fs.readFileSync(path.join(repo, "a.txt"), "utf8"), "changed\n");
     assert.ok(events.some((e) => e.type === "checkpoint.file"), "checkpoint.file event missing");
     const cps = (await api("GET", `/v1/sessions/${sessionId}/checkpoints`)).body;
     assert.equal(cps.length, 1);
     assert.equal(cps[0].files, 1);
+    const changes = (await api("GET", `/v1/sessions/${sessionId}/changes`)).body;
+    assert.equal(changes.files.length, 1);
+    assert.equal(changes.files[0].path, "a.txt");
+    assert.equal(changes.files[0].before, "original\n");
+    assert.equal(changes.files[0].after, "changed\n");
+    const usage = (await api("GET", "/v1/usage/summary")).body;
+    assert.ok(usage.today.requests >= 1);
+    assert.ok(usage.today.tokens >= 1);
+    assert.equal(typeof usage.today.costUsd, "number");
   });
 
   it("multi_edit and todo_write work end to end", async () => {
@@ -171,12 +181,43 @@ describe("e2e harness", { timeout: 120_000 }, () => {
     const sessions = (await api("GET", `/v1/sessions?projectId=${projectId}`)).body;
     const child = sessions.find((s: any) => s.title === "subagent: scout");
     assert.ok(child);
+    const gateDb = new DatabaseSync(path.join(home, "gate.db"), { readOnly: true });
+    const link = gateDb.prepare("SELECT root_id FROM session_roots WHERE session_id = ?").get(child.id) as { root_id: string } | undefined;
+    gateDb.close();
+    assert.equal(link?.root_id, sessionId, "the gate must know whose cap the subagent spends");
     // The parent's trusted PreToolUse hook (blocks read) also guards the subagent.
     const childEvents = (await api("GET", `/v1/sessions/${child.id}/transcript`)).body.events;
     const childRead = childEvents.find((e: any) => e.type === "tool.finished" && e.payload.name === "read");
     assert.ok(childRead, JSON.stringify(childEvents.map((e: any) => e.type)));
     assert.equal(childRead.payload.ok, false);
     assert.match(childRead.payload.output, /no reads today/);
+  });
+
+  it("stopping a run stops its subagent too, and the session can be used again", async () => {
+    const own = (await api("POST", "/v1/sessions", { projectRoot: repo })).body;
+    fs.writeFileSync(path.join(home, "agents", "runner.md"), "---\nname: runner\ndescription: Runs commands\ntools: [read, bash]\nmodel: echo/echo\n---\nYou run commands.\n");
+    // The subagent's shell command waits for an approval nobody gives.
+    const prompt = `tool bash ${JSON.stringify({ command: "echo hi" })}`;
+    const sent = await api("POST", `/v1/sessions/${own.id}/messages`, { text: `tool task ${JSON.stringify({ subagent: "runner", prompt })}`, model: "echo/echo" });
+    assert.equal(sent.status, 202);
+    let child: any;
+    const waiting = await waitFor(async () => {
+      const list = (await api("GET", `/v1/sessions?projectId=${own.projectId}`)).body.filter((s: any) => s.title === "subagent: runner");
+      for (const s of list) {
+        const events = (await api("GET", `/v1/sessions/${s.id}/transcript`)).body.events;
+        if (events.some((e: any) => e.type === "approval.requested") && !events.some((e: any) => e.type === "agent.settled")) child = s;
+      }
+      return Boolean(child);
+    }, 20_000, 100);
+    assert.ok(waiting, "subagent never asked for approval");
+    await api("POST", `/v1/sessions/${own.id}/abort`);
+    for (const id of [own.id, child.id]) {
+      const settled = (await settle(id, 0)).filter((e: any) => e.type === "agent.settled");
+      assert.equal(settled.length, 1);
+      assert.equal(settled[0].payload.aborted, true);
+    }
+    const again = await send(own.id, "héllo wörld ✓");
+    assert.ok(again.some((e: any) => e.type === "message.assistant.final" && e.payload.content.includes("héllo wörld ✓")));
   });
 
   it("custom command: $ARGUMENTS, @file and a user-level !`cmd` expand into a turn", async () => {
@@ -318,5 +359,31 @@ describe("e2e harness", { timeout: 120_000 }, () => {
   it("plan mode denies new write tools", async () => {
     const events = await send(sessionId, `tool multi_edit ${JSON.stringify({ path: "a.txt", edits: [{ old_string: "x", new_string: "y" }] })}`, "plan");
     assert.ok(events.some((e) => e.type === "tool.denied"));
+  });
+
+  it("two concurrent sends to one session: one runs, the other gets 409", async () => {
+    const created = await api("POST", "/v1/sessions", { projectRoot: repo, title: "race" });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const id = created.body.id;
+    const [a, b] = await Promise.all([
+      api("POST", `/v1/sessions/${id}/messages`, { text: "first", mode: "accept-edits", model: "echo/echo" }),
+      api("POST", `/v1/sessions/${id}/messages`, { text: "second", mode: "accept-edits", model: "echo/echo" }),
+    ]);
+    assert.deepEqual([a.status, b.status].sort(), [202, 409]);
+    const events = await settle(id, 0);
+    assert.equal(events.filter((e: any) => e.type === "message.user").length, 1);
+  });
+
+  it("refuses project and session roots that are not folders", async () => {
+    const missing = path.join(repo, "does-not-exist");
+    const project = await api("POST", "/v1/projects", { rootPath: missing });
+    assert.equal(project.status, 400, JSON.stringify(project.body));
+    const session = await api("POST", "/v1/sessions", { projectRoot: missing });
+    assert.equal(session.status, 400, JSON.stringify(session.body));
+  });
+
+  it("approval decisions must be booleans", async () => {
+    const res = await api("POST", "/v1/approvals/nope/decide", { approved: "false" });
+    assert.equal(res.status, 400, JSON.stringify(res.body));
   });
 });

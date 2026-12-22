@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveWithin } from "#security";
 import { writeFileAtomic } from "#platform";
+import { replaceExact } from "../edit-text.ts";
 import type { ToolResult, ToolSpec } from "../types.ts";
 
 export const spec: ToolSpec = {
@@ -58,23 +59,13 @@ export function run(args: Record<string, unknown>, ctx: { projectRoot: string })
       const newString = typeof edit.new_string === "string" ? edit.new_string : "";
       const replaceAll = edit.replace_all === true;
 
-      if (!oldString) {
-        return { ok: false, output: `edit ${i}: oldString is required` };
-      }
-
-      const count = text.split(oldString).length - 1;
-      if (count === 0) {
-        return { ok: false, output: `edit ${i}: oldString not found` };
-      }
-      if (count > 1 && !replaceAll) {
-        return { ok: false, output: `edit ${i}: oldString occurs ${count} times; pass replace_all` };
-      }
-
-      text = text.split(oldString).join(newString);
+      const result = replaceExact(text, oldString, newString, replaceAll, "replace_all");
+      if (result.error !== undefined) return { ok: false, output: `edit ${i}: ${result.error}` };
+      text = result.text;
     }
 
     // All edits succeeded; write atomically
-    writeFileAtomic(file, text);
+    writeFileAtomic(file, text, { mode: stat.mode & 0o777 });
 
     const relativePath = path.relative(ctx.projectRoot, file).split(path.sep).join("/");
     return { ok: true, output: `edited ${relativePath} (${args.edits.length} edit${args.edits.length === 1 ? "" : "s"})` };

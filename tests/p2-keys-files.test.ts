@@ -14,6 +14,7 @@ import {
   writeProviderKeyToFile,
 } from "../packages/platform/src/keysfile.ts";
 import { resolveProviderKey } from "../apps/gate/src/credentials.ts";
+import { addProvider, deleteProvider, openGateDb } from "../apps/gate/src/registry.ts";
 import { listProjectFiles, readProjectFile } from "../apps/engine/src/files.ts";
 
 const ENGINE = fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url));
@@ -99,6 +100,26 @@ describe("keys folder and project files", { timeout: 60_000 }, () => {
     assert.equal(keys.body.file, path.join(home, "keys", "api-keys.env"));
     assert.equal(keys.body.configured.nvidia, true);
     assert.equal(keys.text.includes(FAKE_KEY), false);
+  });
+
+  it("deleting the last provider of a kind clears its keys-file line, not before", () => {
+    writeProviderKeyToFile("nvidia", FAKE_KEY);
+    writeProviderKeyToFile("openrouter", "or-test-not-a-real-key");
+    const db = openGateDb(path.join(home, "delete-test.sqlite"));
+    try {
+      const first = addProvider(db, { kind: "nvidia", baseUrl: "https://example.invalid/v1" });
+      const second = addProvider(db, { kind: "nvidia", baseUrl: "https://example.invalid/v1" });
+      deleteProvider(db, first.id);
+      assert.equal(resolveProviderKey("nvidia", null).value, FAKE_KEY, "another nvidia provider still uses the line");
+      deleteProvider(db, second.id);
+      assert.equal(resolveProviderKey("nvidia", null).value, undefined);
+      const text = fs.readFileSync(keysFilePath(), "utf8");
+      assert.equal(text.includes(FAKE_KEY), false);
+      assert.match(text, /^NVIDIA_API_KEY=$/m);
+      assert.equal(parseKeysFile(text).OPENROUTER_API_KEY, "or-test-not-a-real-key");
+    } finally {
+      db.close();
+    }
   });
 
   it("lists and reads files inside the project and rejects escapes", async () => {

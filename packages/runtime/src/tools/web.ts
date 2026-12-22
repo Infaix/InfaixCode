@@ -152,15 +152,39 @@ async function checkUrl(urlObj: URL, lookupFn: (host: string) => Promise<string[
 }
 
 export interface WebFetchDeps {
+  /** Stops the request when the run is stopped. */
+  signal?: AbortSignal;
   fetch?: typeof fetch;
   lookup?: (host: string) => Promise<string[]>;
   timeoutMs?: number;
 }
 
+async function readCapped(response: Response, maxBytes: number, signal: AbortSignal): Promise<{ bytes: Uint8Array; truncated: boolean }> {
+  const reader = response.body?.getReader();
+  if (!reader) return { bytes: new Uint8Array(), truncated: false };
+  const stop = () => void reader.cancel().catch(() => undefined);
+  signal.addEventListener("abort", stop, { once: true });
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (size <= maxBytes) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) throw signal.reason;
+      if (done) break;
+      chunks.push(value);
+      size += value.length;
+    }
+  } finally {
+    signal.removeEventListener("abort", stop);
+    stop();
+  }
+  return { bytes: Buffer.concat(chunks).subarray(0, maxBytes), truncated: size > maxBytes };
+}
+
 export async function webFetch(args: { url: string; maxBytes?: number }, deps?: WebFetchDeps): Promise<ToolResult> {
   try {
     const url = args.url;
-    const maxBytes = args.maxBytes ?? 1_000_000;
+    const maxBytes = Math.min(Math.max(Math.floor(args.maxBytes ?? 1_000_000), 1), 5_000_000);
     const timeoutMs = deps?.timeoutMs ?? 15_000;
     const fetchFn = deps?.fetch ?? (pinnedFetch as unknown as typeof fetch);
     const lookupFn = deps?.lookup ?? defaultLookup;
@@ -178,17 +202,20 @@ export async function webFetch(args: { url: string; maxBytes?: number }, deps?: 
 
     // Fetch with timeout and redirect handling
     const controller = new AbortController();
-    const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
+    const timeoutHandle = setTimeout(() => controller.abort(new Error(`timed out after ${timeoutMs} ms`)), timeoutMs);
+    const signal = deps?.signal ? AbortSignal.any([controller.signal, deps.signal]) : controller.signal;
 
     let currentUrl = url;
     let redirectCount = 0;
     const maxRedirects = 5;
     let response: Response;
+    let bytes: Uint8Array;
+    let truncated: boolean;
 
     try {
       while (redirectCount <= maxRedirects) {
         response = await fetchFn(currentUrl, {
-          signal: controller.signal,
+          signal,
           redirect: "manual",
           headers: {
             "User-Agent": "InfaixCode/1.0 (+https://infaix.com)",
@@ -217,28 +244,16 @@ export async function webFetch(args: { url: string; maxBytes?: number }, deps?: 
 
         break;
       }
+      if (!response!.ok) return { ok: false, output: `HTTP ${response!.status}: ${response!.statusText}` };
+      // Read inside the time limit and stop at the size limit: a server can send forever.
+      ({ bytes, truncated } = await readCapped(response!, maxBytes, signal));
     } finally {
       clearTimeout(timeoutHandle);
     }
 
-    // Check response
-    if (!response.ok) {
-      return { ok: false, output: `HTTP ${response.status}: ${response.statusText}` };
-    }
-
-    // Read body
     const contentType = response.headers.get("content-type") || "";
     let content = "";
-    let truncated = false;
-
-    const buffer = await response.arrayBuffer();
-    const bytes = new Uint8Array(buffer);
-
-    if (bytes.length > maxBytes) {
-      truncated = true;
-    }
-
-    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes.slice(0, maxBytes));
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
 
     // Convert based on content type
     if (contentType.includes("text/html")) {

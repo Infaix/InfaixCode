@@ -1,6 +1,6 @@
 # STATE — read first, update last
 
-Last updated: 2026-12-21 · by: Grok (OpenCode Go keys, Hermes navy UI)
+Last updated: 2026-12-21 · by: Grok (web IDE, token tracker, themes)
 
 ## Snapshot
 
@@ -8,7 +8,7 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 - Architecture v2: complete, 8 docs, agreed by Cedric (formal "Accepted" marking pending OD-01).
 - Plan: `docs/ai/PHASES.md` (every step to "harness ready"), `docs/HARNESS_FEATURES.md` (HF-01…16), `docs/CLIENTS_SPEC.md`.
-- Code: engine, gate, worker, Node CLI, Rust CLI/TUI, web app, Tauri desktop shell, and a Rust GPUI desktop (`apps/desktop-gpui`) with Chat, Dev, and Cowork. The terminal client stays `apps/cli-rs`, including `infaix acp`. Built: P1-01…P1-15 (reduced form, see OD-17…OD-22), P2-01, P2-03, P2-07, P2-08…P2-11, P3-09, P3-10, NA-01…NA-06 and NA-09 in reduced form (`review`). `npm test` → 494 pass, 0 fail (Windows 11, Node 24.19.0). OpenCode Go is a paste-key provider (`OPENCODE_API_KEY`). The web app and GPUI chrome use the Hermes navy portal palette.
+- Code: engine, gate, worker, Node CLI, Rust CLI/TUI, web app, Tauri desktop shell, and a Rust GPUI desktop (`apps/desktop-gpui`) with Chat, Dev, and Cowork. The terminal client stays `apps/cli-rs`, including `infaix acp`. Built: P1-01…P1-15 (reduced form, see OD-17…OD-22), P2-01, P2-03, P2-07, P2-08…P2-11, P3-09, P3-10, NA-01…NA-06 and NA-09 in reduced form (`review`). `npm test` → 497 pass, 0 fail (Windows 11, Node 24.19.0). OpenCode Go is a paste-key provider (`OPENCODE_API_KEY`). The web app is an IDE workbench with a token tracker and eight theme skins. The Rust TUI and GPUI desktop still use the Hermes navy portal palette.
 - Plan deviations (open, Cedric decides): OD-17 built before Phase 0 exit · OD-18 no pnpm/tsconfig/typecheck/lint/depcruise/CI, zero deps · OD-19 own agent loop instead of Pi SDK · OD-20 no Zod · OD-21 no sandbox, bypass disabled · OD-22 provider keys in a 0600 file, not the keyring · OD-23 ADR-018 (Experiential Labs) is stale — they now have a public API · OD-24 clients in Rust, engine/gate/worker stay Node · OD-25 human-editable keys file in `%USERPROFILE%\InfaixCode`.
 - Spikes: Wave A on Windows — P0-06 review, P0-14 done, P0-16 partial, P0-08 partial. Not run: P0-01, P0-07, Waves B–D, cross-OS.
 - Git: `main` has docs, spikes and the P1-01…P1-10 slice (`0f0f69e`). Branch **`P1-11-P3-10-harness-features`** has the HF build and two security fixes on top of `main` (`git log --oneline main..P1-11-P3-10-harness-features`), **not merged**. Remote `origin` is `https://github.com/Infaix/InfaixCode.git`.
@@ -39,6 +39,71 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 - Windows process-tree cleanup mechanism undecided (OD-11); code uses `taskkill /T /F`.
 
 ## Session log (newest first, append only)
+
+### 2026-12-22 — subagent spend counts to the parent's session cap (Claude)
+
+- On Cedric's call. `POST /admin/routes` takes `parentSessionId`; the gate keeps the link in `session_roots` and `checkBudget` sums a session with all its subagents, spent and pending, for `maxUsdPerSession`. The $0.50 slice per subagent and the daily cap still apply. Subagents run before this change are not linked.
+- A haiku review of this and of the grant fix found two gaps, both fixed: the daily cap missed requests still running across midnight UTC, and a crashed gate's unfinished requests blocked spending for up to an hour. They are now booked at their estimate when the gate starts (`settleUnfinished`). These two fixes have tests but no separate review.
+- Tests: `tests/gate-route-budget.test.ts`, and the task test in `tests/e2e-harness.test.ts`.
+
+### 2026-12-22 — live replies and per-model context size (Claude)
+
+- **Live replies**: the gate streams from the provider (`apps/gate/src/stream.ts`), forwards visible text at once, and sends tool calls, finish reason and cost at the end. It asks for `stream_options.include_usage` and drops that option if the provider refuses it. A reply that breaks off after it started is never retried and is counted at the reserved cost; the agent stores the shown part as `message.assistant.final` with `partial: true`.
+- **Context size**: `models.context_tokens` (gate DB, added automatically) is filled at model sync from the provider's list. DeepSeek and OpenAI list no sizes, so theirs come from the synced OpenRouter list; DeepSeek falls back to 128k. `POST /admin/routes` returns `contextTokens`; the engine caps it at 200k (`MAX_CONTEXT_TOKENS` in server.ts) because every step resends the conversation. Unknown stays 32k. Existing model rows have no size until the next model sync. `/v1/models` shows `contextTokens`.
+- Ollama stays at 32k: its list does not say what window the server really uses.
+- Clients: the Rust CLI and desktop no longer let a second answer replace the first; ACP sends each answer once.
+- Run totals now report `estimated` correctly (they always said true).
+- A second haiku review covered this and the earlier unreviewed fixes. From it: running requests now count against their spend grant (`reservations.grant_id`), and cost estimates include the tool descriptions. That small fix itself has tests but no separate review.
+- Left open: a stopped or broken-off reply is counted by the gate (and in the app's daily total), but not in the per-session or subagent cost the engine keeps.
+- Tests: `tests/p2-gate-streaming.test.ts`, `tests/gate-route-budget.test.ts`. Not tried on a real provider.
+
+### 2026-12-22 — agent harness review and refactor (Claude)
+
+- Reviewed `packages/runtime`, worker, supervisor and the gate's chat path against DeepSeek Harness (MIT, read from GitHub; the local `deepseek-harness/` folder is empty) and Hermes (MIT, `hermes-agent/`). Patterns were reimplemented, no code copied.
+- **Runtime split**: `loop.ts` (AgentRun), `gate-client.ts`, `tool-args.ts`, `guardrails.ts`, `output.ts`, `edit-text.ts`, `prompt.ts`.
+- **Loop**: cut-off tool calls never run; cut-off answers continue (3 max, output limit 4k doubling to 16k); provider errors and double empty replies fail the run; unique call ids; repeated identical calls warned at 3 and refused after 5 (bash only warned); final answer at the step limit; old tool output pruned before a paid summary; one retry on context overflow; failed summary no longer ends the run; up to 3 neighbouring `task` calls in parallel.
+- **Tools**: arguments checked against the schema before hooks and approval; glob confined to the workspace; CRLF-safe edits; read before overwrite, and refusal if the file changed since; bash keeps head and tail; read says how to continue; web_fetch size and time limits cover the body.
+- **Security**: writes through broken links refused; edits under `.infaix/` and `.git/` always ask, also in accept-edits and with an allow list; subagents limited to the parent's tools.
+- **Engine and gate**: stopping a run stops its subagents; a write to an ended worker no longer crashes the engine; the gate forwards `finish_reason`, cancels the provider request when the client leaves and counts the reserved cost; daily cap counts pending requests of all sessions; route tokens expire after 24 h.
+- New events: `context.pruned`, `context.compact_failed`. Clients may ignore them.
+- Tests: `tests/p2-harness-loop.test.ts`, plus cases in e2e-harness and gate-route-budget. One haiku security review ran; its findings are fixed except the design point below. The fixes made after it (paths.ts, policy.ts, ledger.ts, registry.ts, web.ts, harness.ts) still need a different-session review (AGENTS.md rule 7).
+- Open: repo trust is by path, not by content; not tried on a real model.
+
+### 2026-12-21 — mission loop, skills, voice, settings, brand redesign (Claude)
+
+- **Cowork mission loop** (`apps/engine/src/missions.ts`, routes `/v1/missions`): a goal keeps running agent turns until a check command passes (trusted projects only, trimmed env), the agent ends its reply with `MISSION COMPLETE`, the same result repeats 3 rounds (stuck), or rounds run out (cap 50). Failed turns retry 3 times then pause; Stop aborts the running turn; a turn over 30 min pauses; missions persist in `missions.json` and resume on engine start. Patterns from MausBot (lease/retry), open-cowork (loop guard), DS-Bot (retry time on the record). Not the orchestrator state machine.
+- **Skills**: Infaix/Skills (MIT) vendored at `apps/engine/skills` (SKILL.md, LICENSE, NOTICE only, 84 skills; scripts and quarantine left out). `/v1/skills`; a turn takes up to 4 pinned skill ids. User skills in `~/.infaix/skills`, project skills only when trusted, symlinks skipped.
+- **Gate (DeepSeek, from DS-Bot)**: a DeepSeek key is only sent to `https://api.deepseek.com`; `reasoning_content` dropped from history; retry only 429 and pre-send network errors (5xx may already be billed); `cacheReadTokens` reported. Needs a different-session security review (AGENTS.md); one haiku review ran and its findings are fixed.
+- **Desktop (GPUI)**: Infaix brand palette and fonts (Space Grotesk, Inter, OFL, bundled); accessible controls (AccessKit roles and names, Tab focus, Enter/Space click); voice input (Windows SAPI offline dictation, Ctrl+Space; Handy's transcribe-cpp is the upgrade, needs cmake + LLVM); skills sheet; Cowork loop panel; Dev with changes review diff, breadcrumb, folder navigation, Ctrl+P project search, open file sent as context; Profile and Settings page saved to `~/.infaix/desktop.json`.
+- **CLI**: brand palette; `/skills`, `/skill`, `/loop`, `/missions`, `/stop`; a first prompt that is a slash command runs as one.
+- Checks: `npm test` 511/511; desktop `cargo test` 14/14, CLI 11/11; both build with no warnings. Click-through done in the background on a separate test home (INFAIX_HOME, gate port 4419). Not checked: typing into fields from automation, high-DPI, IME.
+- Open: OD-27 still undecided; the browser UI keeps Hermes; the original engine (pid 23424, started 4:14 PM) was not restarted, so it serves the old routes until restarted.
+
+### 2026-12-21 — engine and gate hardening (Claude)
+- Did: per-session start reservation (concurrent sends: one 202, one 409); route tokens revoked on every path where no run starts, turns and compaction (startWithRoute); new project and session roots must be real folders; gate validation moved to apps/gate/src/validate.ts (grants: routes, finite maxUsd, parseable expiry stored as ISO; provider kind regex on POST and PUT key; Object.hasOwn for base URLs; provider row inserted before its key is stored and removed if storing fails).
+- Evidence: tests/p2-gate-validate.test.ts (3) and 3 new e2e-harness cases; npm test 503/503. Separate haiku security review: findings applied except the two below.
+- Then, on Cedric's call: grants capped at 30 days and $50 (validate.ts MAX_GRANT_DAYS, MAX_GRANT_USD; past expiry refused). Deleting the last provider of a kind empties its keys-file lines (keysfile.ts clearProviderKeyInFile from registry.ts deleteProvider). Review follow-ups applied: providerEnvNames uses Object.hasOwn ("constructor" no longer resolves to Object), and kind names may not start, end, or double a dash, so INFAIX_<KIND>_KEY names never collide. npm test 504/504.
+- Still open: env variables (e.g. NVIDIA_API_KEY) still resolve after a delete, by design; keys-file writes are an unlocked read-modify-write across processes (low risk).
+
+### 2026-12-21 — review swarm, fixes, and native UI redesign (Claude)
+- Did: three haiku reviewers (desktop-gpui, cli-rs, uncommitted engine/gate/store diff) plus a haiku re-review of the gate fix. Fixed: gate forwarded an unclamped max_tokens, NaN max_tokens skipped the budget check, max_completion_tokens and n still raised output (gate main.ts forwardBody); engine treated "false" as approval (now 400 unless boolean); providerId encoded on models/sync. CLI: multi-byte cursor panic, engine errors closed the TUI, Esc in the picker quit, Ctrl+C in the key prompt, ACP parse error killed the adapter, headless accept-edits never answered approvals, raw mode before the guard. Desktop: Windows file list (backslash), message lost on failed send, HTTP on the UI thread (new worker.rs), SSE blocked the UI 8 s, terminal UTF-8 split, ANSI, prompts without newline, approvals had no controls, constant redraw.
+- Did: redesigned the GPUI app (theme.rs, motion.rs, worker.rs, main.rs) and the TUI draw on Hermes navy plus Sky, with the official Infaix logo (apps/desktop-gpui/assets/infaix-logo.png, from Infaix/infaix). Ten motions listed in DESIGN.md, Motion table; reduced motion via INFAIX_REDUCED_MOTION=1 or Ctrl+M.
+- Evidence: cargo build --release clean (no warnings) for both; cargo test: cli-rs 11/11, desktop-gpui 9/9; npm test 493 pass + 4 Rust CLI tests cancelled by the 180 s cargo build timeout, rerun alone 4/4 pass. Desktop launched, engine ready, Chat tab and carousel checked by screenshot. TUI launched in a terminal tab.
+- Not done: click-through of Dev, Cowork, drag, swipe, wipe in the desktop (GPUI exposes no accessibility, and the window was minimized mid-check). ACP still sends echo/echo (left: changing it risks paid calls in tests). OD-27 still undecided. Nothing committed.
+
+### 2026-12-21 — Web IDE, token tracker, and theme skins (Grok)
+- Did: added gate `GET /admin/usage/summary` and engine `GET /v1/usage/summary` with today, this week (Monday start), this month, and all-time tokens and cost from the usage table. Added `GET /v1/sessions/{id}/changes` from the first checkpoint snapshot against the file on disk. Rebuilt the web/Tauri workbench as an IDE: activity rail, files/sessions/changes/tools, editor, before/after, agent chat, token strip, sliding side panels, and themes Hermes, Studio, Ocean, Sky, Tree, City, Cyberpunk, Gaming. Hermes desktop `src` is still missing, so the navy tokens were reimplemented from DESIGN.md. DeepSeek harness checkout has notes, not a UI tree.
+- Files: `apps/gate/src/{registry,main}.ts`, `apps/engine/src/{server,harness}.ts`, `packages/store/src/checkpoints.ts`, `apps/engine/public/{index.html,app.js,style.css}`, `tests/{p2-usage-summary,p2-session-changes,e2e-harness}.test.ts`, `DESIGN.md`, `README.md`, `docs/ai/{STATE,HANDOFF}.md`.
+- Evidence: `npm test` → 497 pass, 0 fail. Isolated engine on port 45222: token strip showed 72 then 108 echo tokens at $0.0000. Changes showed `hello.txt` before `original line` and after `changed line`. Sky and Ocean themes applied. Hide side and Hide chat collapsed the panes. Send produced the echo reply. Isolated engine killed. Default `~/.infaix` `/health` stayed 200.
+- Not done: this is not a full VS Code or Void clone. The editor is a read-only preview. GPUI and the TUI were not given the new themes. No commit.
+- Next: Cedric opens the web app or Tauri shell and picks a theme. Then FU-01, or bind Ctrl+K.
+
+### 2026-12-21 — Rust CLI and GPUI UI redesign (Grok)
+- Did: restyled the Rust TUI and the GPUI desktop to the Hermes navy tokens in `DESIGN.md`. TUI: navy ground, transcript panel, message composer, labelled status line, empty-state copy. GPUI: Chat is sessions, conversation, and activity. Dev is files, code, agent, and a separate terminal. Cowork is the team list and the board. Commands opens a strip of real actions. Empty states are written for each pane. Composer placeholder is "Ask about this folder".
+- Files: `apps/cli-rs/src/tui.rs`, `apps/cli-rs/README.md`, `apps/desktop-gpui/src/{main,input,term}.rs`, `apps/desktop-gpui/README.md`, `DESIGN.md`, `docs/ai/{STATE,TASKS,HANDOFF}.md`.
+- Evidence: `cargo test --manifest-path apps/cli-rs/Cargo.toml --offline` → 11 pass. `cargo build --manifest-path apps/cli-rs/Cargo.toml --offline` wrote `infaix.exe`. GPUI `cargo build` wrote `infaix-desktop.exe` (cargo then hung after the link, same as the earlier Windows rebuild). Isolated GPUI on port 62353: Chat empty states, Commands strip, Dev files `hello.txt` opened, Send produced the echo reply, Cowork board empty state. Headless `infaix -p` echo turn succeeded. TUI launched in a console: header, transcript, composer, status line. `npm test` → 494 pass, 0 fail. Isolated engine killed. Default `~/.infaix` `/health` stayed 200.
+- Not done: GPUI Dev terminal accepted a command and cleared the field, but no command output appeared after a `cmd.exe` 0xc0000142 dialog at launch. Classic console TUI does not show the navy RGB palette. Ctrl+K is still unbound. Tray, single-instance, hunk review, tree-sitter, alacritty grid, gix, LSP, real missions, boxes. Not committed.
+- Next: Cedric opens `infaix` in Windows Terminal and `infaix-desktop.exe` against an isolated home if he wants to look at the navy TUI colours. Then FU-01, or bind Ctrl+K.
 
 ### 2026-12-21 — OpenCode Go keys and Hermes navy UI (Grok)
 - Did: added OpenCode Go as a featured gate provider. Key name `OPENCODE_API_KEY`. Models from `https://opencode.ai/inference/go/v1/models`. Chat at `https://opencode.ai/inference/go/openai/v1/chat/completions` with `User-Agent: InfaixCode/0.1` and `x-opencode-session`. Prices converted from USD per 1M tokens to USD per token. Chat models only. Existing keys files gain a blank `OPENCODE_API_KEY=` line and keep current values. Restyled the web app and GPUI chrome to the Hermes desktop portal navy (`#07071a`) and brand blue (`#0000f2`), reimplemented from the published Hermes tokens, not copied as their stylesheet.
