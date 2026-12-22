@@ -3,6 +3,7 @@
 use crate::discovery::ensure_engine;
 use crate::http::{Client, json_str};
 use crate::sse::spawn_sse;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -22,16 +23,29 @@ pub enum Cmd {
     Trust { session: Option<String>, root: String, trusted: bool },
     OpenKeys,
     TrustState { root: String },
-    Transcript { session: String },
+    /// `ahead`: fetched before it was asked for, only kept.
+    Transcript { session: String, ahead: bool },
     Models,
     Usage,
     Decide { id: String, approved: bool },
+    Stop { session: String },
+    /// Runs one of the engine's commands, such as /ecc:plan.
+    Command { session: Option<String>, root: String, name: String, args: String },
+    Commands { root: String },
+    /// Reads the engine settings, or changes the built-in ECC switch when given.
+    EngineSettings { ecc: Option<bool> },
+    Image { root: String, path: String },
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ModelRow {
     pub route: String,
     pub label: String,
     pub free: bool,
+    pub context: Option<u64>,
+    /// USD per token.
+    pub price_in: Option<f64>,
+    pub price_out: Option<f64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -78,9 +92,19 @@ pub enum Msg {
     Files { dir: String, rows: Vec<(String, String, bool)> },
     Mentions { query: String, paths: Vec<String> },
     File { path: String, text: String },
-    Sent { session: String },
-    SendFailed { err: String },
-    Transcript { session: String, events: Vec<Value> },
+    /// The session exists and the message is about to be posted, so its first events can be shown.
+    SessionReady { session: String },
+    Sent,
+    SendFailed { session: Option<String>, err: String },
+    Stopped { session: String, was_running: bool },
+    StopFailed(String),
+    /// A list did not load. The view shows the reason with a way to try again.
+    LoadFailed { what: &'static str, err: String },
+    Transcript { session: String, events: Vec<Value>, ahead: bool },
+    Commands(Vec<(String, String)>),
+    EngineSettings { ecc: bool },
+    Image(crate::image_view::Picture),
+    Nothing,
     Models(Vec<ModelRow>),
     Usage { today: Spend },
     Decided { approved: bool },
@@ -119,7 +143,7 @@ pub fn start() -> (Sender<Cmd>, Receiver<Msg>) {
         });
         let client = Client::new(discovery);
         while let Ok(cmd) = cmd_rx.recv() {
-            let msg = run(&client, cmd);
+            let msg = run(&client, cmd, &msg_tx);
             if msg_tx.send(msg).is_err() {
                 return;
             }
@@ -128,7 +152,8 @@ pub fn start() -> (Sender<Cmd>, Receiver<Msg>) {
     (cmd_tx, msg_rx)
 }
 
-fn run(client: &Client, cmd: Cmd) -> Msg {
+fn run(client: &Client, cmd: Cmd, early: &Sender<Msg>) -> Msg {
+    let failed = |what: &'static str, err: String| Msg::LoadFailed { what, err: format!("Could not load the {what}: {err}") };
     match cmd {
         Cmd::Sessions => match client.get("/v1/sessions") {
             Ok(Value::Array(rows)) => Msg::Sessions(
@@ -137,7 +162,7 @@ fn run(client: &Client, cmd: Cmd) -> Msg {
                     .collect(),
             ),
             Ok(_) => Msg::Sessions(Vec::new()),
-            Err(err) => Msg::Error(format!("Sessions did not load: {err}")),
+            Err(err) => failed("sessions", err),
         },
         Cmd::Files { root, dir } => match client.get(&format!("/v1/files?root={}&path={}", encode(&root), encode(&dir))) {
             Ok(body) => Msg::Files {
@@ -152,7 +177,7 @@ fn run(client: &Client, cmd: Cmd) -> Msg {
                     .unwrap_or_default(),
                 dir,
             },
-            Err(err) => Msg::Error(format!("Files did not load: {err}")),
+            Err(err) => failed("files", err),
         },
         Cmd::Mentions { root, query } => match client.get(&format!("/v1/mentions?root={}&q={}", encode(&root), encode(&query))) {
             Ok(body) => Msg::Mentions {
@@ -180,13 +205,15 @@ fn run(client: &Client, cmd: Cmd) -> Msg {
             }
         }
         Cmd::Send { session, root, text, model, skills } => {
-            let session = match ensure_session(client, session, &root) {
+            let title: String = text.lines().next().unwrap_or("").chars().take(60).collect();
+            let session = match open_session(client, session, &root, &title) {
                 Ok(id) => id,
-                Err(err) => return Msg::SendFailed { err },
+                Err(err) => return Msg::SendFailed { session: None, err },
             };
-            match client.post(&format!("/v1/sessions/{session}/messages"), json!({ "text": text, "model": model, "skills": skills })) {
-                Ok(_) => Msg::Sent { session },
-                Err(err) => Msg::SendFailed { err },
+            let _ = early.send(Msg::SessionReady { session: session.clone() });
+            match client.post_once(&format!("/v1/sessions/{session}/messages"), json!({ "text": text, "model": model, "skills": skills })) {
+                Ok(_) => Msg::Sent,
+                Err(err) => Msg::SendFailed { session: Some(session), err },
             }
         }
         Cmd::Skills { root } => match client.get(&format!("/v1/skills?root={}", encode(&root))) {
@@ -200,8 +227,8 @@ fn run(client: &Client, cmd: Cmd) -> Msg {
                     })
                     .collect(),
             ),
-            Ok(_) => Msg::Error("Skills did not load: the engine sent an unexpected reply".into()),
-            Err(err) => Msg::Error(format!("Skills did not load: {err}")),
+            Ok(_) => failed("skills", "the engine sent an unexpected reply".into()),
+            Err(err) => failed("skills", err),
         },
         Cmd::Missions => match client.get("/v1/missions") {
             Ok(Value::Array(rows)) => Msg::Missions(rows.iter().map(mission_row).collect()),
@@ -214,7 +241,7 @@ fn run(client: &Client, cmd: Cmd) -> Msg {
                 Err(err) => return Msg::Error(format!("Mission did not start: {err}")),
             };
             let body = json!({ "sessionId": session, "goal": goal, "check": check, "maxRounds": rounds, "skills": skills, "model": model });
-            match client.post("/v1/missions", body) {
+            match client.post_once("/v1/missions", body) {
                 Ok(_) => Msg::MissionStarted { session },
                 Err(err) => Msg::Error(format!("Mission did not start: {err}")),
             }
@@ -247,7 +274,7 @@ fn run(client: &Client, cmd: Cmd) -> Msg {
                     .unwrap_or_default(),
                 session,
             },
-            Err(err) => Msg::Error(format!("Changes did not load: {err}")),
+            Err(err) => failed("changes", err),
         },
         Cmd::Trust { session, root, trusted } => {
             let session = match ensure_session(client, session, &root) {
@@ -281,13 +308,57 @@ fn run(client: &Client, cmd: Cmd) -> Msg {
             Ok(_) => Msg::Done("Opened the keys folder".into()),
             Err(err) => Msg::Error(format!("Keys folder did not open: {err}")),
         },
-        Cmd::Transcript { session } => match client.get(&format!("/v1/sessions/{session}/transcript")) {
+        Cmd::Transcript { session, ahead } => match client.get(&format!("/v1/sessions/{session}/transcript")) {
             Ok(body) => Msg::Transcript {
                 events: body.get("events").and_then(Value::as_array).cloned().unwrap_or_default(),
                 session,
+                ahead,
             },
-            Err(err) => Msg::Error(format!("Session did not open: {err}")),
+            Err(_) if ahead => Msg::Nothing,
+            Err(err) => Msg::Error(format!("The session did not refresh: {err}")),
         },
+        Cmd::Commands { root } => match client.get(&format!("/v1/commands?projectRoot={}", encode(&root))) {
+            Ok(Value::Array(rows)) => Msg::Commands(
+                rows.iter()
+                    // The built-in ones are actions of the text clients. This app has its own.
+                    .filter(|row| json_str(row, "source") != "builtin")
+                    .map(|row| (json_str(row, "name"), json_str(row, "description")))
+                    .collect(),
+            ),
+            _ => Msg::Nothing,
+        },
+        Cmd::Command { session, root, name, args } => {
+            let session = match open_session(client, session, &root, format!("{name} {args}").trim()) {
+                Ok(id) => id,
+                Err(err) => return Msg::SendFailed { session: None, err },
+            };
+            let _ = early.send(Msg::SessionReady { session: session.clone() });
+            match client.post_once(&format!("/v1/sessions/{session}/command"), json!({ "name": name, "args": args })) {
+                Ok(_) => Msg::Sent,
+                Err(err) => Msg::SendFailed { session: Some(session), err },
+            }
+        }
+        Cmd::EngineSettings { ecc } => {
+            let answer = match ecc {
+                Some(on) => client.put("/v1/settings", json!({ "ecc": on })),
+                None => client.get("/v1/settings"),
+            };
+            match answer {
+                Ok(body) => Msg::EngineSettings { ecc: body.get("ecc").and_then(Value::as_bool).unwrap_or(false) },
+                Err(err) => Msg::Error(format!("The setting was not changed: {err}")),
+            }
+        }
+        Cmd::Image { root, path } => {
+            // Decoding a large picture takes a while, so it does not hold up other requests.
+            let done = early.clone();
+            thread::spawn(move || {
+                let _ = done.send(match crate::image_view::load(&root, &path) {
+                    Ok(picture) => Msg::Image(picture),
+                    Err(err) => Msg::Error(format!("{path} did not open: {err}")),
+                });
+            });
+            Msg::Nothing
+        }
         Cmd::Models => match client.get("/v1/models") {
             Ok(Value::Array(rows)) => Msg::Models(
                 rows.iter()
@@ -295,12 +366,15 @@ fn run(client: &Client, cmd: Cmd) -> Msg {
                         route: json_str(row, "route"),
                         label: json_str(row, "model"),
                         free: row.get("free").and_then(Value::as_bool).unwrap_or(false),
+                        context: row.get("contextTokens").and_then(Value::as_u64),
+                        price_in: row.get("priceIn").and_then(Value::as_f64),
+                        price_out: row.get("priceOut").and_then(Value::as_f64),
                     })
                     .filter(|row| !row.route.is_empty())
                     .collect(),
             ),
             Ok(_) => Msg::Models(Vec::new()),
-            Err(err) => Msg::Error(format!("Models did not load: {err}")),
+            Err(err) => failed("models", err),
         },
         Cmd::Usage => match client.get("/v1/usage/summary") {
             Ok(body) => {
@@ -312,6 +386,10 @@ fn run(client: &Client, cmd: Cmd) -> Msg {
             }
             Err(err) => Msg::Error(format!("Usage did not load: {err}")),
         },
+        Cmd::Stop { session } => match client.post_empty(&format!("/v1/sessions/{}/abort", encode(&session))) {
+            Ok(body) => Msg::Stopped { session, was_running: body.get("aborted").and_then(Value::as_bool).unwrap_or(false) },
+            Err(err) => Msg::StopFailed(err),
+        },
         Cmd::Decide { id, approved } => {
             match client.post(&format!("/v1/approvals/{}/decide", encode(&id)), json!({ "approved": approved })) {
                 Ok(_) => Msg::Decided { approved },
@@ -322,9 +400,13 @@ fn run(client: &Client, cmd: Cmd) -> Msg {
 }
 
 fn ensure_session(client: &Client, session: Option<String>, root: &str) -> Result<String, String> {
+    open_session(client, session, root, "Desktop session")
+}
+
+fn open_session(client: &Client, session: Option<String>, root: &str, title: &str) -> Result<String, String> {
     match session {
         Some(id) => Ok(id),
-        None => client.post("/v1/sessions", json!({ "projectRoot": root, "title": "Desktop session" })).map(|row| json_str(&row, "id")),
+        None => client.post("/v1/sessions", json!({ "projectRoot": root, "title": title })).map(|row| json_str(&row, "id")),
     }
 }
 

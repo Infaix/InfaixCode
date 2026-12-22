@@ -191,7 +191,7 @@ impl Shell {
                                     .gap(px(2.))
                                     .child(div().font_family(DISPLAY).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Mission loop"))
                                     .child(div().text_size(px(12.)).text_color(t.muted).child(
-                                        "It keeps working the goal, round after round, until the check passes. Isolation: none until boxes land (OD-27). Approvals stay on.",
+                                        "It keeps working the goal, round after round, until the check passes. It runs in your folder, not in a sandbox. Approvals stay on.",
                                     )),
                             ),
                     )
@@ -220,7 +220,7 @@ impl Shell {
                     .child(div().px(px(14.)).pt(px(12.)).pb(px(8.)).child(label(t, "Missions")))
                     .child(missions)
                     .child(div().px(px(14.)).pt(px(6.)).border_t_1().border_color(t.line).child(label(t, "Lead")))
-                    .child(self.transcript(t, true))
+                    .child(self.transcript(t, true, cx))
                     .children(self.approval_bar(t, cx)),
             )
             .into_any_element()

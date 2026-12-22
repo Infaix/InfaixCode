@@ -15,9 +15,12 @@ fn fuzzy(path: &str, query: &str) -> bool {
 
 impl Shell {
     pub(crate) fn open_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quick_open = !self.quick_open;
-        self.skills_open = false;
+        let open = !self.quick_open;
+        self.close_sheets();
+        self.quick_open = open;
+        self.pick = 0;
         if self.quick_open {
+            self.sheet_opened();
             if self.files.is_none() && matches!(self.engine, Engine::Ready) {
                 self.send_cmd(Cmd::Files { root: self.project_root.clone(), dir: String::new() });
             }
@@ -60,12 +63,21 @@ impl Shell {
         self.diff_of = Some(path);
     }
 
-    pub(crate) fn quick_first(&self, cx: &App) -> Option<(String, String)> {
-        self.quick_matches(cx).into_iter().next()
+    pub(crate) fn quick_pick(&self, cx: &App) -> Option<(String, String)> {
+        self.quick_matches(cx).into_iter().nth(self.pick)
     }
 
-    fn open_file(&mut self, path: String) {
+    pub(crate) fn quick_len(&self, cx: &App) -> usize {
+        self.quick_matches(cx).len()
+    }
+
+    pub(crate) fn open_file(&mut self, path: String) {
         self.diff_of = None;
+        self.picture = None;
+        if image_view::is_picture(&path) {
+            self.send_cmd(Cmd::Image { root: self.project_root.clone(), path });
+            return;
+        }
         self.send_cmd(Cmd::File { root: self.project_root.clone(), path });
     }
 
@@ -73,11 +85,11 @@ impl Shell {
         let rows = self.quick_matches(cx);
         let mut list = div().flex().flex_col();
         if self.files.is_none() {
-            list = list.child(div().p(px(14.)).text_color(t.muted).child("Loading files."));
+            list = list.child(div().p(px(14.)).child(self.load_state(t, "files", "Loading files.", cx)));
         } else if rows.is_empty() {
             list = list.child(div().p(px(14.)).text_color(t.muted).child("No file matches that name."));
         }
-        for (path, name) in rows {
+        for (at, (path, name)) in rows.into_iter().enumerate() {
             let open = path.clone();
             let hover = t.panel_2;
             list = list.child(
@@ -86,6 +98,7 @@ impl Shell {
                     .py(px(6.))
                     .flex()
                     .gap(px(10.))
+                    .when(at == self.pick, |el| el.bg(hover))
                     .hover(move |style| style.bg(hover))
                     .child(div().child(name))
                     .child(div().flex_1().truncate().font_family(MONO).text_size(px(12.)).text_color(t.muted).child(path))
@@ -98,30 +111,12 @@ impl Shell {
                     })),
             );
         }
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(alpha(t.bg, 0.6))
-            .flex()
-            .justify_center()
-            .pt(px(64.))
-            .child(
-                div()
+        let sheet = div()
                     .id("quick-open")
-                    .occlude()
                     .role(gpui::Role::Dialog)
                     .aria_label("Open file")
                     .w(px(560.))
                     .max_h(px(460.))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(4.))
-                    .bg(t.panel)
-                    .border_1()
-                    .border_color(t.line)
-                    .shadow_lg()
                     .child(
                         div()
                             .p(px(10.))
@@ -139,22 +134,21 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child("Searches the whole project. Enter opens the top match, Esc closes.")
+                            .child("Searches the whole project. Up and Down to move, Enter opens, Esc closes.")
                             .child(ghost(t, "quick-close", "Close").on_click(cx.listener(|this, _, window, cx| {
                                 this.quick_open = false;
                                 window.focus(&this.composer.focus_handle(cx), cx);
                                 cx.notify();
                             }))),
-                    ),
-            )
-            .into_any_element()
+                    );
+        self.backdrop(t, sheet, cx)
     }
 
     fn breadcrumb(&self, t: &Theme) -> AnyElement {
         let mut row = div().flex().items_center().gap(px(6.)).font_family(MONO).text_size(px(12.)).text_color(t.muted);
         let (path, what) = match &self.diff_of {
             Some(path) => (path.clone(), Some("review")),
-            None => (self.editor_path.clone(), None),
+            None => (self.picture.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| self.editor_path.clone()), None),
         };
         if path.is_empty() {
             return row.child("No file open. Ctrl+P finds one by name.").into_any_element();
@@ -179,7 +173,7 @@ impl Shell {
         let mut col = div().flex().flex_col();
         match (&self.session, &self.changes) {
             (None, _) => return col.child(div().px(px(14.)).text_size(px(12.)).text_color(t.muted).child("No session yet.")).into_any_element(),
-            (Some(_), None) => return col.child(div().px(px(14.)).text_size(px(12.)).text_color(t.muted).child("Loading changes.")).into_any_element(),
+            (Some(_), None) => return col.child(div().px(px(14.)).child(self.load_state(t, "changes", "Loading changes.", cx))).into_any_element(),
             (Some(_), Some(rows)) if rows.is_empty() => {
                 return col
                     .child(div().px(px(14.)).text_size(px(12.)).text_color(t.muted).child("The agent has not changed any files in this session."))
@@ -226,7 +220,19 @@ impl Shell {
     fn diff_pane(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(path) = &self.diff_of else { return div().into_any_element() };
         let Some(row) = self.changes.iter().flatten().find(|row| &row.path == path) else {
-            return div().p(px(16.)).text_color(t.muted).child("This change is no longer listed.").into_any_element();
+            return div()
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(10.))
+                .text_color(t.muted)
+                .child("This change is no longer listed.")
+                .child(ghost(t, "diff-gone", "Close review").on_click(cx.listener(|this, _, _, cx| {
+                    this.diff_of = None;
+                    cx.notify();
+                })))
+                .into_any_element();
         };
         let _ = row;
         let mut list = div().id("diff").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().font_family(MONO).text_size(px(13.));
@@ -234,6 +240,9 @@ impl Shell {
         match cached {
             None => list = list.child(div().p(px(16.)).text_color(t.muted).child("This file is too large to review here. Open it instead.")),
             Some(ops) => {
+                if ops.len() > 4000 {
+                    list = list.child(div().px(px(14.)).py(px(4.)).text_color(t.danger).child(format!("Showing the first 4000 of {} lines. Open the file to see the rest.", ops.len())));
+                }
                 for (op, line) in ops.iter().take(4000) {
                     let op = *op;
                     let (mark, color, bg) = match op {
@@ -281,7 +290,7 @@ impl Shell {
 
     pub(crate) fn dev_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let files: AnyElement = match &self.files {
-            None => div().px(px(14.)).text_color(t.muted).child("Loading files.").into_any_element(),
+            None => div().px(px(14.)).child(self.load_state(t, "files", "Loading files.", cx)).into_any_element(),
             Some(rows) => {
                 let mut list = div().flex().flex_col();
                 if !self.file_dir.is_empty() {
@@ -334,9 +343,11 @@ impl Shell {
                 list.into_any_element()
             }
         };
-        let line_count = self.editor.len_lines().min(5000);
+        let line_count = self.editor.len_lines();
         let editor: AnyElement = if self.diff_of.is_some() {
             self.diff_pane(t, cx)
+        } else if let Some(picture) = &self.picture {
+            self.picture_pane(t, picture)
         } else if self.editor_path.is_empty() {
             div()
                 .flex_1()
@@ -375,7 +386,11 @@ impl Shell {
         };
         let change_count = self.changes.as_ref().map(Vec::len).unwrap_or(0);
         let term_lines = self.terminal.snapshot();
-        let tail: Vec<String> = term_lines.iter().rev().take(9).rev().cloned().collect();
+        let tail: Vec<String> = term_lines.iter().rev().take(300).rev().cloned().collect();
+        // Follow new output unless the reader scrolled up.
+        if self.term_scroll.max_offset().y + self.term_scroll.offset().y <= px(4.) {
+            self.term_scroll.scroll_to_bottom();
+        }
         let include = self.prefs.include_open_file;
         div()
             .size_full()
@@ -417,7 +432,7 @@ impl Shell {
                                     .pt(px(16.))
                                     .pb(px(8.))
                                     .child(label(t, "Files"))
-                                    .child(ghost(t, "quick", "Ctrl+P").tooltip(tip(t, "Open a file by name")).on_click(cx.listener(|this, _, window, cx| {
+                                    .child(ghost(t, "quick", "Find file").tooltip(tip(t, "Open a file by name. Ctrl+P")).on_click(cx.listener(|this, _, window, cx| {
                                         this.open_quick(window, cx);
                                         cx.notify();
                                     }))),
@@ -448,7 +463,9 @@ impl Shell {
                                     .items_center()
                                     .gap(px(8.))
                                     .px(px(14.))
-                                    .pt(px(12.))
+                                    .py(px(10.))
+                                    .border_b_1()
+                                    .border_color(t.line)
                                     .child(div().flex_1().child(label(t, "Agent")))
                                     .child(div().text_size(px(12.)).text_color(t.muted).child("Send open file"))
                                     .child(toggle(t, "include-file", "Send the open file with each message", include).on_click(cx.listener(|this, _, _, cx| {
@@ -457,7 +474,7 @@ impl Shell {
                                         cx.notify();
                                     }))),
                             )
-                            .child(self.transcript(t, true))
+                            .child(self.transcript(t, true, cx))
                             .children(self.approval_bar(t, cx))
                             .child(self.composer_row(t, cx)),
                     ),
@@ -483,13 +500,14 @@ impl Shell {
                     )
                     .child(
                         div()
+                            .id("terminal")
                             .flex_1()
                             .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.term_scroll)
                             .px(px(14.))
                             .font_family(MONO)
                             .text_size(px(12.))
-                            .flex()
-                            .flex_col()
                             .children(tail.into_iter().map(|line| div().child(line))),
                     )
                     .child(

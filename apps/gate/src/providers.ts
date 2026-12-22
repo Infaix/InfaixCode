@@ -133,7 +133,7 @@ export function contextTokens(model: Record<string, unknown>): { contextTokens?:
 }
 
 async function getJson(url: string, headers: Record<string, string>): Promise<Record<string, unknown>> {
-  const response = await fetch(url, { headers });
+  const response = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
   if (!response.ok) {
     const text = await response.text().catch(() => "");
     const suffix = text ? `: ${text.slice(0, 400)}` : "";
@@ -143,6 +143,7 @@ async function getJson(url: string, headers: Record<string, string>): Promise<Re
 }
 
 export async function listModels(kind: string, account: AccountContext): Promise<ProviderModel[]> {
+  assertKeyOrigin(kind, account);
   const local = isLocalProvider(kind, account.baseUrl);
   if (kind === "echo") {
     return [{ model: "echo", priceIn: 0, priceOut: 0, free: true, classification: "local", local: true }];
@@ -399,6 +400,20 @@ function echoReply(body: Record<string, unknown>): Record<string, unknown> {
 
 /** The only origin a DeepSeek key is ever sent to (pattern from DS-Bot's deepseek-services). */
 export const DEEPSEEK_ORIGIN = "https://api.deepseek.com";
+
+/** Refuses to send a DeepSeek key anywhere but DeepSeek. Applies to chats and to model lists. */
+function assertKeyOrigin(kind: string, account: AccountContext): void {
+  if (kind !== "deepseek" || !account.apiKey) return;
+  let origin = "";
+  try {
+    origin = new URL(account.baseUrl).origin;
+  } catch {
+    // invalid URL falls through to the refusal
+  }
+  if (origin !== DEEPSEEK_ORIGIN) {
+    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `a DeepSeek key is only sent to ${DEEPSEEK_ORIGIN}; this provider points at '${origin || account.baseUrl}'`, 502);
+  }
+}
 // Only replies that mean "not processed" are retried: a 5xx can arrive after the provider already billed
 // the completion, and sending it again would pay twice.
 const RETRY_STATUS = new Set([429]);
@@ -470,17 +485,7 @@ export async function chat(
   if (!account.baseUrl) {
     throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider '${kind}' has no base URL`, 502);
   }
-  if (kind === "deepseek" && account.apiKey) {
-    let origin = "";
-    try {
-      origin = new URL(account.baseUrl).origin;
-    } catch {
-      // invalid URL falls through to the refusal
-    }
-    if (origin !== DEEPSEEK_ORIGIN) {
-      throw new ApiError(ErrorCodes.PROVIDER_ERROR, `a DeepSeek key is only sent to ${DEEPSEEK_ORIGIN}; this provider points at '${origin || account.baseUrl}'`, 502);
-    }
-  }
+  assertKeyOrigin(kind, account);
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (account.apiKey) headers.authorization = `Bearer ${account.apiKey}`;
   if (kind === "openrouter") {

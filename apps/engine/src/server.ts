@@ -30,6 +30,7 @@ import { abortRun as abortSessionRun, decideToolApproval, getRun, startRun, type
 import { assertModeAllowed, checkpointForTurn, engineHook, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
 import { listSkills, pinnedSkillText, skillBody } from "./skills.ts";
 import { MissionRunner } from "./missions.ts";
+import { IdempotencyKeys } from "./idempotency.ts";
 
 const VERSION = "0.1.0";
 const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
@@ -39,6 +40,8 @@ const STATIC_FILES: Record<string, { file: string; type: string }> = {
   "/app/": { file: "index.html", type: "text/html; charset=utf-8" },
   "/app.js": { file: "app.js", type: "text/javascript; charset=utf-8" },
   "/style.css": { file: "style.css", type: "text/css; charset=utf-8" },
+  "/fonts/Inter.ttf": { file: "fonts/Inter.ttf", type: "font/ttf" },
+  "/fonts/SpaceGrotesk.ttf": { file: "fonts/SpaceGrotesk.ttf", type: "font/ttf" },
 };
 
 export interface EngineState {
@@ -70,7 +73,16 @@ function bearer(req: IncomingMessage): string {
   return header.startsWith("Bearer ") ? header.slice(7).trim() : "";
 }
 
-async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+const rawBodies = new WeakMap<IncomingMessage, Promise<string>>();
+
+/** The request body as text. It can only be read once from the socket, so it is kept for a second reader. */
+function readRaw(req: IncomingMessage): Promise<string> {
+  let raw = rawBodies.get(req);
+  if (!raw) rawBodies.set(req, (raw = collectBody(req)));
+  return raw;
+}
+
+async function collectBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -79,9 +91,14 @@ async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> 
     if (size > 5 * 1024 * 1024) throw new ApiError(ErrorCodes.BAD_REQUEST, "request body too large", 413);
     chunks.push(buffer);
   }
-  if (chunks.length === 0) return {};
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = await readRaw(req);
+  if (!raw) return {};
   try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+    return JSON.parse(raw) as Record<string, unknown>;
   } catch {
     throw new ApiError(ErrorCodes.BAD_REQUEST, "invalid JSON body");
   }
@@ -334,13 +351,14 @@ async function startWithRoute(
 }
 
 export function createHandler(state: EngineState) {
+  const idempotency = new IdempotencyKeys();
   return async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${state.port}`);
       const pathname = url.pathname;
       checkHostAndOrigin(req, state.port);
 
-      if (req.method === "GET" && (pathname === "/" || pathname === "/app" || pathname === "/app.js" || pathname === "/style.css")) {
+      if (req.method === "GET" && Object.hasOwn(STATIC_FILES, pathname)) {
         if (serveStatic(pathname, res)) return;
       }
       if (pathname === "/health") {
@@ -355,6 +373,7 @@ export function createHandler(state: EngineState) {
       if (!safeEqual(provided, state.token)) {
         throw new ApiError(ErrorCodes.UNAUTHORIZED, "engine token required", 401);
       }
+      if (await idempotency.replay(req, res, pathname, () => readRaw(req))) return;
 
       if (pathname === "/v1/health" && req.method === "GET") {
         sendJson(res, 200, {
@@ -749,6 +768,7 @@ export function createHandler(state: EngineState) {
         }
         if (typeof body.maxTurns === "number") patch.maxTurns = Math.min(Math.max(Math.floor(body.maxTurns), 1), 50);
         if (typeof body.instructions === "boolean") patch.instructions = body.instructions;
+        if (typeof body.ecc === "boolean") patch.ecc = body.ecc;
         sendJson(res, 200, putSettings(state.db, patch));
         return;
       }

@@ -63,21 +63,32 @@ pub fn primary(t: &Theme, id: impl Into<ElementId>, text: impl Into<SharedString
 
 /// Switch: knob slides, track fills. `label` is the setting's name for assistive tech.
 pub fn toggle(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    // Hit slop: the switch is 36 x 20, the area that takes the click is 48 x 32.
     control(t, id, label)
         .role(Role::Switch)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .w(px(36.))
-        .h(px(20.))
         .flex_none()
+        .px(px(5.))
+        .py(px(5.))
+        .mx(px(-6.))
+        .my(px(-6.))
         .rounded_full()
         .border_1()
-        .border_color(if on { t.fill } else { t.line })
-        .bg(if on { t.fill } else { t.panel_2 })
-        .flex()
-        .items_center()
-        .px(px(2.))
-        .when(on, |el| el.justify_end())
-        .child(div().size(px(14.)).rounded_full().bg(if on { t.on_fill } else { t.muted }))
+        .border_color(alpha(t.line, 0.0))
+        .child(
+            div()
+                .w(px(36.))
+                .h(px(20.))
+                .rounded_full()
+                .border_1()
+                .border_color(if on { t.fill } else { t.line })
+                .bg(if on { t.fill } else { t.panel_2 })
+                .flex()
+                .items_center()
+                .px(px(2.))
+                .when(on, |el| el.justify_end())
+                .child(div().size(px(14.)).rounded_full().bg(if on { t.on_fill } else { t.muted })),
+        )
 }
 
 pub fn checkbox(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, checked: bool) -> Stateful<Div> {
@@ -145,6 +156,14 @@ pub fn step_button(t: &Theme, id: impl Into<ElementId>, label: &'static str, gly
         .when(enabled, move |el| el.hover(move |style| style.bg(hover)))
         .when(!enabled, |el| el.cursor_not_allowed())
         .child(glyph)
+}
+
+/// Grey rows in the shape of the list that is on its way. They hold the space, so nothing jumps when it arrives.
+pub fn skeleton(t: &Theme, rows: usize) -> Div {
+    div().w_full().flex().flex_col().gap(px(14.)).py(px(6.)).children((0..rows).map(|i| {
+        let width = [0.82, 0.64, 0.74, 0.55][i % 4];
+        div().h(px(12.)).w(gpui::relative(width)).rounded(px(3.)).bg(t.panel_2)
+    }))
 }
 
 pub fn progress_bar(t: &Theme, fraction: f32, color: gpui::Rgba) -> Div {

@@ -1,20 +1,22 @@
 use crate::args::CliArgs;
-use crate::discovery::infaix_home;
+use crate::discovery::{infaix_home, Discovery};
 use crate::headless::open_session;
 use crate::http::{json_str, Client};
 use crate::sse::spawn_sse;
+use crate::text::{self, Resolved, Seg, Tone};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::ExecutableCommand;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph};
 use ratatui::Terminal;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{stdout, Stdout};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// One skin of the terminal instrument. Dark is the Infaix brand palette, light keeps its purple (DESIGN.md).
@@ -28,6 +30,7 @@ struct Palette {
     accent: Color,
     ok: Color,
     danger: Color,
+    code: Color,
 }
 
 // Infaix brand palette (infaix.com globals.css): void ground, purple accent.
@@ -40,6 +43,7 @@ const DARK: Palette = Palette {
     accent: Color::Rgb(179, 107, 255),
     ok: Color::Rgb(126, 226, 176),
     danger: Color::Rgb(224, 153, 153),
+    code: Color::Rgb(27, 24, 38),
 };
 
 const LIGHT: Palette = Palette {
@@ -51,6 +55,7 @@ const LIGHT: Palette = Palette {
     accent: Color::Rgb(109, 46, 224),
     ok: Color::Rgb(27, 122, 69),
     danger: Color::Rgb(180, 35, 24),
+    code: Color::Rgb(234, 230, 242),
 };
 
 fn palette(light: bool) -> Palette {
@@ -62,6 +67,17 @@ const COLLAPSE_MS: u64 = 240;
 const TOAST_MS: u64 = 4000;
 const CHECK_MS: u64 = 360;
 const TICK_MS: u64 = 800;
+
+/// Transcript entries kept in memory.
+const LINES_KEPT: usize = 400;
+/// Tool output shown per entry, in characters, before and after Ctrl+O.
+const OUTPUT_CLIP: usize = 160;
+const OUTPUT_CLIP_EXPANDED: usize = 2000;
+/// Separates a tool line's head from its raw output, so the output can be clipped at render time.
+const OUTPUT_SEP: char = '\u{1f}';
+const COMPOSER_MAX_ROWS: usize = 8;
+const APPROVAL_MAX_ROWS: usize = 6;
+const PAGE_ROWS: usize = 8;
 
 struct Toast {
     text: String,
@@ -216,7 +232,34 @@ const SLASH: [(&str, &str); 24] = [
     ("/exit", "same as /quit"),
 ];
 
+/// A tool approval waiting for y or n.
+struct Approval {
+    id: String,
+    tool: String,
+    command: String,
+    path: String,
+    reason: String,
+    /// A decision is on its way to the engine; keys are ignored until it lands or fails.
+    busy: bool,
+}
+
+/// Engine calls the UI thread must not wait on. The worker thread runs them in order.
+enum Job {
+    Send { path: String, text: String, body: Value },
+    Abort { path: String },
+    Decide { path: String, id: String, approved: bool },
+}
+
+/// Result of a `Job`, read by the event loop.
+enum Outcome {
+    Sent { text: String, result: Result<Value, String> },
+    Aborted(Result<Value, String>),
+    Decided { id: String, approved: bool, result: Result<Value, String> },
+}
+
 struct App {
+    /// Commands the engine offers: yours, the project's, and the built-in ECC ones ("/ecc:plan").
+    commands: Vec<(String, String)>,
     project: String,
     session_id: String,
     model: String,
@@ -233,9 +276,12 @@ struct App {
     history: Vec<String>,
     history_idx: Option<usize>,
     running: bool,
-    pending_approval: Option<(String, String)>,
+    pending_approval: Option<Approval>,
     quit_armed: Option<Instant>,
+    /// Rows scrolled up from the bottom of the transcript.
     scroll: usize,
+    /// Transcript lines that arrived while scrolled up.
+    new_lines: usize,
     expand_tools: bool,
     picker: Option<Vec<(String, String, String)>>,
     picker_idx: usize,
@@ -243,6 +289,11 @@ struct App {
     fx: Fx,
     /// Skill ids pinned to every message (at most four).
     skills: Vec<String>,
+    jobs: Sender<Job>,
+    quit: bool,
+    /// Transcript width and height in the last frame, used by key handling.
+    view_w: usize,
+    view_h: usize,
 }
 
 struct TerminalGuard;
@@ -258,13 +309,17 @@ pub fn accept_key(kind: KeyEventKind) -> bool {
     !matches!(kind, KeyEventKind::Release)
 }
 
+const EMPTY_HINT: &str = "No messages yet. Enter sends. Esc stops. y or n answers an approval. /help lists commands.";
+
 pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
     let project = args
         .project
         .clone()
         .unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into()));
     let settings = client.get("/v1/settings")?;
+    let (jobs, results) = spawn_worker(client.discovery.clone());
     let mut app = App {
+        commands: Vec::new(),
         project: project.clone(),
         session_id: String::new(),
         model: args
@@ -280,7 +335,7 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
         ctx: None,
         cost_usd: 0.0,
         status: "idle".into(),
-        lines: vec!["No messages yet. Enter sends. Esc stops. y or n answers an approval. /help lists commands.".into()],
+        lines: vec![EMPTY_HINT.into()],
         live: false,
         todos: Vec::new(),
         input: String::new(),
@@ -291,13 +346,27 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
         pending_approval: None,
         quit_armed: None,
         scroll: 0,
+        new_lines: 0,
         expand_tools: false,
         picker: None,
         picker_idx: 0,
         first_prompt: args.prompt.as_ref().map(|text| text.trim().to_string()).filter(|text| !text.is_empty()),
         fx: Fx::default(),
         skills: Vec::new(),
+        jobs,
+        quit: false,
+        view_w: 0,
+        view_h: 0,
     };
+
+    // The list only adds commands. Without it everything else still works.
+    if let Ok(Value::Array(rows)) = client.get(&format!("/v1/commands?projectRoot={}", urlencode(&project))) {
+        app.commands = rows
+            .iter()
+            .filter(|row| row.get("source").and_then(Value::as_str) != Some("builtin"))
+            .map(|row| (json_str(row, "name"), json_str(row, "description")))
+            .collect();
+    }
 
     let mut last_id = None;
     if args.resume_pick {
@@ -314,7 +383,7 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
         if let Some(prompt) = app.first_prompt.take() {
             // A first prompt that is a slash command runs as one: infaix "/loop make the tests pass".
             if !(prompt.starts_with('/') && handle_slash(client, &mut app, &prompt)?) {
-                send_prompt(client, &mut app, &prompt)?;
+                send_prompt(&mut app, &prompt);
             }
         }
     }
@@ -323,17 +392,60 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
     let _guard = TerminalGuard;
     stdout().execute(EnterAlternateScreen).map_err(|err| err.to_string())?;
     let mut terminal = Terminal::new(ratatui::backend::CrosstermBackend::new(stdout())).map_err(|err| err.to_string())?;
-    event_loop(&mut terminal, client, &mut app, rx)?;
+    event_loop(&mut terminal, client, &mut app, rx, results)?;
     Ok(0)
+}
+
+/// Starts the thread that runs engine calls for abort, sending and approval decisions.
+/// The UI thread queues a `Job` and reads the `Outcome` later, so it never waits on the engine.
+fn spawn_worker(discovery: Discovery) -> (Sender<Job>, Receiver<Outcome>) {
+    let (job_tx, job_rx) = mpsc::channel::<Job>();
+    let (out_tx, out_rx) = mpsc::channel::<Outcome>();
+    thread::spawn(move || {
+        let client = Client::new(discovery);
+        for job in job_rx {
+            let outcome = match job {
+                Job::Send { path, text, body } => Outcome::Sent { text, result: client.post_once(&path, body) },
+                Job::Abort { path } => Outcome::Aborted(client.post_empty(&path)),
+                Job::Decide { path, id, approved } => Outcome::Decided {
+                    id,
+                    approved,
+                    result: client.post(&path, json!({ "approved": approved })),
+                },
+            };
+            if out_tx.send(outcome).is_err() {
+                break;
+            }
+        }
+    });
+    (job_tx, out_rx)
+}
+
+fn queue(app: &mut App, job: Job) {
+    if app.jobs.send(job).is_err() {
+        app.running = false;
+        app.status = "error".into();
+        app.lines.push("  fail  engine worker stopped; restart infaix".into());
+        app.fx.toast("engine worker stopped", true);
+    }
 }
 
 fn event_loop(
     terminal: &mut Terminal<ratatui::backend::CrosstermBackend<Stdout>>,
     client: &Client,
     app: &mut App,
-    rx: mpsc::Receiver<Value>,
+    rx: Receiver<Value>,
+    results: Receiver<Outcome>,
 ) -> Result<(), String> {
     loop {
+        let size = terminal.size().map_err(|err| err.to_string())?;
+        let area = Rect::new(0, 0, size.width, size.height);
+        let geo = regions(area, app);
+        app.view_w = geo.transcript.width.saturating_sub(2) as usize;
+        app.view_h = geo.transcript.height as usize;
+        let rows_before = transcript_row_count(app, app.view_w);
+        let lines_before = app.lines.len();
+
         while let Ok(event) = rx.try_recv() {
             if let Some(id) = event.get("sessionId").and_then(Value::as_str) {
                 if !app.session_id.is_empty() && id != app.session_id {
@@ -342,27 +454,88 @@ fn event_loop(
             }
             apply_event(app, &event);
         }
-        let status = app.status.clone();
-        app.fx.step(&status);
-        terminal.draw(|frame| draw(frame, app)).map_err(|err| err.to_string())?;
+        while let Ok(outcome) = results.try_recv() {
+            apply_outcome(app, outcome);
+        }
+
         if event::poll(Duration::from_millis(50)).map_err(|err| err.to_string())? {
             if let Event::Key(key) = event::read().map_err(|err| err.to_string())? {
-                if !accept_key(key.kind) {
-                    continue;
-                }
-                match handle_key(client, app, key) {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(err) => {
-                        app.lines.push(format!("  fail  {err}"));
-                        app.status = "error".into();
-                        app.fx.toast(err, true);
+                if accept_key(key.kind) {
+                    match handle_key(client, app, key) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(err) => {
+                            app.lines.push(format!("  fail  {err}"));
+                            app.status = "error".into();
+                            app.fx.toast(err, true);
+                        }
                     }
                 }
             }
         }
+
+        // Keep the reader's place: rows added below the view push it further from the bottom.
+        let rows_after = transcript_row_count(app, app.view_w);
+        if app.scroll > 0 {
+            let added = rows_after as i64 - rows_before as i64;
+            app.scroll = (app.scroll as i64 + added).max(0) as usize;
+            app.new_lines += app.lines.len().saturating_sub(lines_before);
+        }
+        trim_lines(app);
+        let total = transcript_row_count(app, app.view_w);
+        app.scroll = text::scroll_clamp(app.scroll, total, app.view_h);
+        if app.scroll == 0 {
+            app.new_lines = 0;
+        }
+
+        let status = app.status.clone();
+        app.fx.step(&status);
+        terminal.draw(|frame| draw(frame, app)).map_err(|err| err.to_string())?;
     }
     Ok(())
+}
+
+fn trim_lines(app: &mut App) {
+    if app.lines.len() > LINES_KEPT {
+        let extra = app.lines.len() - LINES_KEPT;
+        app.lines.drain(0..extra);
+    }
+}
+
+fn apply_outcome(app: &mut App, outcome: Outcome) {
+    match outcome {
+        Outcome::Sent { text, result: Err(err) } => {
+            app.running = false;
+            app.status = "error".into();
+            app.lines.push(format!("  fail  message not sent: {err}"));
+            if app.input.is_empty() {
+                app.input = text;
+                app.cursor = app.input.len();
+            }
+            app.fx.toast(format!("message not sent: {err}"), true);
+        }
+        Outcome::Sent { result: Ok(_), .. } => {}
+        Outcome::Aborted(Err(err)) => {
+            app.status = if app.running { "running".into() } else { "idle".into() };
+            app.lines.push(format!("  fail  stop not sent: {err}"));
+            app.fx.toast(format!("stop not sent: {err}"), true);
+        }
+        Outcome::Aborted(Ok(_)) => {}
+        Outcome::Decided { id, approved, result: Ok(_) } => {
+            if app.pending_approval.as_ref().is_some_and(|approval| approval.id == id) {
+                app.pending_approval = None;
+            }
+            app.lines.push(if approved { "approval: allowed".into() } else { "approval: denied".into() });
+        }
+        Outcome::Decided { id, result: Err(err), .. } => {
+            // The approval stays on screen so the user can answer again.
+            if let Some(approval) = app.pending_approval.as_mut().filter(|approval| approval.id == id) {
+                approval.busy = false;
+            }
+            app.lines.push(format!("  fail  approval not sent, still waiting: {err}"));
+            app.fx.toast(format!("approval not sent: {err}"), true);
+        }
+    }
 }
 
 fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, String> {
@@ -379,27 +552,15 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
     if app.picker.is_some() {
         return handle_picker(client, app, key);
     }
-    if let Some((id, _)) = app.pending_approval.clone() {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                client.post(&format!("/v1/approvals/{id}/decide"), json!({ "approved": true }))?;
-                app.pending_approval = None;
-                app.lines.push("approval: allowed".into());
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                client.post(&format!("/v1/approvals/{id}/decide"), json!({ "approved": false }))?;
-                app.pending_approval = None;
-                app.lines.push("approval: denied".into());
-            }
-            _ => {}
-        }
+    if app.pending_approval.is_some() {
+        handle_approval_key(app, key);
         return Ok(false);
     }
     match key.code {
         KeyCode::Esc => {
             if app.running {
-                let _ = client.post_empty(&format!("/v1/sessions/{}/abort", app.session_id));
                 app.status = "stopping".into();
+                queue(app, Job::Abort { path: format!("/v1/sessions/{}/abort", app.session_id) });
             }
         }
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => insert_char(app, '\n'),
@@ -413,9 +574,16 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
             }
             remember(app, &text);
             if handle_slash(client, app, &text)? {
-                return Ok(text == "/quit" || text == "/exit");
+                return Ok(app.quit);
             }
-            send_prompt(client, app, &text)?;
+            send_prompt(app, &text);
+        }
+        KeyCode::Tab => {
+            let first = slash_menu(app).first().map(|(cmd, _)| cmd.to_string());
+            if let Some(cmd) = first {
+                app.input = cmd;
+                app.cursor = app.input.len();
+            }
         }
         KeyCode::Backspace => {
             let prev = prev_boundary(&app.input, app.cursor);
@@ -428,12 +596,23 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
         }
         KeyCode::Left => app.cursor = prev_boundary(&app.input, app.cursor),
         KeyCode::Right => app.cursor = next_boundary(&app.input, app.cursor),
+        KeyCode::Home if app.input.is_empty() => {
+            let total = transcript_row_count(app, app.view_w);
+            app.scroll = total.saturating_sub(app.view_h);
+        }
         KeyCode::Home => app.cursor = 0,
+        KeyCode::End if app.input.is_empty() => {
+            app.scroll = 0;
+            app.new_lines = 0;
+        }
         KeyCode::End => app.cursor = app.input.len(),
         KeyCode::Up => history_step(app, -1),
         KeyCode::Down => history_step(app, 1),
-        KeyCode::PageUp => app.scroll = app.scroll.saturating_add(8),
-        KeyCode::PageDown => app.scroll = app.scroll.saturating_sub(8),
+        KeyCode::PageUp => {
+            let total = transcript_row_count(app, app.view_w);
+            app.scroll = text::scroll_clamp(app.scroll.saturating_add(PAGE_ROWS), total, app.view_h);
+        }
+        KeyCode::PageDown => app.scroll = app.scroll.saturating_sub(PAGE_ROWS),
         KeyCode::BackTab => cycle_mode(client, app)?,
         KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => app.fx.start_wipe(),
         KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -453,6 +632,27 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
         _ => {}
     }
     Ok(false)
+}
+
+fn handle_approval_key(app: &mut App, key: KeyEvent) {
+    let approved = match key.code {
+        KeyCode::Char('y') | KeyCode::Char('Y') => true,
+        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => false,
+        _ => return,
+    };
+    let Some(approval) = app.pending_approval.as_mut() else {
+        return;
+    };
+    if approval.busy {
+        return;
+    }
+    approval.busy = true;
+    let job = Job::Decide {
+        path: format!("/v1/approvals/{}/decide", approval.id),
+        id: approval.id.clone(),
+        approved,
+    };
+    queue(app, job);
 }
 
 fn handle_picker(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, String> {
@@ -479,7 +679,7 @@ fn handle_picker(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, 
             if let Some((id, _, _)) = chosen {
                 load_session(client, app, &id)?;
                 if let Some(prompt) = app.first_prompt.take() {
-                    send_prompt(client, app, &prompt)?;
+                    send_prompt(app, &prompt);
                 }
             } else {
                 let session = client.post(
@@ -569,27 +769,49 @@ fn save_history(history: &[String]) {
     let _ = fs::write(history_path(), history.join("\n") + "\n");
 }
 
+/// Runs a slash command. Returns false when the text is not a command and should be sent as a message.
+/// An unknown or ambiguous "/word" is answered here and never sent to the model.
 fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, String> {
-    if !text.starts_with('/') {
+    let Some(word) = text::command_word(text) else {
         return Ok(false);
-    }
-    let mut parts = text.splitn(2, ' ');
-    let name = parts.next().unwrap_or("");
-    let rest = parts.next().unwrap_or("").trim();
+    };
+    let engine_commands = app.commands.clone();
+    let names: Vec<&str> = SLASH.iter().map(|(cmd, _)| *cmd).chain(engine_commands.iter().map(|(cmd, _)| cmd.as_str())).collect();
+    let name = match text::resolve_command(word, &names) {
+        Resolved::Exact(cmd) | Resolved::Unique(cmd) => cmd,
+        Resolved::Ambiguous(options) => {
+            let more = if options.len() > 6 { format!(" and {} more", options.len() - 6) } else { String::new() };
+            app.lines.push(format!("{word} matches {}{more}. Tab completes.", options[..options.len().min(6)].join(", ")));
+            return Ok(true);
+        }
+        Resolved::Unknown { closest } => {
+            app.lines.push(format!("Unknown command {word}. Closest match: {closest}. /help lists commands."));
+            return Ok(true);
+        }
+    };
+    let rest = text.trim().strip_prefix(word).unwrap_or("").trim();
     match name {
-        "/quit" | "/exit" => return Ok(true),
+        "/quit" | "/exit" => app.quit = true,
         "/help" => {
             for (cmd, help) in SLASH {
                 app.lines.push(format!("{cmd:<12} {help}"));
             }
+            if !app.commands.is_empty() {
+                app.lines.push(format!("and {} more from your files and ECC: type /ecc: to see them", app.commands.len()));
+            }
         }
         "/abort" => {
-            let _ = client.post_empty(&format!("/v1/sessions/{}/abort", app.session_id));
+            if app.running {
+                app.status = "stopping".into();
+            }
+            queue(app, Job::Abort { path: format!("/v1/sessions/{}/abort", app.session_id) });
             app.lines.push("abort requested".into());
         }
         "/theme" => app.fx.start_wipe(),
         "/clear" => {
-            app.lines = vec!["No messages yet. Enter sends. Esc stops. y or n answers an approval. /help lists commands.".into()];
+            app.lines = vec![EMPTY_HINT.into()];
+            app.scroll = 0;
+            app.new_lines = 0;
         }
         "/new" => {
             let session = client.post(
@@ -775,9 +997,7 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
             let report = client.get("/v1/doctor")?;
             app.lines.push(format!("doctor ok={}", report.get("ok").and_then(Value::as_bool).unwrap_or(false)));
         }
-        _ => {
-            send_prompt(client, app, text)?;
-        }
+        command => send_command(app, command, rest),
     }
     Ok(true)
 }
@@ -821,19 +1041,29 @@ fn rewind_cmd(client: &Client, app: &mut App, rest: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn send_prompt(client: &Client, app: &mut App, text: &str) -> Result<(), String> {
+/// Runs one of the engine's commands: the engine expands its text and starts the turn.
+fn send_command(app: &mut App, name: &str, args: &str) {
+    let path = format!("/v1/sessions/{}/command", app.session_id);
+    queue_turn(app, path, format!("{name} {args}").trim().to_string(), json!({ "name": name, "args": args }));
+}
+
+/// Queues a message for the worker. The composer keeps the text until the engine accepts it.
+fn send_prompt(app: &mut App, text: &str) {
+    let path = format!("/v1/sessions/{}/messages", app.session_id);
+    let body = json!({ "text": text, "model": app.model, "mode": app.mode, "skills": app.skills });
+    queue_turn(app, path, text.to_string(), body);
+}
+
+fn queue_turn(app: &mut App, path: String, text: String, body: Value) {
     if app.running {
         app.lines.push("wait for the current turn, or press Esc to stop".into());
-        return Ok(());
+        return;
     }
-    client.post(
-        &format!("/v1/sessions/{}/messages", app.session_id),
-        json!({ "text": text, "model": app.model, "mode": app.mode, "skills": app.skills }),
-    )?;
     app.running = true;
     app.status = "running".into();
     app.scroll = 0;
-    Ok(())
+    app.new_lines = 0;
+    queue(app, Job::Send { path, text, body });
 }
 
 fn cycle_mode(client: &Client, app: &mut App) -> Result<(), String> {
@@ -882,13 +1112,14 @@ fn load_session(client: &Client, app: &mut App, session_id: &str) -> Result<Opti
     app.status = "idle".into();
     app.pending_approval = None;
     app.scroll = 0;
+    app.new_lines = 0;
     if let Some(events) = transcript.get("events").and_then(Value::as_array) {
         for event in events {
             apply_event(app, event);
         }
     }
     if app.lines.is_empty() {
-        app.lines.push("No messages yet. Enter sends. Esc stops. y or n answers an approval. /help lists commands.".into());
+        app.lines.push(EMPTY_HINT.into());
     }
     Ok(transcript
         .get("events")
@@ -983,26 +1214,44 @@ fn apply_event(app: &mut App, event: &Value) {
             app.lines.push(format!("  {name}"));
         }
         "tool.finished" => {
+            // The raw output is kept whole; render clips it, so Ctrl+O also applies to older entries.
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
             let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            let output = payload.get("output").and_then(Value::as_str).unwrap_or("");
-            let brief: String = if app.expand_tools {
-                output.chars().take(2000).collect()
-            } else {
-                output.chars().take(160).collect()
-            };
-            app.lines.push(format!("  {}  {name}  {brief}", if ok { "ok" } else { "fail" }));
+            let output = payload.get("output").and_then(Value::as_str).unwrap_or("").replace(OUTPUT_SEP, "");
+            let tag = if ok { "ok" } else { "fail" };
+            app.lines.push(format!("  {tag}  {name}{OUTPUT_SEP}{output}"));
         }
         "tool.denied" => {
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
             app.lines.push(format!("  denied  {name}"));
         }
         "approval.requested" => {
-            let id = payload.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            let tool = payload.pointer("/request/tool").and_then(Value::as_str).unwrap_or("tool");
-            app.pending_approval = Some((id, tool.to_string()));
-            app.lines.push(format!("approval  {tool}  y allow, n deny"));
+            let request = payload.get("request").cloned().unwrap_or(Value::Null);
+            let field = |key: &str| request.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let mut tool = field("tool");
+            if tool.is_empty() {
+                tool = field("name");
+            }
+            if tool.is_empty() {
+                tool = "tool".into();
+            }
+            let approval = Approval {
+                id: payload.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                tool: tool.clone(),
+                command: field("command"),
+                path: field("path"),
+                reason: field("reason"),
+                busy: false,
+            };
+            let target = if approval.command.is_empty() { approval.path.clone() } else { approval.command.clone() };
+            let mut line = format!("approval  {tool}");
+            if !target.is_empty() {
+                line.push_str(&format!("  {target}"));
+            }
+            line.push_str("  y allow, n deny");
+            app.lines.push(line);
             app.fx.toast(format!("{tool} needs approval: y allows, n denies"), false);
+            app.pending_approval = Some(approval);
             app.status = "approval".into();
         }
         "approval.decided" => {
@@ -1055,21 +1304,6 @@ fn apply_event(app: &mut App, event: &Value) {
         }
         _ => {}
     }
-    if app.lines.len() > 400 {
-        let extra = app.lines.len() - 400;
-        app.lines.drain(0..extra);
-    }
-}
-
-fn slash_matches(input: &str) -> Vec<String> {
-    if !input.starts_with('/') || input.contains(' ') {
-        return Vec::new();
-    }
-    SLASH
-        .iter()
-        .filter(|(cmd, _)| cmd.starts_with(input))
-        .map(|(cmd, help)| format!("{cmd}  {help}"))
-        .collect()
 }
 
 fn panel(title: &str, focused: bool, p: Palette) -> Block<'_> {
@@ -1081,23 +1315,87 @@ fn panel(title: &str, focused: bool, p: Palette) -> Block<'_> {
         .style(Style::default().bg(p.panel).fg(p.paper))
 }
 
-/// Splits a stored transcript line into a styled tag and body.
-fn transcript_line(line: &str, p: Palette) -> Line<'static> {
-    let tag = |text: &'static str, color: Color| Span::styled(text, Style::default().fg(color).add_modifier(Modifier::BOLD));
-    if let Some(rest) = line.strip_prefix("you  ") {
-        return Line::from(vec![tag("you  ", p.accent), Span::styled(rest.to_string(), Style::default().fg(p.paper))]);
-    }
-    if let Some(rest) = line.strip_prefix("ai   ") {
-        return Line::from(vec![tag("ai   ", p.muted), Span::styled(rest.to_string(), Style::default().fg(p.paper))]);
-    }
-    let color = if line.contains("  fail  ") || line.starts_with("  denied") {
+/// Colour of a plain transcript line, by the words it carries.
+fn line_color(line: &str, p: Palette) -> Color {
+    if line.contains("  fail  ") || line.starts_with("  denied") {
         p.danger
     } else if line.contains("  ok  ") {
         p.ok
     } else {
         p.muted
+    }
+}
+
+fn seg_span(piece: Seg, p: Palette) -> Span<'static> {
+    let style = match piece.tone {
+        Tone::Plain => Style::default().fg(p.paper),
+        Tone::Bold => Style::default().fg(p.paper).add_modifier(Modifier::BOLD),
+        Tone::Code => Style::default().fg(p.paper).bg(p.code),
+        Tone::Heading => Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
     };
-    Line::from(Span::styled(line.to_string(), Style::default().fg(color)))
+    Span::styled(piece.text, style)
+}
+
+/// Puts the tag on the first row of a message and indents the rest under it.
+fn tagged_rows(tag: &'static str, tag_style: Style, rows: Vec<Vec<Span<'static>>>) -> Vec<Line<'static>> {
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, spans)| {
+            let lead = if index == 0 { Span::styled(tag, tag_style) } else { Span::raw(" ".repeat(tag.len())) };
+            let mut all = vec![lead];
+            all.extend(spans);
+            Line::from(all)
+        })
+        .collect()
+}
+
+/// Rows for one transcript entry, wrapped to `width` columns.
+fn entry_rows(line: &str, width: usize, expanded: bool, p: Palette) -> Vec<Line<'static>> {
+    let body_width = width.saturating_sub(5).max(1);
+    if let Some(body) = line.strip_prefix("you  ") {
+        let rows = text::wrap_plain(body, body_width)
+            .into_iter()
+            .map(|row| vec![Span::styled(row, Style::default().fg(p.paper))])
+            .collect();
+        return tagged_rows("you  ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD), rows);
+    }
+    if let Some(body) = line.strip_prefix("ai   ") {
+        let mut rows = Vec::new();
+        for row in text::markdown_rows(body) {
+            for wrapped in text::wrap_segments(&row, body_width) {
+                rows.push(wrapped.into_iter().map(|piece| seg_span(piece, p)).collect());
+            }
+        }
+        return tagged_rows("ai   ", Style::default().fg(p.muted).add_modifier(Modifier::BOLD), rows);
+    }
+    if let Some((head, body)) = line.split_once(OUTPUT_SEP) {
+        let (kept, cut) = text::clip_chars(body, if expanded { OUTPUT_CLIP_EXPANDED } else { OUTPUT_CLIP });
+        let shown = if cut > 0 { format!("{kept} +{cut} chars") } else { kept.to_string() };
+        let indent = " ".repeat(text::display_width(head) + 2);
+        let plain = format!("{head}  {}", shown.replace('\n', &format!("\n{indent}")));
+        let color = line_color(head, p);
+        return text::wrap_plain(&plain, width)
+            .into_iter()
+            .map(|row| Line::from(Span::styled(row, Style::default().fg(color))))
+            .collect();
+    }
+    let color = line_color(line, p);
+    text::wrap_plain(line, width)
+        .into_iter()
+        .map(|row| Line::from(Span::styled(row, Style::default().fg(color))))
+        .collect()
+}
+
+fn transcript_rows(app: &App, width: usize, p: Palette) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    for line in &app.lines {
+        rows.extend(entry_rows(line, width, app.expand_tools, p));
+    }
+    rows
+}
+
+fn transcript_row_count(app: &App, width: usize) -> usize {
+    transcript_rows(app, width, palette(app.fx.light)).len()
 }
 
 /// Check mark drawn as a stroke: the down stroke, then the up stroke, then the settled glyph.
@@ -1111,13 +1409,32 @@ fn check_frame(progress: f32) -> &'static str {
     }
 }
 
-fn draw(frame: &mut ratatui::Frame, app: &App) {
-    let p = palette(app.fx.light);
-    let area = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(p.ground).fg(p.paper)), area);
-    let matches = slash_matches(&app.input);
+/// Screen rows of the frame, top to bottom.
+struct Regions {
+    header: Rect,
+    rule: Rect,
+    transcript: Rect,
+    picker: Rect,
+    slash: Rect,
+    todos: Rect,
+    composer: Rect,
+    status: Rect,
+}
+
+/// Commands that match what is typed: the CLI's own first, then the engine's.
+fn slash_menu(app: &App) -> Vec<(&str, &str)> {
+    let all: Vec<(&str, &str)> = SLASH.iter().copied().chain(app.commands.iter().map(|(cmd, help)| (cmd.as_str(), help.as_str()))).collect();
+    text::slash_matches(&app.input, &all)
+}
+
+fn regions(area: Rect, app: &App) -> Regions {
+    let matches = if app.pending_approval.is_some() {
+        0
+    } else {
+        slash_menu(app).len()
+    };
     let todo_height = if app.todos.is_empty() { 0 } else { (app.todos.len() as u16) + 2 };
-    let slash_height = if matches.is_empty() { 0 } else { (matches.len() as u16).min(8) + 2 };
+    let slash_height = if matches == 0 { 0 } else { (matches as u16).min(8) + 2 };
     let picker_height = if app.picker.is_some() { 10 } else { 0 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -1128,44 +1445,128 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             Constraint::Length(picker_height),
             Constraint::Length(slash_height),
             Constraint::Length(todo_height),
-            Constraint::Length(3),
+            Constraint::Length(composer_height(app, area.width)),
             Constraint::Length(1),
         ])
         .split(area);
+    Regions {
+        header: chunks[0],
+        rule: chunks[1],
+        transcript: chunks[2],
+        picker: chunks[3],
+        slash: chunks[4],
+        todos: chunks[5],
+        composer: chunks[6],
+        status: chunks[7],
+    }
+}
 
-    // Header: wordmark, folder, and the model the next message goes to.
+/// The composer grows with its wrapped text up to COMPOSER_MAX_ROWS; an approval takes its detail rows.
+fn composer_height(app: &App, width: u16) -> u16 {
+    let inner = width.saturating_sub(2) as usize;
+    if let Some(approval) = &app.pending_approval {
+        let rows = text::approval_rows(&approval.tool, &approval.command, &approval.path, &approval.reason, inner, APPROVAL_MAX_ROWS);
+        return rows.len().max(1) as u16 + 2;
+    }
+    let layout = text::input_layout(&app.input, app.cursor, inner);
+    layout.rows.len().clamp(1, COMPOSER_MAX_ROWS) as u16 + 2
+}
+
+fn header_line(app: &App, p: Palette, width: usize) -> Line<'static> {
+    let mark = " InfaixCode ";
+    let mark_w = text::display_width(mark);
+    let model_full = format!("model {} ", app.model);
+    let model = if mark_w + text::display_width(&model_full) <= width {
+        model_full
+    } else {
+        text::take_width(&model_full, width.saturating_sub(mark_w))
+    };
+    let room = width.saturating_sub(mark_w + text::display_width(&model) + 1);
+    let project = if room >= 4 { format!(" {} ", text::truncate_left(&app.project, room - 2)) } else { String::new() };
+    let used = mark_w + text::display_width(&project) + text::display_width(&model);
+    Line::from(vec![
+        Span::styled(mark, Style::default().fg(p.paper).add_modifier(Modifier::BOLD)),
+        Span::styled(project, Style::default().fg(p.muted)),
+        Span::raw(" ".repeat(width.saturating_sub(used))),
+        Span::styled(model, Style::default().fg(p.accent)),
+    ])
+}
+
+/// Mode, context gauge, cost and the decoded status. The cost is left out before the session id is.
+fn status_spans(app: &App, p: Palette, with_cost: bool) -> Vec<Span<'static>> {
+    let mut spans = vec![
+        Span::styled(format!(" {} ", app.mode), Style::default().fg(p.ground).bg(p.accent)),
+        Span::raw("  "),
+    ];
+    if let Some(pct) = app.ctx {
+        let filled = ((pct.min(100) as usize) + 5) / 10;
+        spans.push(Span::styled("ctx ", Style::default().fg(p.muted)));
+        spans.push(Span::styled("▰".repeat(filled), Style::default().fg(if pct > 80 { p.danger } else { p.accent })));
+        spans.push(Span::styled("▱".repeat(10 - filled), Style::default().fg(p.line)));
+        spans.push(Span::styled(format!(" {pct}%  "), Style::default().fg(p.muted)));
+    }
+    if with_cost {
+        spans.push(Span::styled(format!("${:.4}  ", app.fx.cost()), Style::default().fg(p.paper)));
+    }
+    if app.status == "done" {
+        if let Some(at) = app.fx.settled_at {
+            spans.push(Span::styled(check_frame(app.fx.progress(at, CHECK_MS)), Style::default().fg(p.ok)));
+        }
+    }
+    let status_color = if app.status == "error" { p.danger } else { p.muted };
+    spans.push(Span::styled(decode(&app.status, app.fx.status_at, app.fx.reduced), Style::default().fg(status_color)));
+    spans
+}
+
+fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(|span| text::display_width(&span.content)).sum()
+}
+
+fn draw(frame: &mut ratatui::Frame, app: &App) {
+    let p = palette(app.fx.light);
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(p.ground).fg(p.paper)), area);
+    let geo = regions(area, app);
+
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(" InfaixCode ", Style::default().fg(p.paper).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" {} ", app.project), Style::default().fg(p.muted)),
-        ]))
-        .style(Style::default().bg(p.ground)),
-        chunks[0],
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("model ", Style::default().fg(p.muted)),
-            Span::styled(format!("{} ", app.model), Style::default().fg(p.accent)),
-        ]))
-        .alignment(Alignment::Right),
-        chunks[0],
+        Paragraph::new(header_line(app, p, area.width as usize)).style(Style::default().bg(p.ground)),
+        geo.header,
     );
     frame.render_widget(
         Paragraph::new(Span::styled("─".repeat(area.width as usize), Style::default().fg(p.line))),
-        chunks[1],
+        geo.rule,
     );
 
-    let visible = chunks[2].height as usize;
-    let end = app.lines.len().saturating_sub(app.scroll);
+    // Transcript: rows are wrapped first, then the window sits `scroll` rows above the bottom.
+    let visible = geo.transcript.height as usize;
+    let width = geo.transcript.width.saturating_sub(2) as usize;
+    let rows = transcript_rows(app, width, p);
+    let scroll = text::scroll_clamp(app.scroll, rows.len(), visible);
+    let end = rows.len() - scroll;
     let start = end.saturating_sub(visible);
-    let transcript: Vec<ListItem> = app.lines[start..end]
-        .iter()
-        .map(|line| ListItem::new(transcript_line(line, p)))
-        .collect();
     frame.render_widget(
-        List::new(transcript).block(Block::default().padding(Padding::horizontal(1))).style(Style::default().bg(p.ground)),
-        chunks[2],
+        Paragraph::new(rows[start..end].to_vec())
+            .block(Block::default().padding(Padding::horizontal(1)))
+            .style(Style::default().bg(p.ground)),
+        geo.transcript,
     );
+    if scroll > 0 && app.new_lines > 0 {
+        let note = Rect {
+            x: geo.transcript.x,
+            y: geo.transcript.y + geo.transcript.height.saturating_sub(1),
+            width: geo.transcript.width,
+            height: 1,
+        };
+        frame.render_widget(Clear, note);
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                format!("{} new lines, End to jump", app.new_lines),
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Right),
+            note,
+        );
+    }
 
     if let Some(rows) = &app.picker {
         let items: Vec<ListItem> = rows
@@ -1181,22 +1582,26 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
                 ]))
             })
             .collect();
-        frame.render_widget(List::new(items).block(panel(" sessions  Enter opens, Esc closes ", true, p)), chunks[3]);
+        frame.render_widget(List::new(items).block(panel(" sessions  Enter opens, Esc closes ", true, p)), geo.picker);
     }
 
+    let matches = if app.pending_approval.is_some() {
+        Vec::new()
+    } else {
+        slash_menu(app)
+    };
     if !matches.is_empty() {
         let items: Vec<ListItem> = matches
             .iter()
             .take(8)
-            .map(|row| {
-                let (cmd, help) = row.split_once("  ").unwrap_or((row.as_str(), ""));
+            .map(|(cmd, help)| {
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("{cmd:<11}"), Style::default().fg(p.accent)),
-                    Span::styled(help.trim().to_string(), Style::default().fg(p.muted)),
+                    Span::styled(format!("{cmd:<11} "), Style::default().fg(p.accent)),
+                    Span::styled(help.to_string(), Style::default().fg(p.muted)),
                 ]))
             })
             .collect();
-        frame.render_widget(List::new(items).block(panel(" commands ", true, p)), chunks[4]);
+        frame.render_widget(List::new(items).block(panel(" commands  Tab completes ", true, p)), geo.slash);
     }
 
     if !app.todos.is_empty() {
@@ -1216,66 +1621,57 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
                 ]))
             })
             .collect();
-        frame.render_widget(List::new(items).block(panel(" todos ", false, p)), chunks[5]);
+        frame.render_widget(List::new(items).block(panel(" todos ", false, p)), geo.todos);
     }
 
-    let approval = app.pending_approval.is_some();
-    let composer_title = if approval { " approval " } else { " message  Enter sends, Ctrl+T theme " };
-    let composer = if approval {
-        "y allow    n deny".to_string()
-    } else if app.input.is_empty() {
-        "Ask about this folder".to_string()
+    let inner = geo.composer.width.saturating_sub(2) as usize;
+    if let Some(approval) = &app.pending_approval {
+        let title = if approval.busy { " approval  sending decision " } else { " approval  y allow, n deny " };
+        let lines: Vec<Line> = text::approval_rows(&approval.tool, &approval.command, &approval.path, &approval.reason, inner, APPROVAL_MAX_ROWS)
+            .into_iter()
+            .map(|row| Line::from(Span::styled(row, Style::default().fg(p.paper))))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines).block(panel(title, true, p).border_style(Style::default().fg(p.danger))),
+            geo.composer,
+        );
     } else {
-        app.input.clone()
-    };
-    let composer_style = if app.input.is_empty() && !approval { Style::default().fg(p.muted) } else { Style::default().fg(p.paper) };
-    frame.render_widget(
-        Paragraph::new(composer)
-            .style(composer_style)
-            .wrap(Wrap { trim: false })
-            .block(panel(composer_title, true, p).border_style(Style::default().fg(if approval { p.danger } else { p.accent }))),
-        chunks[6],
-    );
-    if !approval && app.picker.is_none() {
-        let cols = app.input[..app.cursor.min(app.input.len())].chars().count() as u16;
-        let x = chunks[6].x + 1 + cols;
-        frame.set_cursor_position((x.min(chunks[6].x + chunks[6].width.saturating_sub(2)), chunks[6].y + 1));
-    }
-
-    // Status line: mode, context gauge, a rolling cost readout, and the decoded status.
-    let mut spans = vec![
-        Span::styled(format!(" {} ", app.mode), Style::default().fg(p.ground).bg(p.accent)),
-        Span::raw("  "),
-    ];
-    if let Some(pct) = app.ctx {
-        let filled = ((pct.min(100) as usize) + 5) / 10;
-        spans.push(Span::styled("ctx ", Style::default().fg(p.muted)));
-        spans.push(Span::styled("▰".repeat(filled), Style::default().fg(if pct > 80 { p.danger } else { p.accent })));
-        spans.push(Span::styled("▱".repeat(10 - filled), Style::default().fg(p.line)));
-        spans.push(Span::styled(format!(" {pct}%  "), Style::default().fg(p.muted)));
-    }
-    spans.push(Span::styled(format!("${:.4}  ", app.fx.cost()), Style::default().fg(p.paper)));
-    if app.status == "done" {
-        if let Some(at) = app.fx.settled_at {
-            spans.push(Span::styled(check_frame(app.fx.progress(at, CHECK_MS)), Style::default().fg(p.ok)));
+        let title = if app.running { " message  Esc stops " } else { " message  Enter sends, Ctrl+T theme " };
+        let shown_rows = geo.composer.height.saturating_sub(2) as usize;
+        let layout = text::input_layout(&app.input, app.cursor, inner);
+        let top = text::view_top(layout.row, shown_rows);
+        let lines: Vec<Line> = if app.input.is_empty() {
+            vec![Line::from(Span::styled("Ask about this folder", Style::default().fg(p.muted)))]
+        } else {
+            layout
+                .rows
+                .iter()
+                .skip(top)
+                .take(shown_rows)
+                .map(|row| Line::from(Span::styled(row.clone(), Style::default().fg(p.paper))))
+                .collect()
+        };
+        frame.render_widget(Paragraph::new(lines).block(panel(title, true, p)), geo.composer);
+        if app.picker.is_none() {
+            let col = layout.col.min(inner.saturating_sub(1)) as u16;
+            let row = (layout.row - top) as u16;
+            frame.set_cursor_position((geo.composer.x + 1 + col, geo.composer.y + 1 + row));
         }
     }
-    let status_color = if app.status == "error" { p.danger } else { p.muted };
-    spans.push(Span::styled(decode(&app.status, app.fx.status_at, app.fx.reduced), Style::default().fg(status_color)));
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(Style::default().bg(p.ground)), chunks[7]);
+
     frame.render_widget(
-        Paragraph::new(Span::styled(format!("{} ", app.session_id), Style::default().fg(p.muted))).alignment(Alignment::Right),
-        chunks[7],
+        Paragraph::new(Line::from(status_candidates(app, p, geo.status.width as usize))).style(Style::default().bg(p.ground)),
+        geo.status,
     );
 
     // Toast stack, top right: newest on top, slides in, collapses as it leaves.
     let width = 46.min(area.width.saturating_sub(2));
-    let mut y = chunks[2].y;
+    let mut y = geo.transcript.y;
     for toast in app.fx.toasts.iter().rev() {
         let enter = ease_out(app.fx.progress(toast.born, 200));
         let collapse = toast.closing.map(|at| app.fx.progress(at, COLLAPSE_MS)).unwrap_or(0.0);
         let height = (3.0 * (1.0 - collapse)).round() as u16;
-        if height == 0 || y + height > chunks[6].y {
+        if height == 0 || y + height > geo.composer.y {
             continue;
         }
         let slide = ((1.0 - enter) * width as f32 / 2.0) as u16;
@@ -1313,20 +1709,36 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     }
 }
 
+/// The status line as spans, with the session id dropped first and then the cost, so it fits `width`.
+fn status_candidates(app: &App, p: Palette, width: usize) -> Vec<Span<'static>> {
+    let id = format!("{} ", app.session_id);
+    let options = [(true, true), (true, false), (false, false)];
+    let mut chosen = None;
+    for (with_cost, with_id) in options {
+        let spans = status_spans(app, p, with_cost);
+        let right = if with_id { text::display_width(&id) } else { 0 };
+        if spans_width(&spans) + right <= width {
+            chosen = Some((spans, with_id));
+            break;
+        }
+    }
+    let (mut spans, with_id) = chosen.unwrap_or_else(|| (status_spans(app, p, false), false));
+    if with_id {
+        let pad = width.saturating_sub(spans_width(&spans) + text::display_width(&id));
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(id, Style::default().fg(p.muted)));
+    }
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn ignores_key_release() {
-        assert!(!accept_key(KeyEventKind::Release));
-        assert!(accept_key(KeyEventKind::Press));
-        assert!(accept_key(KeyEventKind::Repeat));
-    }
-
-    #[test]
-    fn applies_user_and_assistant_events() {
-        let mut app = App {
+    fn test_app() -> App {
+        let (jobs, _) = mpsc::channel();
+        App {
+            commands: vec![("/ecc:plan".into(), "Plan first".into())],
             project: ".".into(),
             session_id: "s".into(),
             model: "echo/echo".into(),
@@ -1345,13 +1757,30 @@ mod tests {
             pending_approval: None,
             quit_armed: None,
             scroll: 0,
+            new_lines: 0,
             expand_tools: false,
             picker: None,
             picker_idx: 0,
             first_prompt: None,
             fx: Fx::default(),
             skills: Vec::new(),
-        };
+            jobs,
+            quit: false,
+            view_w: 80,
+            view_h: 10,
+        }
+    }
+
+    #[test]
+    fn ignores_key_release() {
+        assert!(!accept_key(KeyEventKind::Release));
+        assert!(accept_key(KeyEventKind::Press));
+        assert!(accept_key(KeyEventKind::Repeat));
+    }
+
+    #[test]
+    fn applies_user_and_assistant_events() {
+        let mut app = test_app();
         apply_event(&mut app, &json!({"type":"message.user","payload":{"text":"hello"}}));
         apply_event(&mut app, &json!({"type":"message.assistant.delta","payload":{"text":"Echo"}}));
         apply_event(&mut app, &json!({"type":"message.assistant.final","payload":{"content":"Echo mode"}}));
@@ -1366,5 +1795,78 @@ mod tests {
         assert_eq!(app.lines[1], "ai   Echo mode");
         assert_eq!(app.lines[2], "ai   part two");
         assert!(!app.running);
+    }
+
+    #[test]
+    fn approval_carries_command_path_and_reason() {
+        let mut app = test_app();
+        apply_event(
+            &mut app,
+            &json!({"type":"approval.requested","payload":{"id":"ap1","request":{"tool":"bash","command":"git push","path":"","reason":"publishes"}}}),
+        );
+        let approval = app.pending_approval.as_ref().expect("approval");
+        assert_eq!((approval.id.as_str(), approval.tool.as_str()), ("ap1", "bash"));
+        assert_eq!(approval.command, "git push");
+        assert_eq!(approval.reason, "publishes");
+        assert!(app.lines.last().is_some_and(|line| line.contains("git push")));
+    }
+
+    #[test]
+    fn long_tool_output_is_clipped_at_render_and_expands() {
+        let output = "x".repeat(300);
+        let line = format!("  ok  bash{OUTPUT_SEP}{output}");
+        let short: String = entry_rows(&line, 400, false, DARK).iter().map(|row| row.to_string()).collect();
+        assert!(short.contains("+140 chars"));
+        let long: String = entry_rows(&line, 400, true, DARK).iter().map(|row| row.to_string()).collect();
+        assert!(!long.contains("chars"));
+    }
+
+    #[test]
+    fn failed_send_restores_text_when_composer_is_empty() {
+        let mut app = test_app();
+        apply_outcome(&mut app, Outcome::Sent { text: "fix it".into(), result: Err("engine down".into()) });
+        assert_eq!(app.input, "fix it");
+        assert_eq!(app.cursor, 6);
+        assert!(!app.running);
+        assert!(app.lines.last().is_some_and(|line| line.contains("engine down")));
+    }
+
+    #[test]
+    fn failed_send_keeps_a_typed_draft() {
+        let mut app = test_app();
+        app.input = "next".into();
+        apply_outcome(&mut app, Outcome::Sent { text: "fix it".into(), result: Err("down".into()) });
+        assert_eq!(app.input, "next");
+    }
+
+    #[test]
+    fn failed_decision_keeps_the_approval_on_screen() {
+        let mut app = test_app();
+        app.pending_approval = Some(Approval {
+            id: "ap1".into(),
+            tool: "bash".into(),
+            command: String::new(),
+            path: String::new(),
+            reason: String::new(),
+            busy: true,
+        });
+        apply_outcome(&mut app, Outcome::Decided { id: "ap1".into(), approved: true, result: Err("timeout".into()) });
+        let approval = app.pending_approval.as_ref().expect("still pending");
+        assert!(!approval.busy);
+    }
+
+    #[test]
+    fn decided_approval_clears() {
+        let mut app = test_app();
+        app.pending_approval = Some(Approval {
+            id: "ap1".into(),
+            tool: "bash".into(),
+            command: String::new(),
+            path: String::new(),
+            reason: String::new(),
+            busy: true,
+        });
+        apply_outcome(&mut app, Outcome::Decided { id: "ap1".into(), approved: false, result: Ok(Value::Null) });
+        assert!(app.pending_approval.is_none());
     }
 }

@@ -40,6 +40,12 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
+### 2026-12-22 — automatic model sync, ECC built in, UI round (Claude)
+- Gate: `autosync.ts` refreshes model lists older than 6 h at start and every 30 min, with backoff. A DeepSeek key is only sent to DeepSeek for model lists too. `settleUnfinished` books crashed requests on today's date, leaves another live gate's requests alone (`reservations.pid`), and repeats every 30 min.
+- Engine: ECC vendored as text at a fixed commit (`apps/engine/ecc`, `scripts/vendor-ecc.mjs`, `ecc.ts`), setting `ecc` (default on). `Idempotency-Key` on POST (`idempotency.ts`), used by the desktop app and the CLI for messages, commands and missions.
+- Desktop: formatted replies, multi-line message box, Stop, model picker by provider, approvals with their command, command menu, optimistic send, cached data first, undo, sheets, back, pictures. The full list with reasons is in `DESIGN.md`.
+- CLI: wrapped and formatted transcript, growing composer, approvals with detail, no blocking engine calls, `/ecc:` commands. Browser UI: brand palette and the matching behaviours.
+
 ### 2026-12-22 — subagent spend counts to the parent's session cap (Claude)
 
 - On Cedric's call. `POST /admin/routes` takes `parentSessionId`; the gate keeps the link in `session_roots` and `checkBudget` sums a session with all its subagents, spent and pending, for `maxUsdPerSession`. The $0.50 slice per subagent and the daily cap still apply. Subagents run before this change are not linked.

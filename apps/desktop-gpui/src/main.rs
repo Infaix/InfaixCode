@@ -7,8 +7,13 @@ mod cowork_view;
 mod dev_extra;
 mod diff;
 mod discovery;
+mod flow;
 mod http;
+mod image_view;
 mod input;
+mod markdown;
+mod menu_view;
+mod models_view;
 mod motion;
 mod prefs;
 mod settings_view;
@@ -16,6 +21,7 @@ mod skills_view;
 mod sse;
 mod term;
 mod theme;
+mod transcript_view;
 mod voice;
 mod widgets;
 mod worker;
@@ -38,6 +44,8 @@ use std::time::{Duration, Instant};
 use term::UserTerminal;
 use theme::{Skin, Theme, alpha, theme};
 use prefs::Prefs;
+use flow::{Cache, Undo};
+use image_view::Picture;
 use voice::{Voice, VoiceMsg, append_phrase};
 use widgets::{DISPLAY, MONO, UI, avatar, ghost, primary, tag, tip};
 use worker::{ChangeRow, Cmd, MissionRow, ModelRow, Msg, SkillRow};
@@ -53,6 +61,8 @@ const WIPE_FADE: u64 = 220;
 const COLLAPSE: u64 = 240;
 const TOAST_IN: u64 = 200;
 const TOAST_LIFE: Duration = Duration::from_millis(4200);
+/// Errors stay long enough to read twice.
+const ERROR_LIFE: Duration = Duration::from_secs(12);
 const CHECK_DRAW: u64 = 420;
 const SNAP: u64 = 180;
 const SWIPE_OPEN: f32 = -136.0;
@@ -61,7 +71,8 @@ actions!(
     shell,
     [
         Submit, ToggleTheme, ShowChat, ShowDev, ShowCowork, ToggleCommands, Dismiss, ToggleMotion, PrevModel, NextModel,
-        ToggleVoice, QuickOpen, FocusAgent, ShowSettings, ToggleSkills, FocusNext, FocusPrev
+        ToggleVoice, QuickOpen, FocusAgent, ShowSettings, ToggleSkills, FocusNext, FocusPrev,
+        ChooseModel, StopTurn, Allow, Deny, NewSession, GoBack
     ]
 );
 
@@ -94,12 +105,46 @@ enum Tone {
     Danger,
 }
 
+/// One entry of the conversation.
+#[derive(Clone)]
+struct Line {
+    id: u64,
+    who: Who,
+    text: String,
+    /// Agent: the model that answered. Tool: the tool and what it was pointed at.
+    title: String,
+    /// The tool call this row belongs to, so its result lands in the same row.
+    call: String,
+    ok: Option<bool>,
+    /// Parsed reply. None until the next drain after the text changed.
+    blocks: Option<Vec<markdown::Block>>,
+}
+
+struct Ask {
+    id: String,
+    tool: String,
+    detail: String,
+    reason: String,
+}
+
+/// The part of a tool call worth showing: its command, path, or search.
+fn brief_args(args: &Value) -> String {
+    let parsed = args.as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let args = parsed.as_ref().unwrap_or(args);
+    ["command", "path", "file_path", "pattern", "query", "url", "description", "prompt"]
+        .iter()
+        .find_map(|key| args.get(key).and_then(Value::as_str))
+        .map(|text| text.lines().next().unwrap_or("").chars().take(160).collect())
+        .unwrap_or_default()
+}
+
 struct Toast {
     id: u64,
     text: String,
     tone: Tone,
     born: Instant,
     closing: Option<Instant>,
+    undo: Option<Undo>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +164,7 @@ impl Col {
     }
 }
 
+#[derive(Clone)]
 struct Card {
     id: u64,
     text: String,
@@ -177,9 +223,45 @@ struct Shell {
     engine: Engine,
     project_root: String,
     session: Option<String>,
-    sending: bool,
-    pending_clear: Option<String>,
-    lines: Vec<(Who, String)>,
+    /// A message is on its way to the engine.
+    starting: bool,
+    /// Sessions with a turn in progress, so switching between them shows the right state.
+    running: HashSet<String>,
+    stopping: bool,
+    /// A message shown before the engine confirmed it: its line and the text, to put back if sending fails.
+    pending: Option<(u64, String)>,
+    /// Conversations already loaded this run, shown at once while the current state loads.
+    transcripts: HashMap<String, Vec<Line>>,
+    refreshing: bool,
+    hover_row: Option<(String, Instant)>,
+    back: Vec<(Tab, Option<String>)>,
+    peeking: bool,
+    peek_x: Tween,
+    tab_shift: Tween,
+    tab_from: f32,
+    sheet_y: Tween,
+    sheet_grab: Option<f32>,
+    sheet_closing: bool,
+    /// Give the message box the keyboard again on the next frame.
+    refocus: bool,
+    menu_query: Entity<TextInput>,
+    commands: Vec<(String, String)>,
+    ecc: Option<bool>,
+    picture: Option<Picture>,
+    provider: Option<String>,
+    /// Where the pointer was in the provider list, and a provider waiting to see if it is only passed over.
+    aim_last: Option<(f32, f32)>,
+    aim_wait: Option<(Option<String>, Instant)>,
+    lines: Vec<Line>,
+    open_tools: HashSet<u64>,
+    /// Lists that failed to load, by name, with the reason.
+    load_errors: HashMap<&'static str, String>,
+    model_open: bool,
+    model_query: Entity<TextInput>,
+    model_free: bool,
+    /// Highlighted row in the open search list.
+    pick: usize,
+    term_scroll: ScrollHandle,
     /// The last line is an answer still being written.
     live: bool,
     transcript_scroll: ScrollHandle,
@@ -205,7 +287,7 @@ struct Shell {
     team_spread: Tween,
     cards: Vec<Card>,
     next_id: u64,
-    approval: Option<(String, String)>,
+    approval: Option<Ask>,
     today_tokens: Tween,
     today_cost: Tween,
     logo: Arc<Image>,
@@ -268,7 +350,7 @@ impl Shell {
 
     fn toast(&mut self, text: impl Into<String>, tone: Tone) {
         let id = self.id();
-        self.toasts.push(Toast { id, text: text.into(), tone, born: Instant::now(), closing: None });
+        self.toasts.push(Toast { id, text: text.into(), tone, born: Instant::now(), closing: None, undo: None });
     }
 
     fn send_cmd(&mut self, cmd: Cmd) {
@@ -277,13 +359,95 @@ impl Shell {
         }
     }
 
-    fn push_line(&mut self, who: Who, text: String) {
-        self.lines.push((who, text));
-        if self.lines.len() > 400 {
-            let extra = self.lines.len() - 400;
-            self.lines.drain(0..extra);
+    fn push_line(&mut self, who: Who, text: String) -> &mut Line {
+        // Follow new text only while the reader is at the end. Their own message always scrolls.
+        if who == Who::You || self.at_end() {
+            self.transcript_scroll.scroll_to_bottom();
         }
-        self.transcript_scroll.scroll_to_bottom();
+        if self.lines.len() >= 400 {
+            let gone = self.lines.remove(0);
+            self.open_tools.remove(&gone.id);
+        }
+        let id = self.id();
+        self.lines.push(Line { id, who, text, title: String::new(), call: String::new(), ok: None, blocks: None });
+        let last = self.lines.len() - 1;
+        &mut self.lines[last]
+    }
+
+    fn fail_note(&mut self, text: String) {
+        self.push_line(Who::Note, text).ok = Some(false);
+    }
+
+    fn clear_transcript(&mut self) {
+        self.live = false;
+        self.lines.clear();
+        self.open_tools.clear();
+        self.approval = None;
+    }
+
+    /// Parses replies that changed. Once per drain, so a burst of small pieces costs one parse.
+    fn parse_replies(&mut self) {
+        for line in self.lines.iter_mut().filter(|line| line.who == Who::Agent && line.blocks.is_none()) {
+            line.blocks = Some(markdown::parse(&line.text));
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.starting || self.session.as_ref().is_some_and(|id| self.running.contains(id))
+    }
+
+    fn stop_turn(&mut self) {
+        let Some(session) = self.session.clone().filter(|id| self.running.contains(id)) else { return };
+        self.stopping = true;
+        self.set_status("stopping");
+        self.send_cmd(Cmd::Stop { session });
+    }
+
+    fn restart_engine(&mut self) {
+        let (cmd, rx) = worker::start();
+        self.cmd = cmd;
+        self.rx = rx;
+        self.engine = Engine::Starting;
+        self.running.clear();
+        self.starting = false;
+        self.stopping = false;
+        self.load_errors.clear();
+        self.set_status("starting engine");
+    }
+
+    fn reload(&mut self, what: &'static str) {
+        self.load_errors.remove(what);
+        let root = self.project_root.clone();
+        let cmd = match what {
+            "models" => Cmd::Models,
+            "sessions" => Cmd::Sessions,
+            "skills" => Cmd::Skills { root },
+            "files" => Cmd::Files { root, dir: String::new() },
+            "changes" => match self.session.clone() {
+                Some(session) => Cmd::Changes { session },
+                None => return,
+            },
+            _ => return,
+        };
+        self.send_cmd(cmd);
+    }
+
+    /// A list that is not there yet: still loading, or failed with a way to try again.
+    fn load_state(&self, t: &Theme, what: &'static str, loading: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let Some(err) = self.load_errors.get(what) else {
+            return div().id(what).role(gpui::Role::Status).aria_label(loading).w_full().child(widgets::skeleton(t, 4)).into_any_element();
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.))
+            .child(div().text_size(px(13.)).text_color(t.danger).child(err.clone()))
+            .child(ghost(t, SharedString::from(format!("retry-{what}")), "Try again").on_click(cx.listener(move |this, _, _, cx| {
+                this.reload(what);
+                cx.notify();
+            })))
+            .into_any_element()
     }
 
     fn apply_skin(&mut self, cx: &mut Context<Self>) {
@@ -296,7 +460,7 @@ impl Shell {
             selection: alpha(t.accent, 0.3),
         };
         // Every text field follows the skin, not just the composer.
-        for field in [&self.composer, &self.skill_query, &self.check_input, &self.quick_input, &self.name_input] {
+        for field in [&self.composer, &self.skill_query, &self.check_input, &self.menu_query, &self.model_query, &self.quick_input, &self.name_input] {
             field.update(cx, |input, cx| {
                 input.colors = colors;
                 cx.notify();
@@ -310,7 +474,7 @@ impl Shell {
 
     // ---------- engine messages ----------
 
-    fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn drain(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
@@ -320,6 +484,8 @@ impl Shell {
                     self.engine = Engine::Ready;
                     self.send_cmd(Cmd::Skills { root: self.project_root.clone() });
                     self.send_cmd(Cmd::Missions);
+                    self.send_cmd(Cmd::Commands { root: self.project_root.clone() });
+                    self.send_cmd(Cmd::EngineSettings { ecc: None });
                     self.send_cmd(Cmd::TrustState { root: self.project_root.clone() });
                     self.set_status(format!("engine ready on port {port}"));
                     self.send_cmd(Cmd::Sessions);
@@ -332,8 +498,34 @@ impl Shell {
                     self.toast(format!("Engine did not start: {err}"), Tone::Danger);
                     self.engine = Engine::Failed(err);
                 }
-                Msg::Sessions(rows) => self.sessions = Some(rows),
+                Msg::LoadFailed { what, err } => {
+                    self.load_errors.insert(what, err);
+                }
+                Msg::Sessions(rows) => {
+                    self.load_errors.remove("sessions");
+                    self.sessions = Some(rows);
+                    self.save_cache();
+                }
+                Msg::SessionReady { session } => {
+                    self.starting = false;
+                    self.running.insert(session.clone());
+                    self.session.get_or_insert(session);
+                    self.set_status("turn running");
+                }
+                Msg::Stopped { session, was_running } => {
+                    // Nothing was running after all (the engine restarted): free the message box.
+                    if !was_running {
+                        self.running.remove(&session);
+                        self.stopping = false;
+                        self.set_status("nothing was running");
+                    }
+                }
+                Msg::StopFailed(err) => {
+                    self.stopping = false;
+                    self.toast(format!("The turn was not stopped: {err}"), Tone::Danger);
+                }
                 Msg::Files { dir, rows } => {
+                    self.load_errors.remove("files");
                     self.file_dir = dir;
                     self.files = Some(rows);
                 }
@@ -347,49 +539,48 @@ impl Shell {
                     self.editor_path = path;
                     self.editor_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
                 }
-                Msg::Sent { session } => {
-                    self.session = Some(session);
-                    self.set_status("turn running");
-                    if let Some(sent) = self.pending_clear.take() {
-                        // Clear only after the engine accepted it, and only if unchanged.
-                        let current = self.composer.read(cx).text().to_string();
-                        if current.trim() == sent.trim() {
-                            self.composer.update(cx, |input, cx| {
-                                let _ = input.take_text(window, cx);
-                            });
+                Msg::Sent => self.send_cmd(Cmd::Sessions),
+                Msg::Nothing => {}
+                Msg::Commands(rows) => self.commands = rows,
+                Msg::EngineSettings { ecc } => self.ecc = Some(ecc),
+                Msg::Image(picture) => {
+                    self.diff_of = None;
+                    self.picture = Some(picture);
+                }
+                Msg::SendFailed { session, err } => {
+                    self.starting = false;
+                    // 409 means that session really is busy with another turn.
+                    if let Some(session) = session.filter(|_| !err.ends_with("(409)")) {
+                        self.running.remove(&session);
+                    }
+                    self.set_status("send failed");
+                    // Take back the message that was shown early, and return its text unless you typed on.
+                    let mut back_in_box = false;
+                    if let Some((line, text)) = self.pending.take() {
+                        self.lines.retain(|l| l.id != line);
+                        back_in_box = self.composer.read(cx).text().trim().is_empty();
+                        if back_in_box {
+                            self.composer.update(cx, |input, cx| input.set_text(&text, cx));
                         }
                     }
-                    self.send_cmd(Cmd::Sessions);
+                    self.fail_note(format!("Message not sent.{} {err}", if back_in_box { " It is back in the box." } else { "" }));
                 }
-                Msg::SendFailed { err } => {
-                    self.sending = false;
-                    self.pending_clear = None;
-                    self.set_status("send failed");
-                    self.toast(format!("Message not sent, it is still in the box. {err}"), Tone::Danger);
-                }
-                Msg::Transcript { session, events } => {
-                    self.session = Some(session);
-                    self.live = false;
-                    self.lines.clear();
-                    self.approval = None;
-                    for event in &events {
-                        self.ingest(event, true);
-                    }
-                    if self.lines.is_empty() {
-                        self.push_line(Who::Note, "This session has no messages yet.".into());
-                    }
-                }
+                Msg::Transcript { session, events, ahead } => self.take_transcript(session, events, ahead),
                 Msg::Models(rows) => {
+                    self.load_errors.remove("models");
                     let mut rows = rows;
+                    // A refresh keeps the chosen model. Only the first load uses the default from Settings.
+                    let keep = self.selected_model().unwrap_or_else(|| self.prefs.default_model.clone());
                     if !rows.iter().any(|row| row.route == ECHO_ROUTE) {
-                        rows.insert(0, ModelRow { route: ECHO_ROUTE.into(), label: "echo, offline test model".into(), free: true });
+                        rows.insert(0, ModelRow { route: ECHO_ROUTE.into(), label: "echo, offline test model".into(), free: true, context: None, price_in: None, price_out: None });
                     }
                     self.models = rows;
-                    if let Some(i) = self.models.iter().position(|row| row.route == self.prefs.default_model) {
+                    if let Some(i) = self.models.iter().position(|row| row.route == keep) {
                         self.model_idx = i;
-                        self.carousel.set(i as f64, true);
                     }
                     self.model_idx = self.model_idx.min(self.models.len().saturating_sub(1));
+                    self.carousel.set(self.model_idx as f64, true);
+                    self.save_cache();
                 }
                 Msg::Usage { today } => {
                     self.today_tokens.set(today.tokens, self.reduced);
@@ -400,9 +591,13 @@ impl Shell {
                     self.toast(if approved { "Tool call allowed" } else { "Tool call denied" }, Tone::Info);
                 }
                 Msg::Event(event) => self.ingest(&event, false),
-                Msg::Error(err) => self.toast(err, Tone::Danger),
+                Msg::Error(err) => {
+                    self.refreshing = false;
+                    self.toast(err, Tone::Danger);
+                }
                 Msg::Skills(rows) => {
                     let known: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
+                    self.load_errors.remove("skills");
                     self.pinned.retain(|id| known.contains(id));
                     self.skills = Some(rows);
                 }
@@ -421,7 +616,7 @@ impl Shell {
                     let changed_session = self.session.as_deref() != Some(session.as_str());
                     self.session = Some(session.clone());
                     if changed_session {
-                        self.send_cmd(Cmd::Transcript { session });
+                        self.send_cmd(Cmd::Transcript { session, ahead: false });
                     }
                     self.toast("Mission loop started. It keeps going until the check passes or it hits a limit.", Tone::Ok);
                     self.send_cmd(Cmd::Missions);
@@ -429,6 +624,7 @@ impl Shell {
                 }
                 Msg::Changes { session, files } => {
                     if self.session.as_deref() == Some(session.as_str()) {
+                        self.load_errors.remove("changes");
                         self.changes = Some(files);
                         // Keep an open review current instead of dropping its cache.
                         if let Some(path) = self.diff_of.clone() {
@@ -447,6 +643,7 @@ impl Shell {
                 }
             }
         }
+        self.parse_replies();
         for msg in self.voice.drain() {
             changed = true;
             match msg {
@@ -490,6 +687,22 @@ impl Shell {
             return;
         }
         if !replay {
+            // Tracked for every session: a turn can start or finish in one that is not on screen.
+            if let Some(id) = event.get("sessionId").and_then(Value::as_str) {
+                match kind {
+                    "message.user" => {
+                        self.running.insert(id.to_string());
+                    }
+                    "agent.settled" => {
+                        self.running.remove(id);
+                        let known = self.sessions.iter().flatten().find(|(row, _)| row == id).map(|(_, title)| title.clone());
+                        if let Some(title) = known.filter(|_| self.session.as_deref() != Some(id)) {
+                            self.toast(format!("Finished: {title}"), Tone::Ok);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let Some(current) = &self.session else { return };
             if event.get("sessionId").and_then(Value::as_str).is_some_and(|id| id != current) {
                 return;
@@ -500,48 +713,111 @@ impl Shell {
         match kind {
             "message.user" => {
                 self.live = false;
-                self.push_line(Who::You, text("text"));
+                // Already on screen since you pressed Send: the engine's copy confirms it.
+                let mine = if replay { None } else { self.pending.take() };
+                match mine.and_then(|(id, _)| self.lines.iter_mut().find(|line| line.id == id)) {
+                    Some(line) if !line.text.starts_with('/') => line.text = text("text"),
+                    Some(_) => {}
+                    None => {
+                        self.push_line(Who::You, text("text"));
+                    }
+                }
             }
             "message.assistant.delta" => {
+                let piece = text("text");
+                let follow = self.at_end();
                 match self.lines.last_mut() {
-                    Some((Who::Agent, last)) if self.live => {
-                        last.push_str(&text("text"));
-                        self.transcript_scroll.scroll_to_bottom();
+                    Some(line) if self.live && line.who == Who::Agent => {
+                        line.text.push_str(&piece);
+                        line.blocks = None;
+                        if follow {
+                            self.transcript_scroll.scroll_to_bottom();
+                        }
                     }
-                    _ => self.push_line(Who::Agent, text("text")),
+                    _ => {
+                        self.push_line(Who::Agent, piece);
+                    }
                 }
                 self.live = true;
             }
             "message.assistant.final" => {
                 let content = text("content");
-                if std::mem::take(&mut self.live) {
-                    self.lines.pop();
-                }
-                if !content.trim().is_empty() {
-                    self.push_line(Who::Agent, content);
+                // The live entry becomes the final one, so it keeps its place and its buttons.
+                match self.lines.last_mut() {
+                    Some(line) if std::mem::take(&mut self.live) && line.who == Who::Agent => {
+                        if content.trim().is_empty() {
+                            self.lines.pop();
+                        } else if line.text != content {
+                            line.text = content;
+                            line.blocks = None;
+                        }
+                    }
+                    _ if !content.trim().is_empty() => {
+                        self.push_line(Who::Agent, content);
+                    }
+                    _ => {}
                 }
             }
-            "tool.requested" => self.push_line(Who::Tool, format!("run  {}", text("name"))),
-            "tool.finished" => {
-                let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                let brief: String = text("output").chars().take(160).collect();
-                self.push_line(Who::Tool, format!("{}  {}  {brief}", if ok { "ok" } else { "fail" }, text("name")));
+            "usage.recorded" if payload.get("purpose").is_none() => {
+                let model = text("model");
+                if let Some(line) = self.lines.iter_mut().rev().find(|line| line.who == Who::Agent) {
+                    if line.title.is_empty() {
+                        line.title = model;
+                    }
+                }
             }
-            "tool.denied" => self.push_line(Who::Tool, format!("denied  {}", text("name"))),
+            "tool.requested" => {
+                let args = brief_args(payload.get("arguments").unwrap_or(&Value::Null));
+                let (call, title) = (text("id"), format!("{}  {args}", text("name")).trim_end().to_string());
+                let line = self.push_line(Who::Tool, String::new());
+                line.call = call;
+                line.title = title;
+            }
+            "tool.finished" | "tool.denied" => {
+                let denied = kind == "tool.denied";
+                let ok = !denied && payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let output = if denied { format!("Not run: {}", text("reason")) } else { text("output") };
+                let (call, name) = (text("id"), text("name"));
+                let line = match self.lines.iter().rposition(|line| line.who == Who::Tool && !call.is_empty() && line.call == call) {
+                    Some(at) => &mut self.lines[at],
+                    None => {
+                        let line = self.push_line(Who::Tool, String::new());
+                        line.title = name;
+                        line
+                    }
+                };
+                // A denial is followed by the failed result of the same call. The reason is the useful part.
+                if line.ok.is_none() {
+                    line.text = output;
+                    line.ok = Some(ok);
+                }
+            }
             "approval.requested" => {
-                let tool = payload.pointer("/request/tool").and_then(Value::as_str).unwrap_or("tool").to_string();
-                if !replay {
-                    self.approval = Some((text("id"), tool.clone()));
+                let part = |key: &str| payload.pointer(&format!("/request/{key}")).and_then(Value::as_str).unwrap_or("").to_string();
+                // On replay it only still matters when that turn is running.
+                if !replay || self.busy() {
+                    let detail = [part("command"), part("path"), part("url")].into_iter().find(|text| !text.is_empty()).unwrap_or_default();
+                    let tool = Some(part("tool")).filter(|tool| !tool.is_empty()).unwrap_or_else(|| "a tool".into());
+                    self.approval = Some(Ask { id: text("id"), tool, detail, reason: part("reason") });
                     self.set_status("approval waiting");
                 }
             }
             "approval.decided" => self.approval = None,
             "todo.updated" => self.sync_cards(&payload),
             "agent.settled" if !replay => {
-                self.sending = false;
+                let stopped = std::mem::take(&mut self.stopping);
+                self.live = false;
+                self.approval = None;
                 let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                self.set_status(if ok { "turn finished" } else { "turn failed" });
-                self.toast(if ok { "Turn finished" } else { "Turn failed, see the transcript" }, if ok { Tone::Ok } else { Tone::Danger });
+                self.set_status(if stopped { "turn stopped" } else if ok { "turn finished" } else { "turn failed" });
+                if stopped {
+                    self.push_line(Who::Note, "You stopped this turn.".into());
+                } else if ok {
+                    self.toast("Turn finished", Tone::Ok);
+                } else {
+                    let why = Some(text("error")).filter(|why| !why.is_empty()).unwrap_or_else(|| "The engine gave no reason.".into());
+                    self.fail_note(format!("This turn failed. {why}"));
+                }
                 self.send_cmd(Cmd::Usage);
                 self.send_cmd(Cmd::Sessions);
                 if let Some(session) = self.session.clone() {
@@ -585,11 +861,8 @@ impl Shell {
 
     // ---------- actions ----------
 
-    fn selected_model(&self) -> String {
-        self.models
-            .get(self.model_idx)
-            .map(|row| row.route.clone())
-            .unwrap_or_else(|| ECHO_ROUTE.into())
+    fn selected_model(&self) -> Option<String> {
+        self.models.get(self.model_idx).map(|row| row.route.clone())
     }
 
     fn send_text(&mut self, text: String) {
@@ -597,13 +870,25 @@ impl Shell {
             self.toast("The engine is not ready yet. Your message is still in the box.", Tone::Danger);
             return;
         }
-        if self.sending {
-            self.toast("A turn is still running.", Tone::Info);
+        if self.busy() {
+            self.toast("A turn is still running. Your message is still in the box.", Tone::Info);
             return;
         }
-        self.sending = true;
+        // Never fall back to another model in silence.
+        let Some(model) = self.selected_model() else {
+            self.toast("No model is loaded yet. Your message is still in the box.", Tone::Danger);
+            return;
+        };
+        let command = text.split_whitespace().next().filter(|word| self.commands.iter().any(|(name, _)| name == word)).map(str::to_string);
+        self.starting = true;
         self.set_status("sending");
-        let model = self.selected_model();
+        let line = self.push_line(Who::You, text.clone()).id;
+        self.pending = Some((line, text.clone()));
+        if let Some(name) = command {
+            let args = text[name.len()..].trim().to_string();
+            self.send_cmd(Cmd::Command { session: self.session.clone(), root: self.project_root.clone(), name, args });
+            return;
+        }
         // Cursor-style context: in Dev, the open file goes with the message unless turned off.
         let text = if self.tab == Tab::Dev && self.prefs.include_open_file && !self.editor_path.is_empty() {
             format!("{text}
@@ -628,11 +913,11 @@ impl Shell {
         }
         // Enter in the other single-line fields does that field's own job, never a send.
         if self.quick_input.focus_handle(cx).is_focused(window) {
-            if let Some((path, _)) = self.quick_first(cx) {
+            if let Some((path, _)) = self.quick_pick(cx) {
                 self.quick_open = false;
                 self.set_tab(Tab::Dev);
                 self.diff_of = None;
-                self.send_cmd(Cmd::File { root: self.project_root.clone(), path });
+                self.open_file(path);
                 window.focus(&self.composer.focus_handle(cx), cx);
             }
             cx.notify();
@@ -648,15 +933,38 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self.menu_query.focus_handle(cx).is_focused(window) {
+            if let Some(entry) = self.menu_entries(cx).into_iter().nth(self.pick) {
+                self.run_act(entry.act, window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if self.model_query.focus_handle(cx).is_focused(window) {
+            if let Some(index) = self.model_matches(cx).get(self.pick).copied() {
+                self.choose_model(index, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         if self.skill_query.focus_handle(cx).is_focused(window) {
             return;
         }
+        self.submit_message(window, cx);
+    }
+
+    fn submit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_string();
         if text.is_empty() {
             return;
         }
-        self.pending_clear = Some(text.clone());
         self.send_text(text);
+        // Shown in the conversation already. A failed send puts it back.
+        if self.starting && self.pending.is_some() {
+            self.composer.update(cx, |input, cx| {
+                let _ = input.take_text(window, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -675,6 +983,10 @@ impl Shell {
             self.toast("A check command runs on your machine. Turn on Trust this folder first.", Tone::Danger);
             return;
         }
+        let Some(model) = self.selected_model() else {
+            self.toast("No model is loaded yet. Your goal is still in the box.", Tone::Danger);
+            return;
+        };
         self.composer.update(cx, |input, cx| {
             let _ = input.take_text(window, cx);
         });
@@ -686,7 +998,7 @@ impl Shell {
             check,
             rounds: self.rounds,
             skills: self.pinned.clone(),
-            model: self.selected_model(),
+            model,
         });
     }
 
@@ -737,19 +1049,19 @@ impl Shell {
     }
 
     fn set_tab(&mut self, tab: Tab) {
-        self.tab = tab;
-        self.palette = false;
-        if tab == Tab::Dev && self.files.is_none() && matches!(self.engine, Engine::Ready) {
-            self.send_cmd(Cmd::Files { root: self.project_root.clone(), dir: String::new() });
+        if tab != self.tab {
+            self.leave();
         }
-        if tab == Tab::Dev {
-            if let Some(session) = self.session.clone() {
-                self.send_cmd(Cmd::Changes { session });
-            }
-        }
-        if tab == Tab::Cowork && matches!(self.engine, Engine::Ready) {
-            self.send_cmd(Cmd::Missions);
-        }
+        self.show_tab(tab);
+    }
+
+    fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave();
+        self.stash_transcript();
+        self.session = None;
+        self.changes = None;
+        self.clear_transcript();
+        window.focus(&self.composer.focus_handle(cx), cx);
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -781,7 +1093,8 @@ impl Shell {
     }
 
     fn decide(&mut self, approved: bool) {
-        if let Some((id, _)) = self.approval.clone() {
+        if let Some(ask) = &self.approval {
+            let id = ask.id.clone();
             self.send_cmd(Cmd::Decide { id, approved });
         }
     }
@@ -789,16 +1102,18 @@ impl Shell {
     fn hide_session(&mut self, id: String) {
         self.swipe = None;
         self.collapsing.insert(id.clone(), Instant::now());
+        self.toast_undo("Session hidden from this list", Undo::Hidden(id.clone()));
         if self.session.as_deref() == Some(id.as_str()) {
             self.session = None;
-            self.live = false;
-            self.lines.clear();
+            self.clear_transcript();
         }
     }
 
     fn open_session(&mut self, id: String) {
-        self.swipe = None;
-        self.send_cmd(Cmd::Transcript { session: id });
+        if self.session.as_ref() != Some(&id) {
+            self.leave();
+        }
+        self.show_session(id);
     }
 
     // ---------- time ----------
@@ -818,7 +1133,7 @@ impl Shell {
         }
 
         for toast in &mut self.toasts {
-            if toast.closing.is_none() && now.duration_since(toast.born) > TOAST_LIFE && self.stack_spread.target() < 0.5 {
+            if toast.closing.is_none() && now.duration_since(toast.born) > (if toast.tone == Tone::Danger || toast.undo.is_some() { ERROR_LIFE } else { TOAST_LIFE }) && self.stack_spread.target() < 0.5 {
                 toast.closing = Some(now);
             }
         }
@@ -857,6 +1172,20 @@ impl Shell {
             }
         }
 
+        if self.sheet_closing && !self.sheet_y.active(reduced) {
+            self.close_sheets();
+            self.refocus = true;
+        }
+        if let Some((provider, since)) = self.aim_wait.clone() {
+            if since.elapsed() >= models_view::AIM_WAIT {
+                self.provider = provider;
+                self.pick = 0;
+                self.aim_wait = None;
+            }
+            moving = true;
+        }
+        moving |= self.prefetch_hovered();
+        moving |= self.sheet_y.active(reduced) || self.peek_x.active(reduced) || self.tab_shift.active(reduced);
         moving |= self.voice_state != VoiceState::Off && !reduced;
         moving |= self.carousel.active(reduced)
             || self.stack_spread.active(reduced)
@@ -949,6 +1278,9 @@ impl Render for Shell {
         if self.tick(cx) {
             window.request_animation_frame();
         }
+        if std::mem::take(&mut self.refocus) {
+            window.focus(&self.composer.focus_handle(cx), cx);
+        }
 
         let t = self.t();
         let body = match self.tab {
@@ -979,16 +1311,41 @@ impl Render for Shell {
                 this.set_tab(Tab::Cowork);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleCommands, _, cx| {
-                this.palette = !this.palette;
+            .on_action(cx.listener(|this, _: &NewSession, window, cx| {
+                this.set_tab(if this.tab == Tab::Settings { Tab::Chat } else { this.tab });
+                this.new_session(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &GoBack, _, cx| {
+                this.go_back();
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), cx.listener(|this, _, _, cx| {
+                this.start_peek();
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Navigate(gpui::NavigationDirection::Back), cx.listener(|this, _, _, cx| {
+                // Esc while holding the button calls the move off.
+                if this.cancel_peek() {
+                    this.go_back();
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCommands, window, cx| {
+                this.open_menu(window, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                let had_overlay = this.skills_open || this.quick_open || this.model_menu;
-                this.palette = false;
+                if this.cancel_peek() {
+                    cx.notify();
+                    return;
+                }
+                let had_overlay = this.palette || this.skills_open || this.quick_open || this.model_menu || this.model_open;
+                if !had_overlay {
+                    this.diff_of = None;
+                }
+                this.close_sheets();
                 this.swipe = None;
-                this.skills_open = false;
-                this.quick_open = false;
                 this.model_menu = false;
                 if had_overlay {
                     window.focus(&this.composer.focus_handle(cx), cx);
@@ -1030,6 +1387,37 @@ impl Render for Shell {
                 this.open_skills(window, cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ChooseModel, window, cx| {
+                this.open_models(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &StopTurn, _, cx| {
+                this.stop_turn();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Allow, _, cx| {
+                this.decide(true);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Deny, _, cx| {
+                this.decide(false);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &input::Up, _, cx| {
+                this.pick = this.pick.saturating_sub(1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &input::Down, _, cx| {
+                let last = if this.palette {
+                    this.menu_entries(cx).len()
+                } else if this.model_open {
+                    this.model_matches(cx).len().min(60)
+                } else {
+                    this.quick_len(cx)
+                };
+                this.pick = (this.pick + 1).min(last.saturating_sub(1));
+                cx.notify();
+            }))
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrev, window, cx| window.focus_prev(cx)))
             .size_full()
@@ -1039,12 +1427,32 @@ impl Render for Shell {
             .bg(t.bg)
             .text_color(t.text)
             .font_family(UI)
+            // Digits of equal width, so counts and costs do not wobble as they change.
+            .font_features(gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
             .text_size(px(self.prefs.text_size as f32))
             .child(self.title_bar(&t, cx))
-            .when(self.palette, |el| el.child(self.command_strip(&t, cx)))
-            .child(div().flex_1().flex().min_h_0().child(body))
+            .child({
+                // The page slides in from the side its tab is on, and follows the mouse's back button.
+                let shown = self.tab_shift.value(self.reduced) as f32;
+                let peek = self.peek_x.value(self.reduced) as f32;
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .overflow_hidden()
+                    .flex()
+                    .child(div().size_full().relative().flex().left(px((1. - shown) * 16. * self.tab_from + peek)).opacity(0.35 + 0.65 * shown).child(body))
+                    .when(peek > 1., |el| {
+                        let place = self.back.last().map(|(tab, _)| tab.name()).unwrap_or("");
+                        el.child(
+                            div().absolute().left(px(10.)).top(px(14.)).px(px(10.)).py(px(6.)).rounded(px(4.)).bg(t.panel_2).border_1().border_color(t.accent).shadow_md().child(format!("Back to {place}")),
+                        )
+                    })
+            })
+            .when(self.palette, |el| el.child(self.menu_sheet(&t, cx)))
             .when(self.skills_open, |el| el.child(self.skills_sheet(&t, cx)))
             .when(self.quick_open, |el| el.child(self.quick_open_sheet(&t, cx)))
+            .when(self.model_open, |el| el.child(self.models_sheet(&t, cx)))
             .child(self.toast_stack(&t, cx))
             .when_some(self.wipe, |el, (start, _)| el.child(self.wipe_overlay(start, window)))
     }
@@ -1177,8 +1585,8 @@ impl Shell {
                 this.toggle_theme(cx);
                 cx.notify();
             })))
-            .child(ghost(t, "commands", "Commands").tooltip(tip(t, "All commands and shortcuts. Ctrl+K")).on_click(cx.listener(|this, _, _, cx| {
-                this.palette = !this.palette;
+            .child(ghost(t, "commands", "Commands").tooltip(tip(t, "Search actions, sessions and commands. Ctrl+K")).on_click(cx.listener(|this, _, window, cx| {
+                this.open_menu(window, cx);
                 cx.notify();
             })))
             .child(
@@ -1196,78 +1604,6 @@ impl Shell {
             .into_any_element()
     }
 
-    fn command_strip(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let item = |id: &'static str, text: &'static str, keys: &'static str| {
-            let hover = t.panel;
-            div()
-                .id(id)
-                .flex()
-                .gap(px(8.))
-                .px(px(10.))
-                .py(px(5.))
-                .rounded(px(3.))
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .child(div().child(text))
-                .child(div().font_family(MONO).text_size(px(12.)).text_color(t.muted).child(keys))
-        };
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.))
-            .px(px(12.))
-            .py(px(6.))
-            .bg(t.panel_2)
-            .border_b_1()
-            .border_color(t.line)
-            .child(item("c-chat", "Chat", "Ctrl+1").on_click(cx.listener(|this, _, _, cx| {
-                this.set_tab(Tab::Chat);
-                cx.notify();
-            })))
-            .child(item("c-dev", "Dev", "Ctrl+2").on_click(cx.listener(|this, _, _, cx| {
-                this.set_tab(Tab::Dev);
-                cx.notify();
-            })))
-            .child(item("c-cowork", "Cowork", "Ctrl+3").on_click(cx.listener(|this, _, _, cx| {
-                this.set_tab(Tab::Cowork);
-                cx.notify();
-            })))
-            .child(item("c-theme", self.skin.switch_label(), "Ctrl+T").on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_theme(cx);
-                cx.notify();
-            })))
-            .child(
-                item("c-motion", if self.reduced { "Turn motion on" } else { "Reduce motion" }, "Ctrl+M").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.reduced = !this.reduced;
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(item("c-voice", if self.voice.listening() { "Stop voice input" } else { "Voice input" }, "Ctrl+Space").on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_voice();
-                cx.notify();
-            })))
-            .child(item("c-skills", "Skills", "Ctrl+/").on_click(cx.listener(|this, _, window, cx| {
-                this.open_skills(window, cx);
-                cx.notify();
-            })))
-            .child(item("c-quick", "Open file", "Ctrl+P").on_click(cx.listener(|this, _, window, cx| {
-                this.open_quick(window, cx);
-                cx.notify();
-            })))
-            .child(item("c-settings", "Settings", "Ctrl+,").on_click(cx.listener(|this, _, _, cx| {
-                this.set_tab(Tab::Settings);
-                cx.notify();
-            })))
-            .child(item("c-close", "Close", "Esc").on_click(cx.listener(|this, _, _, cx| {
-                this.palette = false;
-                cx.notify();
-            })))
-            .into_any_element()
-    }
-
     fn toast_stack(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let spread = self.stack_spread.value(self.reduced) as f32;
         let height = 56.0;
@@ -1277,7 +1613,8 @@ impl Shell {
         let mut stack = div()
             .id("toasts")
             .absolute()
-            .bottom(px(16.))
+            // Above the message box, so a toast never covers Send or Stop.
+            .bottom(px(140.))
             .right(px(16.))
             .w(px(340.))
             .h(px(if count == 0 { 0.0 } else { stack_h }))
@@ -1324,6 +1661,12 @@ impl Shell {
                     })
                     .when(toast.tone != Tone::Ok, |el| el.child(div().size(px(7.)).rounded_full().bg(tone)))
                     .child(div().flex_1().text_size(px(13.)).text_color(t.text).line_clamp(2).child(toast.text.clone()))
+                    .when_some(toast.undo.clone(), |el, undo| {
+                        el.child(ghost(t, SharedString::from(format!("undo-{id}")), "Undo").on_click(cx.listener(move |this, _, _, cx| {
+                            this.undo(undo.clone());
+                            cx.notify();
+                        })))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(toast) = this.toasts.iter_mut().find(|toast| toast.id == id) {
                             toast.closing.get_or_insert_with(Instant::now);
@@ -1333,202 +1676,6 @@ impl Shell {
             );
         }
         stack.into_any_element()
-    }
-
-    fn composer_row(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let ready = matches!(self.engine, Engine::Ready) && !self.sending;
-        let names: HashMap<&str, &str> =
-            self.skills.iter().flatten().map(|row| (row.id.as_str(), row.name.as_str())).collect();
-        let pinned = self.pinned.clone();
-        let mut chips = div().flex().flex_wrap().items_center().gap(px(6.));
-        for id in pinned {
-            let name = names.get(id.as_str()).copied().unwrap_or(id.as_str()).to_string();
-            let remove = id.clone();
-            chips = chips.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .pl(px(8.))
-                    .pr(px(2.))
-                    .py(px(1.))
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(alpha(t.accent, 0.5))
-                    .text_size(px(12.))
-                    .child(div().text_color(t.accent).child(name.clone()))
-                    .child(
-                        widgets::control(t, SharedString::from(format!("unpin-{id}")), format!("Remove skill {name}"))
-                            .px(px(4.))
-                            .rounded(px(2.))
-                            .text_color(t.muted)
-                            .hover(|style| style.underline())
-                            .child("x")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pinned.retain(|p| p != &remove);
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-        let listening = self.voice_state != VoiceState::Off;
-        let pulse = if self.reduced { 1.0 } else { 0.55 + 0.45 * ((self.status_at.elapsed().as_millis() as f32 / 260.0).sin().abs()) };
-        let mic_label = match self.voice_state {
-            VoiceState::Off => "Voice",
-            VoiceState::Starting => "Starting",
-            VoiceState::Listening => "Listening",
-        };
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .px(px(16.))
-            .py(px(12.))
-            .border_t_1()
-            .border_color(t.line)
-            .when(!self.pinned.is_empty() || listening, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .when(!self.pinned.is_empty(), |el| el.child(label(t, "Skills")).child(chips))
-                        .when(listening, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .text_size(px(12.))
-                                    .text_color(t.muted)
-                                    .child(div().size(px(8.)).rounded_full().bg(alpha(t.danger, pulse)))
-                                    .child(if self.voice_state == VoiceState::Listening {
-                                        "Listening on this computer. Speak, then press Ctrl+Space to stop."
-                                    } else {
-                                        "Starting speech recognition."
-                                    }),
-                            )
-                        }),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    // The Dev agent pane is narrow: its buttons sit on their own row above the box.
-                    .when(self.tab == Tab::Dev, |el| el.flex_wrap())
-                    .child(
-                        ghost(t, "mic", mic_label)
-                            .when(listening, |el| el.border_color(t.danger).text_color(t.danger))
-                            .tooltip(tip(t, "Dictate offline with Windows speech recognition. Ctrl+Space"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_voice();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        ghost(t, "skills", if self.pinned.is_empty() { "Skills".to_string() } else { format!("Skills {}", self.pinned.len()) })
-                            .tooltip(tip(t, "Pin up to four Infaix skills to your messages. Ctrl+/"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_skills(window, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .when(self.tab == Tab::Dev, |el| el.min_w(px(260.)))
-                            .rounded(px(3.))
-                            .border_1()
-                            .border_color(t.line)
-                            .overflow_hidden()
-                            .child(self.composer.clone()),
-                    )
-                    .child(
-                        primary(t, "send", if self.sending { "Running" } else { "Send" }, ready)
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn approval_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (_, tool) = self.approval.clone()?;
-        Some(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .mx(px(16.))
-                .mb(px(8.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(4.))
-                .bg(t.panel_2)
-                .border_1()
-                .border_color(t.accent)
-                .child(div().flex_1().child(format!("The agent wants to run {tool}.")))
-                .child(primary(t, "allow", "Allow", true).on_click(cx.listener(|this, _, _, cx| {
-                    this.decide(true);
-                    cx.notify();
-                })))
-                .child(ghost(t, "deny", "Deny").on_click(cx.listener(|this, _, _, cx| {
-                    this.decide(false);
-                    cx.notify();
-                })))
-                .into_any_element(),
-        )
-    }
-
-    fn transcript(&self, t: &Theme, compact: bool) -> AnyElement {
-        let empty = match &self.engine {
-            Engine::Starting => Some("Starting the local engine.".to_string()),
-            Engine::Failed(err) => Some(format!("The engine did not start: {err}")),
-            Engine::Ready if self.lines.is_empty() => Some(
-                "Ask about this folder. Enter sends, Ctrl+T switches theme, Ctrl+K opens commands.".to_string(),
-            ),
-            Engine::Ready => None,
-        };
-        let mut list = div()
-            .id(if compact { "transcript-compact" } else { "transcript" })
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.transcript_scroll)
-            .px(px(if compact { 14. } else { 28. }))
-            .py(px(16.))
-            .flex()
-            .flex_col()
-            .gap(px(14.));
-        if let Some(text) = empty {
-            let tone = if matches!(self.engine, Engine::Failed(_)) { t.danger } else { t.muted };
-            return list.child(div().text_color(tone).child(text)).into_any_element();
-        }
-        for (who, text) in &self.lines {
-            let (tag, tag_color, body_color, mono) = match who {
-                Who::You => ("you", t.accent, t.text, false),
-                Who::Agent => ("agent", t.muted, t.text, false),
-                Who::Tool => ("tool", t.muted, t.muted, true),
-                Who::Note => ("note", t.muted, t.muted, false),
-            };
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(div().font_family(MONO).text_size(px(11.)).text_color(tag_color).child(tag))
-                    .child(
-                        div()
-                            .text_color(body_color)
-                            .when(mono, |el| el.font_family(MONO).text_size(px(12.)))
-                            .child(text.clone()),
-                    ),
-            );
-        }
-        list.into_any_element()
     }
 
     // ---------- Chat ----------
@@ -1545,7 +1692,7 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .child(self.model_carousel(t, cx))
-                    .child(self.transcript(t, false))
+                    .child(self.transcript(t, false, cx))
                     .children(self.approval_bar(t, cx))
                     .child(self.composer_row(t, cx)),
             )
@@ -1569,18 +1716,19 @@ impl Shell {
                     .px(px(14.))
                     .py(px(12.))
                     .child(label(t, "Sessions"))
-                    .child(ghost(t, "new-session", "New session").on_click(cx.listener(|this, _, _, cx| {
-                        this.session = None;
-                        this.live = false;
-                        this.lines.clear();
-                        this.approval = None;
+                    .child(ghost(t, "new-session", "New session").on_click(cx.listener(|this, _, window, cx| {
+                        this.new_session(window, cx);
                         cx.notify();
                     }))),
             );
         let rows: Vec<&(String, String)> = match &self.sessions {
             None => {
-                let text = if matches!(self.engine, Engine::Failed(_)) { "Sessions are unavailable." } else { "Loading sessions." };
-                return rail.child(div().px(px(14.)).text_color(t.muted).child(text)).into_any_element();
+                let body = if matches!(self.engine, Engine::Failed(_)) {
+                    div().text_color(t.muted).child("Sessions are unavailable.").into_any_element()
+                } else {
+                    self.load_state(t, "sessions", "Loading sessions.", cx)
+                };
+                return rail.child(div().px(px(14.)).child(body)).into_any_element();
             }
             Some(rows) => rows.iter().filter(|(id, _)| !self.hidden.contains(id)).collect(),
         };
@@ -1589,13 +1737,36 @@ impl Shell {
                 .child(div().px(px(14.)).text_color(t.muted).child("No sessions yet. Send a message to start one."))
                 .into_any_element();
         }
+        if self.load_errors.contains_key("sessions") {
+            rail = rail.child(
+                div()
+                    .px(px(14.))
+                    .pb(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.))
+                    .text_color(t.danger)
+                    .child("Showing the last known list.")
+                    .child(ghost(t, "sessions-again", "Try again").on_click(cx.listener(|this, _, _, cx| {
+                        this.reload("sessions");
+                        cx.notify();
+                    }))),
+            );
+        }
         let mut list = div().id("sessions").flex_1().overflow_y_scroll().flex().flex_col();
         for (id, title) in rows {
             list = list.child(self.session_row(t, id, title, cx));
         }
         rail = rail
             .child(list)
-            .child(div().px(px(14.)).py(px(8.)).text_size(px(11.)).text_color(t.muted).child("Drag a row left for Open and Hide."));
+            .when(!self.hidden.is_empty(), |el| {
+                el.child(div().px(px(14.)).pt(px(8.)).child(ghost(t, "show-hidden", format!("Show {} hidden", self.hidden.len())).on_click(cx.listener(|this, _, _, cx| {
+                    this.hidden.clear();
+                    cx.notify();
+                }))))
+            })
+            .child(div().px(px(14.)).py(px(8.)).text_size(px(12.)).text_color(t.muted).child("Drag a row left, or press Delete on it, to hide it."));
         rail.into_any_element()
     }
 
@@ -1605,8 +1776,9 @@ impl Shell {
         let offset = self.swipe.as_ref().filter(|swipe| swipe.id == id).map(|swipe| swipe.offset).unwrap_or(0.0);
         let active = self.session.as_deref() == Some(id);
         let id_owned = id.to_string();
-        let (down_id, move_id, open_id, hide_id, click_id) =
-            (id_owned.clone(), id_owned.clone(), id_owned.clone(), id_owned.clone(), id_owned.clone());
+        let key_id = id_owned.clone();
+        let (hover_id, down_id, move_id, open_id, hide_id, click_id) =
+            (id_owned.clone(), id_owned.clone(), id_owned.clone(), id_owned.clone(), id_owned.clone(), id_owned.clone());
         let title = if title.trim().is_empty() { id.to_string() } else { title.to_string() };
         let hover = t.panel;
         div()
@@ -1616,6 +1788,10 @@ impl Shell {
             .opacity(1.0 - collapse)
             .overflow_hidden()
             .flex_none()
+            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                this.hover_row = inside.then(|| (hover_id.clone(), Instant::now()));
+                cx.notify();
+            }))
             // Actions revealed by the swipe.
             .child(
                 div()
@@ -1661,8 +1837,13 @@ impl Shell {
             )
             // The row itself slides over the actions.
             .child(
-                div()
-                    .id(SharedString::from(format!("face-{id}")))
+                widgets::control(t, SharedString::from(format!("face-{id}")), format!("Open session {title}. Delete hides it"))
+                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "delete" {
+                            this.hide_session(key_id.clone());
+                            cx.notify();
+                        }
+                    }))
                     .absolute()
                     .top_0()
                     .bottom_0()
@@ -1675,7 +1856,6 @@ impl Shell {
                     .bg(if active { t.panel } else { t.bg_soft })
                     .border_b_1()
                     .border_color(t.line)
-                    .cursor_pointer()
                     .hover(move |style| style.bg(hover))
                     .when(active, |el| el.child(div().size(px(6.)).rounded_full().bg(t.accent)))
                     .child(div().flex_1().truncate().child(title))
@@ -1739,7 +1919,10 @@ impl Shell {
             .border_color(t.line);
         if self.models.is_empty() {
             let text = match self.engine {
-                Engine::Ready => "Loading models.",
+                Engine::Ready => {
+                    let state = self.load_state(t, "models", "Loading models.", cx);
+                    return strip.child(div().size_full().flex().items_center().justify_center().child(state)).into_any_element();
+                }
                 Engine::Starting => "Models load when the engine is ready.",
                 Engine::Failed(_) => "Models are unavailable.",
             };
@@ -1930,8 +2113,13 @@ impl Shell {
                             .hover(|style| style.underline())
                             .child("Delete")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(card) = this.cards.iter_mut().find(|card| card.id == id) {
-                                    card.deleting.get_or_insert_with(Instant::now);
+                                let found = this.cards.iter_mut().find(|card| card.id == id && card.deleting.is_none()).map(|card| {
+                                    let copy = card.clone();
+                                    card.deleting = Some(Instant::now());
+                                    copy
+                                });
+                                if let Some(card) = found {
+                                    this.toast_undo("Card deleted", Undo::Card(card));
                                 }
                                 cx.notify();
                             })),
@@ -1972,7 +2160,18 @@ fn main() {
             KeyBinding::new("home", input::Home, None),
             KeyBinding::new("end", input::End, None),
             KeyBinding::new("ctrl-q", Quit, None),
+            KeyBinding::new("up", input::Up, None),
+            KeyBinding::new("down", input::Down, None),
+            KeyBinding::new("shift-up", input::SelectUp, None),
+            KeyBinding::new("shift-down", input::SelectDown, None),
+            KeyBinding::new("shift-enter", input::Newline, Some("TextInput")),
             KeyBinding::new("enter", Submit, Some("TextInput")),
+            KeyBinding::new("ctrl-shift-n", NewSession, None),
+            KeyBinding::new("alt-left", GoBack, None),
+            KeyBinding::new("ctrl-shift-m", ChooseModel, None),
+            KeyBinding::new("ctrl-.", StopTurn, None),
+            KeyBinding::new("ctrl-y", Allow, None),
+            KeyBinding::new("ctrl-n", Deny, None),
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrev, None),
             KeyBinding::new("ctrl-space", ToggleVoice, None),
@@ -1998,14 +2197,18 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Below this the three Dev columns no longer fit.
+                window_min_size: Some(size(px(1040.0), px(640.0))),
                 titlebar: Some(gpui::TitlebarOptions { title: Some("InfaixCode".into()), ..Default::default() }),
                 ..Default::default()
             },
             move |window, cx| {
-                let composer = cx.new(|cx| TextInput::new("Ask about this folder", cx));
+                let composer = cx.new(|cx| TextInput::multiline("Ask about this folder", 8, cx));
                 let term_input = cx.new(|cx| TextInput::new("Type a command for your terminal", cx));
                 let skill_query = cx.new(|cx| TextInput::new("Search skills by name or purpose", cx));
                 let check_input = cx.new(|cx| TextInput::new("Check command, e.g. npm test (optional)", cx));
+                let menu_query = cx.new(|cx| TextInput::new("Search actions, sessions and commands", cx));
+                let model_query = cx.new(|cx| TextInput::new("Search models by name or provider", cx));
                 let quick_input = cx.new(|cx| TextInput::new("Type part of a file name", cx));
                 let name_input = cx.new(|cx| TextInput::new("Your name, shown as initials", cx));
                 name_input.update(cx, |input, cx| input.set_text(&prefs.name, cx));
@@ -2019,10 +2222,19 @@ fn main() {
                         cx.notify();
                     })
                     .detach();
+                    for query in [&model_query, &menu_query] {
+                        cx.observe(query, |this: &mut Shell, _, cx| {
+                            this.pick = 0;
+                            cx.notify();
+                        })
+                        .detach();
+                    }
+                    let cache = Cache::load();
                     // Ctrl+P searches the whole project through the engine as you type.
                     cx.observe(&quick_input, |this: &mut Shell, input, cx| {
                         let query = input.read(cx).text().trim().to_string();
                         if query != this.quick_sent {
+                            this.pick = 0;
                             this.quick_sent = query.clone();
                             if query.is_empty() {
                                 this.quick_results.clear();
@@ -2063,12 +2275,40 @@ fn main() {
                         engine: Engine::Starting,
                         project_root,
                         session: None,
-                        sending: false,
-                        pending_clear: None,
+                        starting: false,
+                        running: HashSet::new(),
+                        stopping: false,
+                        pending: None,
+                        transcripts: HashMap::new(),
+                        refreshing: false,
+                        hover_row: None,
+                        back: Vec::new(),
+                        peeking: false,
+                        peek_x: Tween::new(0.0, 160),
+                        tab_shift: Tween::new(1.0, 160),
+                        tab_from: 1.0,
+                        sheet_y: Tween::new(0.0, 200),
+                        sheet_grab: None,
+                        sheet_closing: false,
+                        refocus: false,
+                        menu_query,
+                        commands: Vec::new(),
+                        ecc: None,
+                        picture: None,
+                        provider: None,
+                        aim_last: None,
+                        aim_wait: None,
                         lines: Vec::new(),
+                        open_tools: HashSet::new(),
+                        load_errors: HashMap::new(),
+                        model_open: false,
+                        model_query,
+                        model_free: false,
+                        pick: 0,
+                        term_scroll: ScrollHandle::new(),
                         live: false,
                         transcript_scroll: ScrollHandle::new(),
-                        sessions: None,
+                        sessions: Some(cache.sessions).filter(|rows| !rows.is_empty()),
                         hidden: HashSet::new(),
                         collapsing: HashMap::new(),
                         swipe: None,
@@ -2080,8 +2320,8 @@ fn main() {
                         editor_path: String::new(),
                         editor_scroll: UniformListScrollHandle::new(),
                         terminal: UserTerminal::start(),
-                        models: Vec::new(),
-                        model_idx: 0,
+                        model_idx: cache.models.iter().position(|row| row.route == prefs.default_model).unwrap_or(0),
+                        models: cache.models,
                         carousel: Tween::new(0.0, 320),
                         status: String::new(),
                         status_at: Instant::now(),

@@ -72,8 +72,13 @@ export function openGateDb(file: string = gateDbPath()): DatabaseSync {
   if (!routeCols.some((c) => c.name === "budget_usd")) db.exec("ALTER TABLE route_tokens ADD COLUMN budget_usd REAL");
   const reservationCols = db.prepare("PRAGMA table_info(reservations)").all() as Array<{ name: string }>;
   if (!reservationCols.some((c) => c.name === "grant_id")) db.exec("ALTER TABLE reservations ADD COLUMN grant_id TEXT");
+  if (!reservationCols.some((c) => c.name === "pid")) db.exec("ALTER TABLE reservations ADD COLUMN pid INTEGER");
   const modelCols = db.prepare("PRAGMA table_info(models)").all() as Array<{ name: string }>;
-  if (!modelCols.some((c) => c.name === "context_tokens")) db.exec("ALTER TABLE models ADD COLUMN context_tokens INTEGER");
+  if (!modelCols.some((c) => c.name === "context_tokens")) {
+    // Old rows have no size yet. Without a date they count as stale, so the next automatic sync fills them in.
+    db.exec("ALTER TABLE models ADD COLUMN context_tokens INTEGER");
+    db.exec("UPDATE models SET updated_at = NULL");
+  }
   seedEcho(db);
   return db;
 }

@@ -9,7 +9,7 @@ export interface CommandDefinition {
   allowedTools?: string[];
   model?: string;
   template: string;
-  scope: "project" | "user";
+  scope: "project" | "user" | "ecc";
   source: string;
 }
 
@@ -122,6 +122,12 @@ function loadCommandsFromDir(
       // Check for built-in clash
       if (builtInNames.has(name)) {
         errors.push(`Command "${name}" in ${relPath} overrides built-in command (skipped)`);
+        continue;
+      }
+
+      // ecc: names always mean the built-in pack, so a project cannot swap one for its own text.
+      if (/^ecc\W/i.test(name)) {
+        errors.push(`Command "${name}" in ${relPath} uses the reserved ecc: prefix (skipped)`);
         continue;
       }
 
@@ -342,7 +348,8 @@ export async function expandCommand(
   // Shell lines come only from the command file itself, never from argument text: find them in the raw
   // template, refuse placeholders inside them, and substitute arguments after they have run.
   let text = def.template;
-  const bangCmds = findBangCommands(text);
+  // Built-in ECC text never runs a shell line: prose such as "`assert_eq!` over" would read as one.
+  const bangCmds = def.scope === "ecc" ? [] : findBangCommands(text);
   const withPlaceholder = bangCmds.find((cmd) => /\$(ARGUMENTS|[1-9])/.test(cmd));
   if (withPlaceholder) {
     return { ok: false, error: `shell line \`${withPlaceholder}\` may not use $ARGUMENTS or $1..$9` };

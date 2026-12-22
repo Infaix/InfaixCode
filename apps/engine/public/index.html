@@ -1,8 +1,8 @@
 <!doctype html>
-<html lang="en" data-theme="hermes">
+<html lang="en" data-theme="brand">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>InfaixCode</title>
     <link rel="stylesheet" href="/style.css" />
   </head>
@@ -39,10 +39,10 @@
         </label>
         <label>Theme
           <select id="themeSelect">
-            <option value="hermes">Hermes</option>
+            <option value="brand">Infaix dark</option>
+            <option value="sky">Infaix light</option>
             <option value="studio">Studio</option>
             <option value="ocean">Ocean</option>
-            <option value="sky">Sky</option>
             <option value="tree">Tree</option>
             <option value="city">City</option>
             <option value="cyberpunk">Cyberpunk</option>
@@ -53,9 +53,11 @@
           <input id="trustToggle" type="checkbox" />
           <span>Trust</span>
         </label>
+        <button id="cmdkBtn" class="small ghost" type="button" data-key="Ctrl K" aria-haspopup="dialog" aria-keyshortcuts="Control+K">Commands</button>
         <button id="keysBtn" class="small ghost" type="button">Keys</button>
-        <span id="contextMeter" class="context-meter">ctx n/a</span>
-        <span id="engineStatus" class="status idle">idle</span>
+        <span id="contextMeter" class="context-meter" title="Context window used">ctx n/a</span>
+        <span id="refreshing" class="refreshing hidden" role="status">Refreshing</span>
+        <span id="engineStatus" class="status idle" role="status" aria-live="polite">idle</span>
       </div>
     </header>
 
@@ -76,34 +78,36 @@
 
     <main class="workbench">
       <nav class="activity" aria-label="Workbench panels">
-        <button type="button" class="active" data-rail="files">Files</button>
-        <button type="button" data-rail="sessions">Sessions</button>
-        <button type="button" data-rail="changes">Changes</button>
-        <button type="button" data-rail="tools">Tools</button>
+        <div class="activity-tabs" role="tablist" aria-orientation="vertical" aria-label="Side panels">
+          <button type="button" role="tab" id="tabFiles" aria-controls="filesRail" aria-selected="true" class="active" data-rail="files">Files</button>
+          <button type="button" role="tab" id="tabSessions" aria-controls="sessionsRail" aria-selected="false" data-rail="sessions">Sessions</button>
+          <button type="button" role="tab" id="tabChanges" aria-controls="changesRail" aria-selected="false" data-rail="changes">Changes</button>
+          <button type="button" role="tab" id="tabTools" aria-controls="toolsRail" aria-selected="false" data-rail="tools">Tools</button>
+        </div>
         <button id="toggleExplorer" class="ghost" type="button" aria-pressed="false">Hide side</button>
         <button id="toggleAgent" class="ghost" type="button" aria-pressed="false">Hide chat</button>
       </nav>
 
       <aside class="sidebar" aria-label="Workspace">
-        <div id="filesRail" class="rail-body">
+        <div id="filesRail" class="rail-body" role="tabpanel" aria-labelledby="tabFiles">
           <div class="sidebar-head">
             <h2 id="filesRootLabel">Files</h2>
             <button id="filesUp" class="small ghost" type="button">Up</button>
           </div>
-          <div id="fileList" class="file-list">
+          <div id="fileList" class="file-list" aria-busy="false">
             <p class="empty-state muted">Open a folder to browse files.</p>
           </div>
         </div>
-        <div id="sessionsRail" class="rail-body hidden">
+        <div id="sessionsRail" class="rail-body hidden" role="tabpanel" aria-labelledby="tabSessions">
           <div class="sidebar-head">
             <h2>Sessions</h2>
             <button id="newSession" class="small" type="button">New</button>
           </div>
-          <div id="sessionList" class="session-list">
+          <div id="sessionList" class="session-list" aria-busy="false">
             <p class="empty-state muted">Loading sessions.</p>
           </div>
         </div>
-        <div id="changesRail" class="rail-body hidden">
+        <div id="changesRail" class="rail-body hidden" role="tabpanel" aria-labelledby="tabChanges">
           <div class="sidebar-head">
             <h2>Changes</h2>
             <button id="refreshChanges" class="small ghost" type="button">Refresh</button>
@@ -112,16 +116,18 @@
             <p class="empty-state muted">No AI file changes in this session yet.</p>
           </div>
         </div>
-        <div id="toolsRail" class="rail-body hidden">
-          <nav class="tabs" aria-label="Tool panels">
-            <button type="button" data-tab="providers" class="active">Providers</button>
-            <button type="button" data-tab="approvals">Approvals</button>
-            <button type="button" data-tab="models">Models</button>
-            <button type="button" data-tab="usage">Usage</button>
-            <button type="button" data-tab="doctor">Doctor</button>
+        <div id="toolsRail" class="rail-body hidden" role="tabpanel" aria-labelledby="tabTools">
+          <nav class="tabs" role="tablist" aria-label="Tool panels">
+            <button type="button" role="tab" id="toolProviders" aria-controls="panelProviders" aria-selected="true" data-tab="providers" class="active">Providers</button>
+            <button type="button" role="tab" id="toolApprovals" aria-controls="panelApprovals" aria-selected="false" data-tab="approvals">Approvals</button>
+            <button type="button" role="tab" id="toolModels" aria-controls="panelModels" aria-selected="false" data-tab="models">Models</button>
+            <button type="button" role="tab" id="toolUsage" aria-controls="panelUsage" aria-selected="false" data-tab="usage">Usage</button>
+            <button type="button" role="tab" id="toolMissions" aria-controls="panelMissions" aria-selected="false" data-tab="missions">Missions</button>
+            <button type="button" role="tab" id="toolSkills" aria-controls="panelSkills" aria-selected="false" data-tab="skills">Skills</button>
+            <button type="button" role="tab" id="toolDoctor" aria-controls="panelDoctor" aria-selected="false" data-tab="doctor">Doctor</button>
           </nav>
 
-          <div class="tab-body" data-panel="providers">
+          <div id="panelProviders" class="tab-body" data-panel="providers" role="tabpanel" aria-labelledby="toolProviders">
             <div id="keysFolderCard" class="keys-folder">
               <div class="keys-folder-title">API keys folder</div>
               <p class="muted">Edit the file in Notepad, or paste a key below. Values never appear in this window.</p>
@@ -131,7 +137,7 @@
                 <button id="reloadKeys" class="small ghost" type="button">Reload keys</button>
               </div>
             </div>
-            <div id="providersList" class="provider-cards">
+            <div id="providersList" class="provider-cards" aria-busy="false">
               <p class="empty-state muted">Loading providers.</p>
             </div>
             <details id="otherProvider" class="other-provider">
@@ -158,23 +164,26 @@
             </details>
           </div>
 
-          <div class="tab-body hidden" data-panel="approvals">
+          <div id="panelApprovals" class="tab-body hidden" data-panel="approvals" role="tabpanel" aria-labelledby="toolApprovals">
             <div id="approvalsList" class="list">
               <p class="empty-state muted">Loading approvals.</p>
             </div>
           </div>
 
-          <div class="tab-body hidden" data-panel="models">
+          <div id="panelModels" class="tab-body hidden" data-panel="models" role="tabpanel" aria-labelledby="toolModels">
             <div class="row">
               <button id="syncModels" class="small" type="button">Sync models</button>
               <span id="modelHint" class="muted"></span>
             </div>
-            <div id="modelsList" class="list">
-              <p class="empty-state muted">Loading models.</p>
+            <div class="model-picker">
+              <div id="providerColumn" class="provider-column" role="group" aria-label="Providers"></div>
+              <div id="modelsList" class="list" aria-busy="false">
+                <p class="empty-state muted">Loading models.</p>
+              </div>
             </div>
           </div>
 
-          <div class="tab-body hidden" data-panel="usage">
+          <div id="panelUsage" class="tab-body hidden" data-panel="usage" role="tabpanel" aria-labelledby="toolUsage">
             <div id="usageCards" class="usage-cards">
               <p class="empty-state muted">Loading usage.</p>
             </div>
@@ -182,7 +191,50 @@
             <div id="usageList" class="list"></div>
           </div>
 
-          <div class="tab-body hidden" data-panel="doctor">
+          <div id="panelMissions" class="tab-body hidden" data-panel="missions" role="tabpanel" aria-labelledby="toolMissions">
+            <details id="missionNew" class="other-provider">
+              <summary>New mission</summary>
+              <form id="missionForm" class="stack">
+                <label>Goal <textarea id="missionGoal" rows="3" required placeholder="What should the agent finish?"></textarea></label>
+                <label>Check command <input id="missionCheck" placeholder="optional, needs a trusted project" autocomplete="off" spellcheck="false" /></label>
+                <label>Rounds <input id="missionRounds" type="number" min="1" max="50" value="8" /></label>
+                <button type="submit" class="small primary">Start mission</button>
+              </form>
+            </details>
+            <div class="row">
+              <button id="refreshMissions" class="small ghost" type="button">Refresh</button>
+              <span id="missionsHint" class="muted">Missions of the open session.</span>
+            </div>
+            <div id="missionsList" class="list" aria-busy="false">
+              <p class="empty-state muted">Open a session to see its missions.</p>
+            </div>
+          </div>
+
+          <div id="panelSkills" class="tab-body hidden" data-panel="skills" role="tabpanel" aria-labelledby="toolSkills">
+            <div class="skill-filters">
+              <label class="stack">Search skills
+                <input id="skillSearch" type="search" placeholder="Search by name or description" autocomplete="off" />
+              </label>
+              <label class="stack">Source
+                <select id="skillSource">
+                  <option value="all">all</option>
+                  <option value="official">built in</option>
+                  <option value="third-party">third party</option>
+                  <option value="ecc">ecc</option>
+                  <option value="user">user</option>
+                  <option value="project">project</option>
+                </select>
+              </label>
+            </div>
+            <div id="pinnedSkills" class="pinned-skills"></div>
+            <p id="skillsCount" class="muted"></p>
+            <div id="skillsList" class="list" aria-busy="false">
+              <p class="empty-state muted">Loading skills.</p>
+            </div>
+            <button id="skillsMore" class="small ghost hidden" type="button">Show more</button>
+          </div>
+
+          <div id="panelDoctor" class="tab-body hidden" data-panel="doctor" role="tabpanel" aria-labelledby="toolDoctor">
             <button id="runDoctor" class="small" type="button">Run doctor</button>
             <div id="doctorList" class="list">
               <p class="empty-state muted">Run doctor to check this machine.</p>
@@ -201,8 +253,8 @@
             <p class="empty-state muted">Open a file, or pick a change to compare before and after.</p>
           </div>
           <div class="editor-modes">
-            <button id="viewFileBtn" class="small active" type="button">File</button>
-            <button id="viewDiffBtn" class="small" type="button">Before / after</button>
+            <button id="viewFileBtn" class="small active" type="button" aria-pressed="true">File</button>
+            <button id="viewDiffBtn" class="small" type="button" aria-pressed="false">Before / after</button>
           </div>
         </div>
         <pre id="codePane" class="code-pane is-empty">No file output yet.</pre>
@@ -226,7 +278,7 @@
             <button id="forkBtn" class="ghost small" type="button" disabled title="Fork to new session">Fork</button>
             <button id="compactBtn" class="ghost small" type="button" disabled title="Compact transcript">Compact</button>
             <button id="rewindBtn" class="ghost small" type="button" disabled title="View checkpoints">Rewind</button>
-            <button id="abortBtn" class="ghost small" type="button" disabled>Stop</button>
+            <button id="abortBtn" class="ghost small" type="button" disabled data-key="Esc">Stop</button>
           </div>
         </div>
         <div id="todoPanel" class="todo-panel hidden">
@@ -249,18 +301,51 @@
         <div id="mentionPalette" class="command-palette hidden" role="listbox" aria-label="File mentions">
           <div class="command-list" id="mentionList"></div>
         </div>
-        <div id="messages" class="messages">
-          <p class="empty-state muted">Open a folder, then ask InfaixCode to change the code.</p>
+        <div class="messages-wrap">
+          <div id="messages" class="messages" role="log" aria-live="off" aria-label="Transcript">
+            <p class="empty-state muted">Open a folder, then ask InfaixCode to change the code.</p>
+          </div>
+          <button id="jumpLatest" class="jump-latest hidden" type="button">Jump to latest</button>
         </div>
         <button id="approvalBanner" class="banner hidden" type="button"></button>
+        <section id="approvalCard" class="approval-card hidden" tabindex="-1" aria-labelledby="approvalTitle" aria-describedby="approvalReason">
+          <div class="approval-head">
+            <h3 id="approvalTitle">Approval needed</h3>
+            <span id="approvalCount" class="muted"></span>
+          </div>
+          <p class="approval-tool"><span class="muted">Tool</span> <strong id="approvalTool"></strong></p>
+          <pre id="approvalTarget" class="approval-target"></pre>
+          <p id="approvalReason" class="muted"></p>
+          <div class="approval-actions">
+            <button id="approvalAllow" class="primary" type="button">Allow</button>
+            <button id="approvalDeny" type="button">Deny</button>
+          </div>
+          <p class="approval-hint muted">With this card focused, press <kbd>y</kbd> to allow or <kbd>n</kbd> to deny.</p>
+        </section>
+        <div id="composerError" class="composer-error hidden" role="alert"></div>
         <form id="composer" class="composer">
           <label class="sr-only" for="input">Message</label>
           <textarea id="input" rows="3" placeholder="Ask about this folder. @ mentions a file. Enter to send, Shift+Enter for newline"></textarea>
-          <button id="sendBtn" type="submit">Send</button>
+          <button id="sendBtn" type="submit" data-key="Enter">Send</button>
         </form>
       </aside>
     </main>
 
+    <div id="cmdk" class="cmdk hidden" role="dialog" aria-modal="true" aria-labelledby="cmdkTitle">
+      <div id="cmdkGrab" class="sheet-grab" aria-hidden="true"></div>
+      <h2 id="cmdkTitle" class="sr-only">Command menu</h2>
+      <input id="cmdkInput" type="text" role="combobox" aria-expanded="true" aria-controls="cmdkList" aria-autocomplete="list" autocomplete="off" spellcheck="false" placeholder="Search actions, sessions and commands" />
+      <ul id="cmdkList" class="cmdk-list" role="listbox" aria-label="Results"></ul>
+      <p id="cmdkEmpty" class="empty-state muted hidden">No match.</p>
+      <p class="cmdk-foot muted"><kbd>↑</kbd> <kbd>↓</kbd> move, <kbd>Enter</kbd> run, <kbd>Esc</kbd> close</p>
+    </div>
+
+    <div id="undoToast" class="undo-toast hidden" role="status">
+      <span id="undoText"></span>
+      <button id="undoBtn" class="small" type="button">Undo</button>
+    </div>
+
+    <div id="tip" class="tip hidden" role="tooltip"></div>
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
     <script src="/app.js"></script>
   </body>

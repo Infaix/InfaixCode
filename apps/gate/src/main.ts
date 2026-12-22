@@ -21,6 +21,7 @@ import { estimateCost, evaluateEligibility } from "./eligibility.ts";
 import { checkBudget, settleUnfinished, recordUsage, release, reserve, incrementGrantUsage, getGrant } from "./ledger.ts";
 import { resolveProviderKey } from "./credentials.ts";
 import { PROVIDER_KIND, clampMaxTokens, forwardBody, parseGrant } from "./validate.ts";
+import { AutoSync } from "./autosync.ts";
 import { listCatalog, saveProviderKey } from "./accounts.ts";
 import {
   addProvider,
@@ -521,17 +522,33 @@ const server = createServer(async (req, res) => {
   }
 });
 
+const autoSync = new AutoSync(db, (id) => syncProvider(id), (line) => console.log(`[gate] ${line}`));
+
+/** At start, and every half hour in case another gate on this database crashed since. */
+function settle(running: boolean): void {
+  try {
+    const unfinished = settleUnfinished(db, running);
+    if (unfinished > 0) console.log(`[gate] counted ${unfinished} request(s) another run left unfinished`);
+  } catch (err) {
+    console.error(`[gate] unfinished requests were not counted: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+  }
+}
+const settleTimer = setInterval(() => settle(true), 30 * 60 * 1000);
+settleTimer.unref();
+
 server.listen(PORT, HOST, () => {
-  const unfinished = settleUnfinished(db);
-  if (unfinished > 0) console.log(`[gate] counted ${unfinished} request(s) a previous run left unfinished`);
+  settle(false);
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : PORT;
   ensureDir(dataPath("run"));
   writeJson(dataPath("run", "gate.json"), { port, pid: process.pid, startedAt: new Date().toISOString() }, { mode: 0o600 });
   console.log(`[gate] listening on http://${HOST}:${port}`);
+  autoSync.start();
 });
 
 function shutdown(): void {
+  autoSync.stop();
+  clearInterval(settleTimer);
   server.close(() => {
     try {
       db.close();

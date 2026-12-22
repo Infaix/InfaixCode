@@ -12,6 +12,7 @@ import {
   forkSession,
   getProject,
   getSession,
+  getSettings,
   lastSessionForProject,
   listCheckpoints,
   listSessionChanges,
@@ -28,6 +29,7 @@ import type { HookConfig, HookEvent } from "#runtime";
 import { loadInstructionSet } from "./instructions.ts";
 import { loadSettings } from "./settings.ts";
 import type { InfaixSettings } from "./settings.ts";
+import { eccAgents, eccAgentsFor, eccCommands } from "./ecc.ts";
 import { loadSubagents, loadSubagentsWithErrors, runTask } from "./subagents.ts";
 import { BUILTIN_COMMANDS, expandCommand, loadCommandsWithErrors } from "./commands.ts";
 import { initProject } from "./init.ts";
@@ -149,7 +151,7 @@ async function handleGlobalRoute(ctx: HarnessRouteContext, req: IncomingMessage,
     }
     const root = projectRootParam(url);
     const { commands } = loadCommandsWithErrors({ projectRoot: root, userConfigDir: infaixHome(), includeProject: isTrusted(root) });
-    const custom = [...commands.values()].map((c) => ({ name: `/${c.name}`, description: c.description, argumentHint: c.argumentHint, source: c.scope }));
+    const custom = [...commands.values(), ...(ctx.getSettings().ecc ? eccCommands().values() : [])].map((c) => ({ name: `/${c.name}`, description: c.description, argumentHint: c.argumentHint, source: c.scope }));
     sendJson(res, 200, [...builtins, ...custom]);
     return true;
   }
@@ -163,14 +165,14 @@ async function handleGlobalRoute(ctx: HarnessRouteContext, req: IncomingMessage,
     const { agents, errors } = loadSubagentsWithErrors({ projectRoot: root, userConfigDir: infaixHome() });
     const trusted = isTrusted(root);
     sendJson(res, 200, {
-      agents: [...agents.values()].map((a) => ({
+      agents: [...agents.values(), ...(ctx.getSettings().ecc ? eccAgents().values() : [])].map((a) => ({
         name: a.name,
         description: a.description,
         model: a.model,
         tools: a.tools,
         scope: a.scope,
         source: a.source,
-        active: a.scope === "user" || trusted,
+        active: a.scope !== "project" || trusted,
       })),
       errors,
     });
@@ -255,7 +257,7 @@ async function handleSessionExtras(
     const name = typeof body.name === "string" ? body.name.replace(/^\//, "") : "";
     const trusted = isTrusted(project.rootPath);
     const { commands } = loadCommandsWithErrors({ projectRoot: project.rootPath, userConfigDir: infaixHome(), includeProject: trusted });
-    const def = commands.get(name);
+    const def = commands.get(name) ?? (ctx.getSettings().ecc ? eccCommands().get(name) : undefined);
     if (!def) throw new ApiError(ErrorCodes.NOT_FOUND, `unknown command '/${name}'`, 404);
     const settings = ctx.getSettings();
     const prepared = prepareRun(project.rootPath, settings);
@@ -289,6 +291,7 @@ export function prepareRun(projectRoot: string, dbSettings: Settings, cli?: Infa
   const userConfigDir = infaixHome();
   const { settings, policy } = loadSettings({ userConfigDir, repoRoot: projectRoot, cli, repoTrusted: trusted });
   const agents = [...loadSubagents({ projectRoot, userConfigDir }).values()].filter((a) => trusted || a.scope === "user");
+  if (dbSettings.ecc) agents.push(...eccAgentsFor(projectRoot));
   return {
     model: settings.model,
     mode: settings.permissionMode,
@@ -326,11 +329,12 @@ export function subagentRunner(
   createRoute: (sessionId: string, model: string, budgetUsd: number, parentSessionId: string) => Promise<{ token: string; contextLimit?: number }>,
 ): NonNullable<SupervisorDeps["runTask"]> {
   return async (parent, task) => {
-    const agents = new Map(
-      [...loadSubagents({ projectRoot: parent.projectRoot, userConfigDir: infaixHome() })].filter(
+    const agents = new Map([
+      ...(getSettings(db).ecc ? eccAgents() : []),
+      ...[...loadSubagents({ projectRoot: parent.projectRoot, userConfigDir: infaixHome() })].filter(
         ([, def]) => def.scope === "user" || isTrusted(parent.projectRoot),
       ),
-    );
+    ]);
     const result = await runTask(
       { subagent: task.subagent, prompt: task.prompt },
       {

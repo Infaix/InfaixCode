@@ -103,6 +103,23 @@ describe("gate per-route budget slice (HF-08)", () => {
     assert.ok(Math.abs(grantsWithPending(db)[0].usedUsd - 0.2) < 1e-9);
   });
 
+  it("books a crashed request today and leaves another running gate's requests alone", () => {
+    withPolicy({ maxUsdPerSession: 5, maxUsdPerDay: 1 }, () => {
+      const db = openGateDb(":memory:");
+      reserve(db, "yesterday", "a", "m", 0.6);
+      db.prepare("UPDATE reservations SET created_at = ?").run(new Date(Date.now() - 24 * 3_600_000).toISOString());
+      reserve(db, "other-gate", "a", "m", 0.1);
+      // The parent process stands in for a second gate: alive, and not this one.
+      db.prepare("UPDATE reservations SET pid = ? WHERE id = 'other-gate'").run(process.ppid);
+      assert.equal(settleUnfinished(db), 1);
+      reserve(db, "mine", "a", "m", 0);
+      assert.equal(settleUnfinished(db, true), 0, "a running gate never books its own live requests");
+      release(db, "mine");
+      assert.equal((db.prepare("SELECT id FROM reservations").get() as { id: string }).id, "other-gate");
+      assert.equal(checkBudget(db, "b", 0.35).allowed, false);
+    });
+  });
+
   it("upgrades a gate database from before these columns existed", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ix-old-db-"));
     try {

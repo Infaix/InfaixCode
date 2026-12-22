@@ -11,7 +11,7 @@ export interface SubagentDefinition {
   disallowedTools?: string[];
   systemPrompt: string;
   source: string;
-  scope: "project" | "user";
+  scope: "project" | "user" | "ecc";
 }
 
 export const READ_ONLY_TOOLS = ["read", "ls", "grep", "glob"];
@@ -110,6 +110,11 @@ export function parseSubagentFile(file: string, scope: "project" | "user"): Suba
 
   // Extract name from frontmatter or file basename
   const name = typeof data.name === "string" ? data.name : path.basename(file, ".md");
+
+  // ecc: names always mean the built-in pack, so a project cannot swap one for its own prompt.
+  if (/^ecc:/i.test(name.trim())) {
+    throw new Error(`SubagentDefinition uses the reserved ecc: prefix in ${file}`);
+  }
 
   // description is required
   if (typeof data.description !== "string") {

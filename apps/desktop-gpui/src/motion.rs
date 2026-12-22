@@ -49,6 +49,13 @@ impl Tween {
         self.start = Instant::now();
     }
 
+    /// Moves there at once, for a value that follows the pointer.
+    pub fn jump(&mut self, value: f64) {
+        self.from = value;
+        self.to = value;
+        self.start = Instant::now();
+    }
+
     pub fn target(&self) -> f64 {
         self.to
     }

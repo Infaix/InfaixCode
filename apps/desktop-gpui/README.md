@@ -11,12 +11,20 @@ The engine, spend gate, and worker stay in Node. Provider keys stay in the gate.
 | Key | Action |
 |---|---|
 | Enter | Send (Run in the terminal box) |
+| Shift+Enter | New line in the message box |
+| Ctrl+. | Stop the running turn |
+| Ctrl+Shift+M | Choose a model: search every synced model, or show free ones only |
+| Ctrl+Y / Ctrl+N | Allow / deny the tool call that is waiting |
+| Up / Down | Move in the model and file lists |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | Chat / Dev / Cowork |
 | Ctrl+T | Switch dark and light (wipe) |
-| Ctrl+K | Commands strip |
+| Ctrl+K | Command menu: search actions, sessions and `/ecc:` commands |
+| Ctrl+Shift+N | New session |
+| Tab, then Enter or Delete on a session | Open it, or hide it (with Undo) |
+| Alt+Left, mouse back button | Back to where you were. Hold the mouse button to peek, Esc cancels |
 | Ctrl+[ / Ctrl+] | Previous / next model in the Chat carousel |
 | Ctrl+M | Reduce motion on or off |
-| Esc | Close the commands strip, the skills sheet, the file finder, an open swipe |
+| Esc | Close the open sheet, the review, an open swipe |
 | Tab / Shift+Tab | Move between controls; Enter or Space presses the focused one |
 | Ctrl+Space | Voice input on or off (offline, Windows speech recognition) |
 | Ctrl+/ | Skills sheet: pin up to four Infaix skills to your messages |
@@ -29,6 +37,21 @@ Chat session rows: drag left to reveal Open and Hide. Hide only removes the row 
 Settings (avatar, top right) are saved to `~/.infaix/desktop.json`: name, theme, reduced motion, text size, voice language, default rounds, default skills, default model.
 
 Set `INFAIX_REDUCED_MOTION=1` to start with motion off. The motion rules are in `DESIGN.md`.
+
+## Models
+
+The gate refreshes every provider's model list by itself: at start and then every half hour for lists older than six hours. `infaix models sync` still forces it.
+
+## ECC
+
+[ECC](https://github.com/affaan-m/ECC) (MIT) is built in as text: 278 skills, 22 rule sets, 70 subagents and 66 commands, listed in `apps/engine/ecc/SOURCE.md`. Its scripts and hooks are not included and nothing from it runs by itself.
+
+- **Skills and rules:** Ctrl+/, source ECC.
+- **Commands:** type `/ecc:plan add a login page`, or find them with Ctrl+K. Also in the CLI, where Tab completes them.
+- **Subagents:** the agent is offered seven general ones plus the specialists for your project's language, and can call the rest by name. Each uses your model, at most $0.50, and counts towards the session cap.
+- **Off switch:** Settings, Skills, "ECC subagents and commands".
+
+Update it with `node scripts/vendor-ecc.mjs <unpacked ECC folder> <commit>`.
 
 ## Launch
 

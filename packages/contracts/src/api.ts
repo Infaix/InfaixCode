@@ -58,6 +58,8 @@ export interface Settings {
   mode: "default" | "accept-edits" | "plan" | "bypass";
   maxTurns: number;
   instructions: boolean;
+  /** Offer the built-in ECC subagents and commands. */
+  ecc: boolean;
 }
 
 export const defaultSettings: Settings = {
@@ -65,6 +67,7 @@ export const defaultSettings: Settings = {
   mode: "default",
   maxTurns: 12,
   instructions: true,
+  ecc: true,
 };
 
 export interface RunRequest {

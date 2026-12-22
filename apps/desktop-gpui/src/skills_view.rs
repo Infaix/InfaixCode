@@ -8,9 +8,11 @@ pub const MAX_PINNED: usize = 4;
 
 impl Shell {
     pub(crate) fn open_skills(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.skills_open = !self.skills_open;
-        self.quick_open = false;
+        let open = !self.skills_open;
+        self.close_sheets();
+        self.skills_open = open;
         if self.skills_open {
+            self.sheet_opened();
             if self.skills.is_none() && matches!(self.engine, Engine::Ready) {
                 self.send_cmd(Cmd::Skills { root: self.project_root.clone() });
             }
@@ -40,10 +42,10 @@ impl Shell {
         let pages = rows.len().div_ceil(PAGE).max(1);
         let page = self.skill_page.min(pages - 1);
         let body: AnyElement = match &self.skills {
-            None => div().p(px(16.)).text_color(t.muted).child(match self.engine {
-                Engine::Ready => "Loading skills.",
-                _ => "Skills load when the engine is ready.",
-            }).into_any_element(),
+            None => {
+                let waiting = if matches!(self.engine, Engine::Ready) { "Loading skills." } else { "Skills load when the engine is ready." };
+                div().p(px(16.)).child(self.load_state(t, "skills", waiting, cx)).into_any_element()
+            }
             Some(_) if rows.is_empty() => div()
                 .p(px(16.))
                 .text_color(t.muted)
@@ -111,38 +113,19 @@ impl Shell {
             }))
         };
         let total = self.skills.as_ref().map(Vec::len).unwrap_or(0);
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(alpha(t.bg, 0.72))
-            .flex()
-            .items_start()
-            .justify_center()
-            .pt(px(72.))
-            .child(
-                div()
+        let sheet = div()
                     .id("skills-sheet")
-                    .occlude()
                     .role(gpui::Role::Dialog)
                     .aria_label("Skills")
                     .w(px(640.))
-                    .max_h(px(620.))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(4.))
-                    .bg(t.panel)
-                    .border_1()
-                    .border_color(t.line)
-                    .shadow_lg()
+                    .max_h(px(600.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .px(px(16.))
-                            .pt(px(14.))
+                            .pt(px(2.))
                             .child(
                                 div()
                                     .flex()
@@ -177,6 +160,7 @@ impl Shell {
                             .child(source("src-all", "All", None, cx))
                             .child(source("src-official", "Infaix", Some("official"), cx))
                             .child(source("src-third", "Third party", Some("third-party"), cx))
+                            .child(source("src-ecc", "ECC", Some("ecc"), cx))
                             .child(source("src-mine", "Mine", Some("mine"), cx)),
                     )
                     .child(div().id("skills-list").flex_1().min_h_0().overflow_y_scroll().child(body))
@@ -225,8 +209,7 @@ impl Shell {
                                             })),
                                     ),
                             ),
-                    ),
-            )
-            .into_any_element()
+                    );
+        self.backdrop(t, sheet, cx)
     }
 }

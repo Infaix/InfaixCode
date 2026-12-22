@@ -230,6 +230,20 @@ impl Shell {
                             cx.notify();
                         })),
                     ))
+                    .child(match self.ecc {
+                        None => self.setting_row(t, "ECC subagents and commands", "Loading.", div()),
+                        Some(on) => self.setting_row(
+                            t,
+                            "ECC subagents and commands",
+                            "The agent may hand work to reviewers and planners. Each one uses your model and counts towards your spending caps. Adds /ecc: commands.",
+                            widgets::toggle(t, "ecc", "ECC subagents and commands", on).on_click(cx.listener(move |this, _, _, cx| {
+                                this.ecc = Some(!on);
+                                this.send_cmd(Cmd::EngineSettings { ecc: Some(!on) });
+                                this.send_cmd(Cmd::Commands { root: this.project_root.clone() });
+                                cx.notify();
+                            })),
+                        ),
+                    })
                     .child(self.setting_row(
                         t,
                         "Keep these for new sessions",
@@ -242,7 +256,7 @@ impl Shell {
                         })),
                     ))
                     .child(div().py(px(8.)).text_size(px(12.)).text_color(t.muted).child(
-                        "Built-in skills come from github.com/Infaix/Skills (MIT). Add your own as folders with a SKILL.md under ~/.infaix/skills.",
+                        "Built-in skills come from github.com/Infaix/Skills and github.com/affaan-m/ECC (both MIT). Add your own as folders with a SKILL.md under ~/.infaix/skills.",
                     ))
                     .into_any_element()
             }

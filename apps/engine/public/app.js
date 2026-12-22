@@ -6,6 +6,47 @@ const el = (tag, className, text) => {
   return node;
 };
 
+const PIN_LIMIT = 4;
+const FOLLOW_PX = 64;
+const DIFF_CELL_LIMIT = 2_000_000;
+const DIFF_TOO_BIG = "This change is too large for a line diff. Open the file in File view instead.";
+const MISSION_ACTIVE = new Set(["running", "waiting"]);
+const MISSION_STOPPABLE = new Set(["running", "waiting", "paused"]);
+const MISSION_RESUMABLE = new Set(["paused", "stopped", "stuck", "exhausted", "failed"]);
+const MISSION_LABELS = {
+  running: "running",
+  waiting: "waiting",
+  done: "done",
+  stuck: "stuck",
+  exhausted: "out of rounds",
+  paused: "paused",
+  stopped: "stopped",
+  failed: "failed",
+};
+const SKILL_SOURCES = { official: "built in", "third-party": "third party", ecc: "ecc", user: "user", project: "project" };
+const SKILL_PAGE = 50;
+const SEND_TIMEOUT_MS = 20000;
+const SKELETON_DELAY_MS = 150;
+const PREFETCH_DELAY_MS = 80;
+const UNDO_MS = 6000;
+const reducedMotion = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : { matches: false };
+
+function newKey() {
+  if (window.crypto?.randomUUID) return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function loadPinnedSkills() {
+  try {
+    const value = JSON.parse(localStorage.getItem("infaix_pinned_skills") || "[]");
+    return Array.isArray(value) ? value.filter((id) => typeof id === "string").slice(0, PIN_LIMIT) : [];
+  } catch {
+    return [];
+  }
+}
+
 const state = {
   token: "",
   sessions: [],
@@ -16,10 +57,10 @@ const state = {
   approvals: [],
   usage: [],
   source: null,
-  live: null,
-  running: false,
+  runs: new Set(),
+  stopping: new Set(),
   todos: [],
-  contextPct: null,
+  contextBySession: {},
   commands: [],
   paletteOpen: false,
   paletteFocused: -1,
@@ -33,6 +74,27 @@ const state = {
   openTabs: [],
   editorMode: "file",
   activeChange: "",
+  live: null,
+  liveText: "",
+  livePending: 0,
+  missions: [],
+  missionsError: "",
+  skills: [],
+  skillsError: "",
+  pinned: loadPinnedSkills(),
+  skillsStale: "",
+  skillSource: "all",
+  skillLimit: SKILL_PAGE,
+  transcripts: new Map(),
+  pending: [],
+  sendAttempt: null,
+  missionAttempt: null,
+  refreshing: new Set(),
+  pickerProvider: "",
+  picker: { last: null, pending: null },
+  undo: null,
+  cmdk: { items: [], index: 0, returnTo: null, open: false },
+  prefetchTimer: 0,
 };
 
 const CODE_PANE_TOOLS = new Set(["write", "edit", "multi_edit", "read", "bash", "ls"]);
@@ -45,7 +107,23 @@ function setEmptyState(container, text) {
   container.replaceChildren(el("p", "empty-state muted", text));
 }
 
-const THEMES = ["hermes", "studio", "ocean", "sky", "tree", "city", "cyberpunk", "gaming"];
+function errorBlock(message, retry) {
+  const card = el("div", "card");
+  card.setAttribute("role", "alert");
+  card.append(el("div", null, message));
+  const button = el("button", "small", "Retry");
+  button.type = "button";
+  button.onclick = () => void retry();
+  card.append(button);
+  return card;
+}
+
+const THEMES = ["brand", "sky", "studio", "ocean", "tree", "city", "cyberpunk", "gaming"];
+
+function normalizeTheme(name) {
+  if (name === "hermes") return "brand";
+  return THEMES.includes(name) ? name : "brand";
+}
 
 function formatTokens(n) {
   return Number(n || 0).toLocaleString();
@@ -61,7 +139,7 @@ function periodLine(period) {
 }
 
 function applyTheme(name) {
-  const theme = THEMES.includes(name) ? name : "hermes";
+  const theme = normalizeTheme(name);
   document.documentElement.dataset.theme = theme;
   localStorage.setItem("infaix_theme", theme);
   const select = $("#themeSelect");
@@ -72,6 +150,8 @@ function setEditorMode(mode) {
   state.editorMode = mode === "diff" ? "diff" : "file";
   $("#viewFileBtn").classList.toggle("active", state.editorMode === "file");
   $("#viewDiffBtn").classList.toggle("active", state.editorMode === "diff");
+  $("#viewFileBtn").setAttribute("aria-pressed", state.editorMode === "file" ? "true" : "false");
+  $("#viewDiffBtn").setAttribute("aria-pressed", state.editorMode === "diff" ? "true" : "false");
   $("#codePane").classList.toggle("hidden", state.editorMode !== "file");
   $("#diffView").classList.toggle("hidden", state.editorMode !== "diff");
 }
@@ -82,8 +162,11 @@ function rememberTab(path) {
   const tabs = $("#editorTabs");
   tabs.replaceChildren();
   for (const tabPath of state.openTabs) {
-    const button = el("button", `editor-tab${tabPath === path ? " active" : ""}`, tabPath);
+    const selected = tabPath === path;
+    const button = el("button", `editor-tab${selected ? " active" : ""}`, tabPath);
     button.type = "button";
+    button.setAttribute("role", "tab");
+    button.setAttribute("aria-selected", selected ? "true" : "false");
     button.onclick = () => void previewFile(tabPath).catch((err) => toast(err.message, true));
     tabs.append(button);
   }
@@ -111,17 +194,28 @@ function showCodePane(name, output, ok) {
   pane.textContent = output ? `${name}\n${output}` : name;
 }
 
+function setSelectedTab(tabs, selected) {
+  for (const tab of tabs) {
+    const on = tab.dataset.tab === selected || tab.dataset.rail === selected;
+    tab.classList.toggle("active", on);
+    tab.setAttribute("aria-selected", on ? "true" : "false");
+    tab.tabIndex = on ? 0 : -1;
+  }
+}
+
 function showTab(name) {
   showRail("tools");
-  document.querySelectorAll(".tabs button").forEach((button) => button.classList.toggle("active", button.dataset.tab === name));
+  setSelectedTab(document.querySelectorAll(".tabs [data-tab]"), name);
   document.querySelectorAll(".tab-body").forEach((panel) => panel.classList.toggle("hidden", panel.dataset.panel !== name));
+  if (name === "missions") void refreshMissions();
+  if (name === "skills") void refreshSkills();
 }
 
 function showRail(name) {
   document.body.classList.remove("explorer-collapsed");
   $("#toggleExplorer").setAttribute("aria-pressed", "false");
   $("#toggleExplorer").textContent = "Hide side";
-  document.querySelectorAll(".activity button[data-rail]").forEach((button) => button.classList.toggle("active", button.dataset.rail === name));
+  setSelectedTab(document.querySelectorAll(".activity [data-rail]"), name);
   $("#filesRail").classList.toggle("hidden", name !== "files");
   $("#sessionsRail").classList.toggle("hidden", name !== "sessions");
   $("#changesRail").classList.toggle("hidden", name !== "changes");
@@ -140,10 +234,6 @@ function setProjectRoot(root) {
     const parts = state.projectRoot.replace(/\\/g, "/").split("/").filter(Boolean);
     label.textContent = parts[parts.length - 1] || "Files";
   }
-}
-
-function setAbortEnabled(enabled) {
-  $("#abortBtn").disabled = !enabled;
 }
 
 function tokenFromUrl() {
@@ -175,15 +265,24 @@ function toast(message, isError = false) {
   const node = $("#toast");
   node.textContent = message;
   node.className = `toast${isError ? " error" : ""}`;
+  node.setAttribute("role", isError ? "alert" : "status");
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => node.classList.add("hidden"), 4000);
 }
 
 async function req(path, options = {}) {
-  const response = await fetch(path, {
-    ...options,
-    headers: { "content-type": "application/json", authorization: `Bearer ${state.token}`, ...(options.headers || {}) },
-  });
+  let response;
+  try {
+    response = await fetch(path, {
+      ...options,
+      headers: { "content-type": "application/json", authorization: `Bearer ${state.token}`, ...(options.headers || {}) },
+    });
+  } catch (err) {
+    // Network failure or timeout: the request may or may not have reached the engine.
+    const failure = new Error(err?.name === "AbortError" ? "The engine did not answer in time." : "Cannot reach the engine.");
+    failure.network = true;
+    throw failure;
+  }
   const text = await response.text();
   let data = null;
   try {
@@ -205,8 +304,107 @@ function setStatus(status, label) {
   node.textContent = label || status;
 }
 
+// Loading helpers. A region shows skeleton rows only after 150 ms and only when it has no data yet.
+function startLoading(region, kind, hasData, count = 4) {
+  region.setAttribute("aria-busy", "true");
+  let timer = 0;
+  if (!hasData) {
+    timer = setTimeout(() => {
+      region.replaceChildren(...skeletonRows(kind, count));
+    }, SKELETON_DELAY_MS);
+  }
+  return () => {
+    clearTimeout(timer);
+    region.setAttribute("aria-busy", "false");
+  };
+}
+
+function skeletonRows(kind, count) {
+  const rows = [];
+  for (let i = 0; i < count; i += 1) {
+    const row = el("div", `skeleton skeleton-${kind}`);
+    row.setAttribute("aria-hidden", "true");
+    row.append(el("span", "sk-line sk-wide"));
+    row.append(el("span", "sk-line sk-narrow"));
+    rows.push(row);
+  }
+  return rows;
+}
+
+// Stale-while-revalidate: the "Refreshing" badge shows while any refresh runs.
+function setRefreshing(key, on) {
+  if (on) state.refreshing.add(key);
+  else state.refreshing.delete(key);
+  $("#refreshing").classList.toggle("hidden", state.refreshing.size === 0);
+}
+
+// A failed refresh keeps the old data and says so inside the region.
+function setStaleNote(region, message) {
+  region.querySelector(".stale-note")?.remove();
+  if (!message) return;
+  const note = el("p", "stale-note", `Showing saved data. Refresh failed: ${message}`);
+  note.setAttribute("role", "status");
+  region.prepend(note);
+}
+
+function withTransition(change) {
+  if (!document.startViewTransition || reducedMotion.matches) {
+    change();
+    return;
+  }
+  document.startViewTransition(change);
+}
+
+// Undo toast: shown for at least 6 s after an action that removed or hid something.
+function showUndo(message, undo) {
+  clearTimeout(showUndo.timer);
+  state.undo = undo;
+  $("#undoText").textContent = message;
+  $("#undoToast").classList.remove("hidden");
+  showUndo.timer = setTimeout(hideUndo, UNDO_MS);
+}
+
+function hideUndo() {
+  clearTimeout(showUndo.timer);
+  state.undo = null;
+  $("#undoToast").classList.add("hidden");
+}
+
+// Tooltip with a key hint for every [data-key] control.
+function showTip(target) {
+  const tip = $("#tip");
+  tip.replaceChildren(document.createTextNode(target.getAttribute("aria-label") || target.textContent.trim()), document.createTextNode(" "), el("kbd", null, target.dataset.key));
+  const rect = target.getBoundingClientRect();
+  tip.style.left = `${Math.max(8, rect.left)}px`;
+  tip.style.top = `${rect.bottom + 6}px`;
+  tip.classList.remove("hidden");
+}
+
+function hideTip() {
+  $("#tip").classList.add("hidden");
+}
+
 async function refreshSessions() {
-  state.sessions = await req("/v1/sessions");
+  const list = $("#sessionList");
+  const done = startLoading(list, "session", state.sessions.length > 0);
+  setRefreshing("sessions", true);
+  try {
+    state.sessions = await req("/v1/sessions");
+  } catch (err) {
+    done();
+    setRefreshing("sessions", false);
+    if (state.sessions.length === 0) setEmptyState(list, err.message);
+    else setStaleNote(list, err.message);
+    if (state.sessions.length === 0) throw err;
+    return;
+  }
+  done();
+  setRefreshing("sessions", false);
+  setStaleNote(list, "");
+  renderSessionList();
+}
+
+function renderSessionList() {
   const list = $("#sessionList");
   list.replaceChildren();
   if (state.sessions.length === 0) {
@@ -218,7 +416,13 @@ async function refreshSessions() {
     button.type = "button";
     button.append(el("span", "title", session.title || "Untitled"));
     button.append(el("span", "meta", `${session.status} · ${new Date(session.updatedAt).toLocaleTimeString()}`));
+    if (isRunning(session.id)) button.append(el("span", "meta", "running"));
     button.onclick = () => openSession(session.id);
+    // Prefetch the transcript after 80 ms of hover or focus.
+    button.addEventListener("pointerenter", () => schedulePrefetch(session.id));
+    button.addEventListener("pointerleave", cancelPrefetch);
+    button.addEventListener("focus", () => schedulePrefetch(session.id));
+    button.addEventListener("blur", cancelPrefetch);
     list.append(button);
   }
   const live = state.current && state.sessions.find((session) => session.id === state.current.id);
@@ -244,15 +448,98 @@ async function refreshSettings() {
 
 async function refreshModels() {
   const list = $("#modelsList");
+  const done = startLoading(list, "model", state.models.length > 0);
+  setRefreshing("models", true);
   try {
     state.models = await req("/v1/models");
   } catch (err) {
-    setEmptyState(list, err.message);
-    throw err;
+    done();
+    setRefreshing("models", false);
+    if (state.models.length === 0) {
+      setEmptyState(list, err.message);
+      throw err;
+    }
+    setStaleNote(list, err.message);
+    return;
   }
+  done();
+  setRefreshing("models", false);
+  setStaleNote(list, "");
+  renderProviderColumn();
+  renderModelCards();
+}
+
+// Model picker: providers on the left, the chosen provider's models on the right.
+function modelsForPicker() {
+  return state.models.filter((model) => (model.providerId || "other") === state.pickerProvider);
+}
+
+function renderProviderColumn() {
+  const column = $("#providerColumn");
+  column.replaceChildren();
+  const counts = new Map();
+  for (const model of state.models) {
+    const id = model.providerId || "other";
+    counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  if (counts.size === 0) return;
+  if (!counts.has(state.pickerProvider)) state.pickerProvider = [...counts.keys()][0];
+  for (const [id, count] of counts) {
+    const provider = state.providers.find((item) => item.id === id);
+    const label = provider?.name || provider?.kind || id;
+    const button = el("button", "provider-pick");
+    button.type = "button";
+    button.dataset.provider = id;
+    button.setAttribute("aria-pressed", id === state.pickerProvider ? "true" : "false");
+    button.append(el("span", null, label), el("span", "muted tabular", ` ${count}`));
+    button.addEventListener("pointerenter", (event) => pickerHover(id, event));
+    button.addEventListener("focus", () => selectPickerProvider(id));
+    button.onclick = () => selectPickerProvider(id);
+    column.append(button);
+  }
+}
+
+function selectPickerProvider(id) {
+  if (state.pickerProvider === id && state.picker.pending === null) return;
+  state.picker.pending = null;
+  state.pickerProvider = id;
+  for (const button of document.querySelectorAll(".provider-pick")) {
+    button.setAttribute("aria-pressed", button.dataset.provider === id ? "true" : "false");
+  }
+  renderModelCards();
+}
+
+// Safe triangle: while the pointer moves from the provider list toward the model list,
+// the row does not change. The change waits until the pointer leaves the triangle.
+function inSafeTriangle(p, prev, rect) {
+  const a = prev;
+  const b = { x: rect.left, y: rect.top };
+  const c = { x: rect.left, y: rect.bottom };
+  const sign = (p1, p2, p3) => (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
+  const d1 = sign(p, a, b);
+  const d2 = sign(p, b, c);
+  const d3 = sign(p, c, a);
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(hasNeg && hasPos);
+}
+
+function pickerHover(id, event) {
+  const rect = $("#modelsList").getBoundingClientRect();
+  const prev = state.picker.last;
+  const now = { x: event.clientX, y: event.clientY };
+  if (prev && inSafeTriangle(now, prev, rect)) {
+    state.picker.pending = id;
+    return;
+  }
+  selectPickerProvider(id);
+}
+
+function renderModelCards() {
+  const list = $("#modelsList");
   list.replaceChildren();
   if (state.models.length === 0) list.append(el("p", "empty-state muted", "No models yet. Add a provider, then sync."));
-  for (const model of state.models) {
+  for (const model of modelsForPicker()) {
     const card = el("div", "card");
     const head = el("div", "head");
     head.append(el("span", "mono", model.route));
@@ -477,7 +764,7 @@ function renderProviderCard(entry) {
     const link = el("a", "docs-link", "Get a key");
     link.href = entry.docsUrl;
     link.target = "_blank";
-    link.rel = "noopener";
+    link.rel = "noopener noreferrer";
     head.append(link);
   }
   card.append(head);
@@ -579,7 +866,13 @@ async function refreshFiles() {
   }
   try {
     const query = new URLSearchParams({ root: state.projectRoot, path: state.filePath || "" });
-    const data = await req(`/v1/files?${query}`);
+    const done = startLoading(list, "file", list.querySelectorAll(".file-item").length > 0);
+    let data;
+    try {
+      data = await req(`/v1/files?${query}`);
+    } finally {
+      done();
+    }
     list.replaceChildren();
     if (!data.entries?.length) {
       setEmptyState(list, "This folder is empty.");
@@ -615,21 +908,82 @@ async function previewFile(relative) {
   rememberTab(data.path);
 }
 
+// Line diff: LCS over whole lines. Above the size limit the panes show a plain note.
+function lineOps(a, b) {
+  const m = a.length;
+  const n = b.length;
+  if (m * n > DIFF_CELL_LIMIT) return null;
+  const w = n + 1;
+  const dp = new Uint32Array((m + 1) * w);
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      dp[i * w + j] = a[i] === b[j] ? dp[(i + 1) * w + j + 1] + 1 : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+    }
+  }
+  const ops = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      ops.push(["eq", a[i]]);
+      i += 1;
+      j += 1;
+    } else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) {
+      ops.push(["del", a[i]]);
+      i += 1;
+    } else {
+      ops.push(["add", b[j]]);
+      j += 1;
+    }
+  }
+  while (i < m) ops.push(["del", a[i++]]);
+  while (j < n) ops.push(["add", b[j++]]);
+  return ops;
+}
+
+// Changed lines between two unchanged lines are paired side by side.
+function diffRows(ops) {
+  const rows = [];
+  let dels = [];
+  let adds = [];
+  const flush = () => {
+    const count = Math.max(dels.length, adds.length);
+    for (let t = 0; t < count; t += 1) {
+      rows.push({ l: t < dels.length ? dels[t] : null, r: t < adds.length ? adds[t] : null, same: false });
+    }
+    dels = [];
+    adds = [];
+  };
+  for (const [type, text] of ops) {
+    if (type === "eq") {
+      flush();
+      rows.push({ l: text, r: text, same: true });
+    } else if (type === "del") {
+      dels.push(text);
+    } else {
+      adds.push(text);
+    }
+  }
+  flush();
+  return rows;
+}
+
 function renderDiffLines(before, after) {
-  const left = String(before ?? "").split("\n");
-  const right = String(after ?? "").split("\n");
-  const max = Math.max(left.length, right.length);
   const beforePane = $("#diffBefore");
   const afterPane = $("#diffAfter");
   beforePane.replaceChildren();
   afterPane.replaceChildren();
-  for (let i = 0; i < max; i += 1) {
-    const a = left[i];
-    const b = right[i];
-    const leftLine = el("span", `diff-line${a !== b ? " del" : ""}`, a ?? "");
-    const rightLine = el("span", `diff-line${a !== b ? " add" : ""}`, b ?? "");
-    beforePane.append(leftLine, document.createTextNode("\n"));
-    afterPane.append(rightLine, document.createTextNode("\n"));
+  const ops = lineOps(String(before ?? "").split("\n"), String(after ?? "").split("\n"));
+  if (!ops) {
+    beforePane.textContent = DIFF_TOO_BIG;
+    afterPane.textContent = DIFF_TOO_BIG;
+    return;
+  }
+  for (const row of diffRows(ops)) {
+    const leftClass = row.same ? "" : row.l === null ? " empty" : " del";
+    const rightClass = row.same ? "" : row.r === null ? " empty" : " add";
+    beforePane.append(el("span", `diff-line${leftClass}`, row.l ?? ""), "\n");
+    afterPane.append(el("span", `diff-line${rightClass}`, row.r ?? ""), "\n");
   }
 }
 
@@ -765,23 +1119,58 @@ async function refreshProviders() {
   }
 }
 
+// Approvals: the card above the composer shows the first pending request.
+function renderApprovalCard() {
+  const card = $("#approvalCard");
+  const banner = $("#approvalBanner");
+  const first = state.approvals[0];
+  if (!first) {
+    card.classList.add("hidden");
+    card.dataset.id = "";
+    banner.classList.add("hidden");
+    return;
+  }
+  const request = first.request || {};
+  const tool = request.tool || request.name || "tool";
+  $("#approvalTool").textContent = tool;
+  $("#approvalTarget").textContent = request.command || request.path || "(no command or path given)";
+  $("#approvalReason").textContent = request.reason || "No reason given.";
+  $("#approvalCount").textContent = state.approvals.length > 1 ? `1 of ${state.approvals.length}` : "";
+  card.dataset.id = first.id;
+  card.classList.remove("hidden");
+  banner.textContent = `Approval waiting: ${tool}. Open to allow or deny.`;
+  banner.classList.remove("hidden");
+}
+
+async function decideApproval(id, approved) {
+  if (!id) return;
+  const buttons = [$("#approvalAllow"), $("#approvalDeny")];
+  buttons.forEach((button) => (button.disabled = true));
+  try {
+    await req(`/v1/approvals/${encodeURIComponent(id)}/decide`, { method: "POST", body: JSON.stringify({ approved }) });
+    await refreshApprovals();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    buttons.forEach((button) => (button.disabled = false));
+  }
+}
+
 async function refreshApprovals() {
   const list = $("#approvalsList");
   try {
     state.approvals = await req("/v1/approvals?status=pending");
   } catch (err) {
     setEmptyState(list, err.message);
+    renderApprovalCard();
     throw err;
   }
   list.replaceChildren();
-  const banner = $("#approvalBanner");
+  renderApprovalCard();
   if (state.approvals.length === 0) {
     list.append(el("p", "empty-state muted", "No pending approvals."));
-    banner.classList.add("hidden");
     return;
   }
-  banner.textContent = `${state.approvals.length} tool approval(s) waiting.`;
-  banner.classList.remove("hidden");
   for (const approval of state.approvals) {
     const card = el("div", "card");
     const request = approval.request || {};
@@ -790,17 +1179,10 @@ async function refreshApprovals() {
     card.append(el("div", null, `${tool} · ${target}`));
     card.append(el("div", "mono", request.reason || "approval required"));
     const actions = el("div", "approval-actions");
-    for (const [label, approved] of [["Approve", true], ["Deny", false]]) {
+    for (const [label, approved] of [["Allow", true], ["Deny", false]]) {
       const button = el("button", "small", label);
       button.type = "button";
-      button.onclick = async () => {
-        try {
-          await req(`/v1/approvals/${approval.id}/decide`, { method: "POST", body: JSON.stringify({ approved }) });
-          await refreshApprovals();
-        } catch (err) {
-          toast(err.message, true);
-        }
-      };
+      button.onclick = () => void decideApproval(approval.id, approved);
       actions.append(button);
     }
     card.append(actions);
@@ -867,24 +1249,614 @@ async function refreshUsage() {
   list.append(table);
 }
 
-function appendMessage(role, text) {
-  const messages = $("#messages");
-  clearEmptyState(messages);
-  const wrap = el("div", `message ${role}`);
-  wrap.append(el("div", "role", role));
-  wrap.append(el("div", "body", text));
-  messages.append(wrap);
-  messages.scrollTop = messages.scrollHeight;
-  return wrap.querySelector(".body");
+// Missions of the open session.
+function missionBadgeClass(status) {
+  if (status === "running" || status === "waiting") return "running";
+  if (status === "done") return "done";
+  if (status === "stuck" || status === "failed" || status === "exhausted") return "bad";
+  return "";
 }
 
-function appendToolCard(name, output, ok) {
+function upsertMission(mission) {
+  if (!mission || !state.current || mission.sessionId !== state.current.id) return;
+  const index = state.missions.findIndex((item) => item.id === mission.id);
+  if (index === -1) state.missions.unshift(mission);
+  else state.missions[index] = mission;
+  renderMissions();
+}
+
+async function refreshMissions() {
+  const list = $("#missionsList");
+  if (!state.current) {
+    state.missions = [];
+    state.missionsError = "";
+    setEmptyState(list, "Open a session to see its missions.");
+    return;
+  }
+  const sessionId = state.current.id;
+  const done = startLoading(list, "mission", state.missions.length > 0);
+  try {
+    const data = await req(`/v1/missions?sessionId=${encodeURIComponent(sessionId)}`);
+    if (state.current?.id !== sessionId) return;
+    state.missions = Array.isArray(data) ? data : [];
+    state.missionsError = "";
+  } catch (err) {
+    if (state.current?.id !== sessionId) return;
+    state.missionsError = err.message;
+  } finally {
+    done();
+  }
+  renderMissions();
+}
+
+function renderMissions() {
+  const list = $("#missionsList");
+  list.replaceChildren();
+  if (!state.current) {
+    setEmptyState(list, "Open a session to see its missions.");
+    return;
+  }
+  if (state.missionsError) {
+    list.append(errorBlock(state.missionsError, refreshMissions));
+    return;
+  }
+  if (state.missions.length === 0) {
+    setEmptyState(list, "No missions in this session yet.");
+    return;
+  }
+  for (const mission of state.missions) {
+    const card = el("div", "card");
+    const head = el("div", "head");
+    head.append(el("span", `badge ${missionBadgeClass(mission.status)}`, MISSION_LABELS[mission.status] || mission.status));
+    head.append(el("span", "muted", `round ${mission.round} of ${mission.maxRounds}`));
+    card.append(head);
+    card.append(el("div", "mission-goal", mission.goal || ""));
+    const bar = el("div", "progress");
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-label", "Rounds used");
+    bar.setAttribute("aria-valuemin", "0");
+    bar.setAttribute("aria-valuemax", String(mission.maxRounds));
+    bar.setAttribute("aria-valuenow", String(mission.round));
+    const fill = el("span");
+    fill.style.width = `${Math.min(100, (mission.round / Math.max(1, mission.maxRounds)) * 100)}%`;
+    bar.append(fill);
+    card.append(bar);
+    if (mission.reason) card.append(el("div", "mission-reason", mission.reason));
+    const actions = el("div", "actions");
+    if (MISSION_STOPPABLE.has(mission.status)) {
+      const stop = el("button", "small ghost", "Stop");
+      stop.type = "button";
+      stop.onclick = () => void missionAction(mission.id, "stop");
+      actions.append(stop);
+    }
+    if (MISSION_RESUMABLE.has(mission.status)) {
+      const resume = el("button", "small", "Resume");
+      resume.type = "button";
+      resume.onclick = () => void missionAction(mission.id, "resume");
+      actions.append(resume);
+    }
+    if (actions.childNodes.length) card.append(actions);
+    list.append(card);
+  }
+}
+
+async function startMission(event) {
+  event.preventDefault();
+  if (!state.current) {
+    toast("Open a session first", true);
+    return;
+  }
+  const goal = $("#missionGoal").value.trim();
+  if (!goal) {
+    toast("Write a goal first", true);
+    return;
+  }
+  const check = $("#missionCheck").value.trim();
+  const maxRounds = Number($("#missionRounds").value);
+  const body = {
+    sessionId: state.current.id,
+    goal,
+    check: check || undefined,
+    maxRounds: Number.isFinite(maxRounds) ? maxRounds : undefined,
+    skills: state.pinned.slice(),
+  };
+  // A retry of the same unsent form reuses its key; a success or a change of the form gets a new one.
+  const fingerprint = JSON.stringify(body);
+  const reuse = state.missionAttempt && state.missionAttempt.fingerprint === fingerprint;
+  const key = reuse ? state.missionAttempt.key : newKey();
+  state.missionAttempt = { fingerprint, key };
+  try {
+    const mission = await req("/v1/missions", {
+      method: "POST",
+      headers: { "Idempotency-Key": key },
+      body: JSON.stringify(body),
+    });
+    state.missionAttempt = null;
+    $("#missionGoal").value = "";
+    $("#missionCheck").value = "";
+    upsertMission(mission);
+    toast("Mission started");
+  } catch (err) {
+    if (!err.network) state.missionAttempt = null;
+    toast(err.message, true);
+  }
+}
+
+async function missionAction(id, action) {
+  try {
+    const updated = await req(`/v1/missions/${encodeURIComponent(id)}/${action}`, { method: "POST", body: JSON.stringify({}) });
+    if (updated && updated.id) upsertMission(updated);
+    else await refreshMissions();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+// Skills: search, pin up to four. Pinned ids go with every message.
+async function refreshSkills() {
+  const list = $("#skillsList");
+  const hadData = state.skills.length > 0;
+  const done = startLoading(list, "skill", hadData);
+  setRefreshing("skills", true);
+  state.skillsError = "";
+  state.skillsStale = "";
+  const query = state.projectRoot ? `?root=${encodeURIComponent(state.projectRoot)}` : "";
+  try {
+    state.skills = await req(`/v1/skills${query}`);
+  } catch (err) {
+    // With saved skills on screen, a failed refresh keeps them and says so.
+    if (hadData) state.skillsStale = err.message;
+    else state.skillsError = err.message;
+  } finally {
+    done();
+    setRefreshing("skills", false);
+  }
+  renderSkills();
+}
+
+function skillName(id) {
+  return state.skills.find((skill) => skill.id === id)?.name || id;
+}
+
+function savePinnedSkills() {
+  localStorage.setItem("infaix_pinned_skills", JSON.stringify(state.pinned));
+}
+
+function togglePinnedSkill(id) {
+  if (state.pinned.includes(id)) {
+    state.pinned = state.pinned.filter((item) => item !== id);
+    savePinnedSkills();
+    renderSkills();
+    showUndo(`Unpinned ${skillName(id)}.`, () => {
+      if (state.pinned.includes(id) || state.pinned.length >= PIN_LIMIT) {
+        toast(`Could not restore. Up to ${PIN_LIMIT} can be pinned.`, true);
+        return;
+      }
+      state.pinned = [...state.pinned, id];
+      savePinnedSkills();
+      renderSkills();
+    });
+    return;
+  } else if (state.pinned.length >= PIN_LIMIT) {
+    toast(`Unpin a skill first. Up to ${PIN_LIMIT} can be pinned.`, true);
+    return;
+  } else {
+    state.pinned = [...state.pinned, id];
+  }
+  savePinnedSkills();
+  renderSkills();
+}
+
+function renderSkills() {
+  const pinnedBox = $("#pinnedSkills");
+  const list = $("#skillsList");
+  pinnedBox.replaceChildren();
+  for (const id of state.pinned) {
+    const chip = el("button", "pin-chip", `${skillName(id)} ×`);
+    chip.type = "button";
+    chip.setAttribute("aria-label", `Unpin ${skillName(id)}`);
+    chip.onclick = () => togglePinnedSkill(id);
+    pinnedBox.append(chip);
+  }
+  list.replaceChildren();
+  if (state.skillsStale) setStaleNote(list, state.skillsStale);
+  if (state.skillsError) {
+    list.append(errorBlock(state.skillsError, refreshSkills));
+    return;
+  }
+  if (state.skills.length === 0) {
+    setEmptyState(list, "No skills found. Add one under the skills folder in your Infaix home.");
+    return;
+  }
+  const query = ($("#skillSearch")?.value || "").trim().toLowerCase();
+  const matches = state.skills.filter(
+    (skill) =>
+      (state.skillSource === "all" || skill.source === state.skillSource) &&
+      (!query || [skill.name, skill.description, skill.id].some((text) => String(text || "").toLowerCase().includes(query))),
+  );
+  if (matches.length === 0) {
+    setEmptyState(list, "No skill matches that search.");
+    return;
+  }
+  const full = state.pinned.length >= PIN_LIMIT;
+  list.append(el("p", "muted", `${state.pinned.length} of ${PIN_LIMIT} pinned`));
+  // Rows are capped and paged so a large catalogue stays fast to render.
+  const shown = matches.slice(0, state.skillLimit);
+  for (const skill of shown) {
+    const card = el("div", "card");
+    const head = el("div", "head");
+    head.append(el("strong", null, skill.name || skill.id));
+    head.append(el("span", "skill-source", SKILL_SOURCES[skill.source] || skill.source || ""));
+    card.append(head);
+    if (skill.description) card.append(el("div", "skill-desc", skill.description));
+    const pinned = state.pinned.includes(skill.id);
+    const pin = el("button", "small", pinned ? "Unpin" : "Pin");
+    pin.type = "button";
+    pin.setAttribute("aria-pressed", pinned ? "true" : "false");
+    pin.setAttribute("aria-label", `${pinned ? "Unpin" : "Pin"} ${skill.name || skill.id}`);
+    pin.disabled = !pinned && full;
+    if (!pinned && full) pin.title = `Unpin a skill first. Up to ${PIN_LIMIT} can be pinned.`;
+    pin.onclick = () => togglePinnedSkill(skill.id);
+    const actions = el("div", "actions");
+    actions.append(pin);
+    card.append(actions);
+    list.append(card);
+  }
+  $("#skillsCount").textContent = `Showing ${shown.length} of ${matches.length} skills`;
+  $("#skillsMore").classList.toggle("hidden", shown.length >= matches.length);
+}
+
+function updateContextMeter() {
+  const meter = $("#contextMeter");
+  const usage = state.current ? state.contextBySession[state.current.id] : null;
+  if (usage && usage.limit) {
+    meter.textContent = `ctx ${formatTokens(usage.used)} / ${formatTokens(usage.limit)}`;
+    meter.title = `Context window: ${Math.round((usage.pct ?? usage.used / usage.limit) * 100)}% used`;
+    meter.classList.toggle("warning", (usage.pct ?? usage.used / usage.limit) >= 0.85);
+  } else {
+    meter.textContent = "ctx n/a";
+    meter.title = "Context window size is not known yet";
+    meter.classList.remove("warning");
+  }
+}
+
+function isNearBottom(node = $("#messages")) {
+  return node.scrollHeight - node.scrollTop - node.clientHeight <= FOLLOW_PX;
+}
+
+function updateJumpButton() {
   const messages = $("#messages");
-  clearEmptyState(messages);
+  const hide = !messages.childNodes.length || isNearBottom(messages);
+  $("#jumpLatest").classList.toggle("hidden", hide);
+}
+
+// Runs a DOM change; scrolls to the newest text only when the reader was already at the bottom.
+function withFollow(change, force = false) {
+  const messages = $("#messages");
+  const follow = force || isNearBottom(messages);
+  change();
+  if (follow) messages.scrollTop = messages.scrollHeight;
+  updateJumpButton();
+}
+
+function scrollToLatest() {
+  const messages = $("#messages");
+  messages.scrollTop = messages.scrollHeight;
+  updateJumpButton();
+}
+
+function addToTranscript(node, force = false) {
+  withFollow(() => {
+    clearEmptyState($("#messages"));
+    $("#messages").append(node);
+  }, force);
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function codeBlock(lang, code) {
+  const wrap = el("div", "code-block");
+  const head = el("div", "code-head");
+  head.append(el("span", "code-lang", lang));
+  const copy = el("button", "copy-btn", "Copy");
+  copy.type = "button";
+  copy.setAttribute("aria-label", `Copy ${lang} code`);
+  copy.onclick = async () => {
+    const ok = await copyText(code);
+    copy.textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => (copy.textContent = "Copy"), 1500);
+  };
+  head.append(copy);
+  const pre = el("pre");
+  pre.append(el("code", null, code));
+  wrap.append(head, pre);
+  return wrap;
+}
+
+function linkNode(match) {
+  const label = match[1];
+  let url;
+  try {
+    url = new URL(match[2]);
+  } catch {
+    return document.createTextNode(match[0]);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return document.createTextNode(match[0]);
+  const anchor = el("a", null, label);
+  anchor.href = url.href;
+  anchor.target = "_blank";
+  anchor.rel = "noopener noreferrer";
+  return anchor;
+}
+
+const INLINE_RULES = [
+  { re: /`([^`\n]+)`/, make: (m) => el("code", null, m[1]) },
+  { re: /\[([^\]\n]+)\]\(([^)\s]+)\)/, make: (m) => linkNode(m) },
+  {
+    re: /\*\*([^*\n]+?)\*\*/,
+    make: (m) => {
+      const node = el("strong");
+      appendInline(node, m[1]);
+      return node;
+    },
+  },
+  {
+    re: /(?<![\w*])\*([^*\n]+?)\*(?![\w*])/,
+    make: (m) => {
+      const node = el("em");
+      appendInline(node, m[1]);
+      return node;
+    },
+  },
+  {
+    re: /(?<![\w_])_([^_\n]+?)_(?![\w_])/,
+    make: (m) => {
+      const node = el("em");
+      appendInline(node, m[1]);
+      return node;
+    },
+  },
+];
+
+function appendInline(parent, text) {
+  let rest = String(text ?? "");
+  while (rest.length) {
+    let best = null;
+    for (const rule of INLINE_RULES) {
+      const match = rule.re.exec(rest);
+      if (match && (!best || match.index < best.match.index)) best = { match, rule };
+    }
+    if (!best) {
+      parent.append(rest);
+      break;
+    }
+    if (best.match.index > 0) parent.append(rest.slice(0, best.match.index));
+    parent.append(best.rule.make(best.match));
+    rest = rest.slice(best.match.index + best.match[0].length);
+  }
+}
+
+const TABLE_SEPARATOR = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const LIST_UL = /^\s*[-*+]\s+(.*)$/;
+const LIST_OL = /^\s*\d+[.)]\s+(.*)$/;
+const FENCE_OPEN = /^\s*```\s*([^\s`]*)\s*$/;
+const FENCE_CLOSE = /^\s*```\s*$/;
+const HEADING = /^\s{0,3}(#{1,3})\s+(.*?)\s*#*\s*$/;
+const RULE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
+const QUOTE = /^\s*>/;
+
+function isTableStart(lines, i) {
+  return i + 1 < lines.length && lines[i].includes("|") && TABLE_SEPARATOR.test(lines[i + 1]);
+}
+
+function startsBlock(lines, i) {
+  const line = lines[i];
+  return (
+    FENCE_OPEN.test(line) ||
+    HEADING.test(line) ||
+    RULE.test(line) ||
+    QUOTE.test(line) ||
+    LIST_UL.test(line) ||
+    LIST_OL.test(line) ||
+    isTableStart(lines, i)
+  );
+}
+
+function splitRow(line) {
+  let text = line.trim();
+  if (text.startsWith("|")) text = text.slice(1);
+  if (text.endsWith("|")) text = text.slice(0, -1);
+  return text.split("|").map((cell) => cell.trim());
+}
+
+// Builds block nodes for markdown text into container. Only DOM APIs and textContent: no innerHTML.
+function renderBlocks(text, container) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = FENCE_OPEN.exec(line);
+    if (fence) {
+      const code = [];
+      i += 1;
+      while (i < lines.length && !FENCE_CLOSE.test(lines[i])) {
+        code.push(lines[i]);
+        i += 1;
+      }
+      i += 1;
+      container.append(codeBlock(fence[1] || "text", code.join("\n")));
+      continue;
+    }
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    const heading = HEADING.exec(line);
+    if (heading) {
+      const node = el(`h${heading[1].length + 2}`);
+      appendInline(node, heading[2]);
+      container.append(node);
+      i += 1;
+      continue;
+    }
+    if (RULE.test(line)) {
+      container.append(el("hr"));
+      i += 1;
+      continue;
+    }
+    if (QUOTE.test(line)) {
+      const quote = [];
+      while (i < lines.length && QUOTE.test(lines[i])) {
+        quote.push(lines[i].replace(/^\s*>\s?/, ""));
+        i += 1;
+      }
+      const block = el("blockquote");
+      renderBlocks(quote.join("\n"), block);
+      container.append(block);
+      continue;
+    }
+    if (isTableStart(lines, i)) {
+      const head = splitRow(lines[i]);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        rows.push(splitRow(lines[i]));
+        i += 1;
+      }
+      const wrap = el("div", "table-wrap");
+      const table = el("table");
+      const thead = el("thead");
+      const headRow = el("tr");
+      for (const cell of head) {
+        const th = el("th");
+        appendInline(th, cell);
+        headRow.append(th);
+      }
+      thead.append(headRow);
+      table.append(thead);
+      const tbody = el("tbody");
+      for (const cells of rows) {
+        const tr = el("tr");
+        for (let c = 0; c < head.length; c += 1) {
+          const td = el("td");
+          appendInline(td, cells[c] ?? "");
+          tr.append(td);
+        }
+        tbody.append(tr);
+      }
+      table.append(tbody);
+      wrap.append(table);
+      container.append(wrap);
+      continue;
+    }
+    if (LIST_UL.test(line) || LIST_OL.test(line)) {
+      // Deeper indentation opens a list inside the last item, so numbering carries on after it.
+      const open = [];
+      const top = [];
+      while (i < lines.length && (LIST_UL.test(lines[i]) || LIST_OL.test(lines[i]))) {
+        const ordered = LIST_OL.test(lines[i]);
+        const indent = lines[i].match(/^\s*/)[0].length;
+        while (open.length && indent < open.at(-1).indent) open.pop();
+        let level = open.at(-1);
+        if (!level || indent > level.indent + 1 || level.ordered !== ordered) {
+          if (level && indent <= level.indent + 1) open.pop();
+          const parent = open.at(-1);
+          level = { indent, ordered, list: el(ordered ? "ol" : "ul") };
+          if (ordered) level.list.start = Number.parseInt(lines[i].trim(), 10) || 1;
+          if (parent?.list.lastElementChild) parent.list.lastElementChild.append(level.list);
+          else top.push(level.list);
+          open.push(level);
+        }
+        const item = el("li");
+        appendInline(item, (ordered ? LIST_OL : LIST_UL).exec(lines[i])[1]);
+        level.list.append(item);
+        i += 1;
+      }
+      container.append(...top);
+      continue;
+    }
+    const para = [line];
+    i += 1;
+    while (i < lines.length && lines[i].trim() && !startsBlock(lines, i)) {
+      para.push(lines[i]);
+      i += 1;
+    }
+    const p = el("p");
+    para.forEach((item, index) => {
+      if (index) p.append(el("br"));
+      appendInline(p, item);
+    });
+    container.append(p);
+  }
+}
+
+function renderMarkdown(text, container) {
+  container.replaceChildren();
+  container.classList.add("md");
+  renderBlocks(text, container);
+}
+
+function cancelLive() {
+  if (state.livePending) cancelAnimationFrame(state.livePending);
+  state.livePending = 0;
+  state.liveText = "";
+}
+
+function startLive() {
+  if (state.live) return;
+  const wrap = el("div", "message assistant");
+  wrap.append(el("div", "role", "assistant"));
+  const body = el("div", "body md");
+  wrap.append(body);
+  addToTranscript(wrap);
+  state.live = body;
+  state.liveText = "";
+}
+
+// Streaming text is drawn at most once per animation frame.
+function setLiveText(text) {
+  state.liveText = text;
+  if (!state.livePending) state.livePending = requestAnimationFrame(flushLive);
+}
+
+function flushLive() {
+  state.livePending = 0;
+  if (!state.live) return;
+  const body = state.live;
+  withFollow(() => renderMarkdown(state.liveText, body));
+}
+
+function appendMessage(role, text, force = false) {
+  const wrap = el("div", `message ${role}`);
+  wrap.append(el("div", "role", role));
+  const body = el("div", role === "assistant" ? "body md" : "body");
+  if (role === "assistant") renderMarkdown(text, body);
+  else body.textContent = text;
+  wrap.append(body);
+  addToTranscript(wrap, force || role === "user");
+  return body;
+}
+
+function appendToolCard(name, output, ok, force = false) {
   const card = el("div", `tool-card ${ok ? "ok" : "fail"}`);
   card.textContent = `${ok ? "ok" : "fail"} ${name}\n${output || ""}`;
-  messages.append(card);
-  messages.scrollTop = messages.scrollHeight;
+  addToTranscript(card, force);
+}
+
+function appendPlan(plan, force = false) {
+  const wrap = el("div", "message assistant");
+  wrap.append(el("div", "role", "plan"));
+  const body = el("div", "body plain");
+  body.textContent = JSON.stringify(plan || {}, null, 2);
+  wrap.append(body);
+  addToTranscript(wrap, force);
 }
 
 function renderTodos() {
@@ -899,17 +1871,6 @@ function renderTodos() {
     item.append(checkbox);
     item.append(el("div", "todo-content", todo.content || ""));
     list.append(item);
-  }
-}
-
-function updateContextMeter() {
-  const meter = $("#contextMeter");
-  if (state.contextPct !== null) {
-    meter.textContent = `ctx ${Math.round(state.contextPct)}%`;
-    meter.classList.toggle("warning", state.contextPct >= 85);
-  } else {
-    meter.textContent = "ctx n/a";
-    meter.classList.remove("warning");
   }
 }
 
@@ -1070,53 +2031,194 @@ async function handleInit() {
 function renderTranscript(events) {
   $("#messages").replaceChildren();
   state.live = null;
+  cancelLive();
   resetCodePane();
   let lastCode = null;
   for (const event of events) {
     const payload = event.payload || {};
     if (event.type === "message.user") {
-      appendMessage("user", payload.text || "");
+      appendMessage("user", payload.text || "", true);
     } else if (event.type === "message.assistant.final") {
-      if (payload.content) appendMessage("assistant", payload.content);
+      if (payload.content) appendMessage("assistant", payload.content, true);
     } else if (event.type === "tool.finished") {
-      appendToolCard(payload.name || "tool", payload.output || "", payload.ok);
+      appendToolCard(payload.name || "tool", payload.output || "", payload.ok, true);
       if (CODE_PANE_TOOLS.has(payload.name)) lastCode = payload;
     } else if (event.type === "agent.settled" && payload.error) {
-      appendMessage("assistant", `Run failed: ${payload.error}`);
+      appendMessage("assistant", `Run failed: ${payload.error}`, true);
     } else if (event.type === "hook.ran") {
       const status = payload.blocked ? `blocked: ${payload.reason || ""}` : "ran";
-      appendMessage("assistant", `hook ${payload.event}: ${status}`);
+      appendMessage("assistant", `hook ${payload.event}: ${status}`, true);
     } else if (event.type === "context.compacted") {
-      appendMessage("assistant", `context compacted: ${payload.before || 0}→${payload.after || 0} tokens`);
+      appendMessage("assistant", `context compacted: ${payload.before || 0}→${payload.after || 0} tokens`, true);
     } else if (event.type === "session.rewound") {
-      appendMessage("assistant", `rewound to checkpoint`);
+      appendMessage("assistant", "rewound to checkpoint", true);
     } else if (event.type === "session.forked") {
-      appendMessage("assistant", `forked from session ${payload.fromSessionId || "..."}`);
+      appendMessage("assistant", `forked from session ${payload.fromSessionId || "..."}`, true);
     } else if (event.type === "plan.proposed") {
-      const wrap = el("div", "message assistant");
-      wrap.append(el("div", "role", "plan"));
-      const body = el("div", "body");
-      body.textContent = JSON.stringify(payload.plan || {}, null, 2);
-      wrap.append(body);
-      $("#messages").append(wrap);
+      appendPlan(payload.plan, true);
     } else if (event.type === "mode.changed") {
-      appendMessage("assistant", `mode: ${payload.mode || "?"}`);
+      appendMessage("assistant", `mode: ${payload.mode || "?"}`, true);
     }
+  }
+  // Messages still sending in this session stay visible after a re-render.
+  for (const item of state.pending) {
+    if (item.sessionId === state.current?.id) addToTranscript(item.node, true);
   }
   if (lastCode) showCodePane(lastCode.name, lastCode.output || "", lastCode.ok);
   if (!$("#messages").childNodes.length) {
     $("#messages").append(el("p", "empty-state muted", "No messages yet."));
   }
+  scrollToLatest();
+}
+
+// A session's run state lives in state.runs, so switching sessions shows that session's controls.
+function isRunning(sessionId = state.current?.id) {
+  return Boolean(sessionId) && state.runs.has(sessionId);
+}
+
+function syncRunControls() {
+  const id = state.current?.id;
+  const running = isRunning(id);
+  const stopping = running && state.stopping.has(id);
+  const send = $("#sendBtn");
+  if (running) {
+    send.type = "button";
+    send.textContent = stopping ? "Stopping" : "Stop";
+    send.className = "stop";
+    send.disabled = stopping;
+  } else {
+    send.type = "submit";
+    send.textContent = "Send";
+    send.className = "";
+    send.disabled = false;
+  }
+  const abort = $("#abortBtn");
+  abort.textContent = stopping ? "Stopping" : "Stop";
+  abort.disabled = !running || stopping;
+  if (stopping) setStatus("stopping", "stopping");
+  else if (running) setStatus("running", "running");
+  else setStatus("idle", "idle");
+}
+
+function settleRun(sessionId) {
+  state.runs.delete(sessionId);
+  state.stopping.delete(sessionId);
+}
+
+async function stopRun() {
+  const id = state.current?.id;
+  if (!isRunning(id) || state.stopping.has(id)) return;
+  state.stopping.add(id);
+  syncRunControls();
+  try {
+    const result = await req(`/v1/sessions/${id}/abort`, { method: "POST" });
+    // Nothing was running, so no agent.settled event will arrive.
+    if (result && result.aborted === false) settleRun(id);
+  } catch (err) {
+    state.stopping.delete(id);
+    toast(err.message, true);
+  }
+  syncRunControls();
+}
+
+function overlayOpen() {
+  return (
+    !$("#tokenGate").classList.contains("hidden") ||
+    state.paletteOpen ||
+    state.mentionOpen ||
+    !$("#commandPalette").classList.contains("hidden") ||
+    !$("#mentionPalette").classList.contains("hidden") ||
+    !$("#todoPanel").classList.contains("hidden") ||
+    !$("#rewindPanel").classList.contains("hidden") ||
+    state.cmdk.open ||
+    document.querySelector("dialog[open]") !== null
+  );
+}
+
+function closeOverlays() {
+  state.paletteOpen = false;
+  state.mentionOpen = false;
+  $("#commandPalette").classList.add("hidden");
+  $("#mentionPalette").classList.add("hidden");
+  $("#todoPanel").classList.add("hidden");
+  $("#rewindPanel").classList.add("hidden");
+}
+
+function showComposerError(message) {
+  const node = $("#composerError");
+  node.textContent = `Message not sent. ${message}`;
+  node.classList.remove("hidden");
+}
+
+function clearComposerError() {
+  const node = $("#composerError");
+  node.textContent = "";
+  node.classList.add("hidden");
+}
+
+// Prefetch: a transcript fetched on hover or focus waits in memory until the row is opened.
+function schedulePrefetch(id) {
+  cancelPrefetch();
+  state.prefetchTimer = setTimeout(() => {
+    state.prefetchTimer = 0;
+    void prefetchTranscript(id);
+  }, PREFETCH_DELAY_MS);
+}
+
+function cancelPrefetch() {
+  clearTimeout(state.prefetchTimer);
+  state.prefetchTimer = 0;
+}
+
+async function prefetchTranscript(id) {
+  if (state.transcripts.has(id)) return;
+  try {
+    state.transcripts.set(id, await req(`/v1/sessions/${id}/transcript`));
+  } catch {
+    // A failed prefetch is silent; opening the row fetches again.
+  }
+}
+
+function sameTranscript(a, b) {
+  const last = (events) => events[events.length - 1]?.id;
+  return a.events.length === b.events.length && last(a.events) === last(b.events);
 }
 
 async function openSession(id) {
-  const data = await req(`/v1/sessions/${id}/transcript`);
+  cancelPrefetch();
+  const cached = state.transcripts.get(id);
+  if (cached) {
+    state.current = cached.session;
+    $("#sessionTitle").textContent = cached.session.title || "Session";
+    renderTranscript(cached.events || []);
+  }
+  const messages = $("#messages");
+  setRefreshing("transcript", true);
+  let data = cached;
+  try {
+    data = await req(`/v1/sessions/${id}/transcript`);
+    setStaleNote(messages, "");
+    if (!cached || !sameTranscript(cached, data)) {
+      state.transcripts.set(id, data);
+      state.current = data.session;
+      renderTranscript(data.events || []);
+    } else {
+      state.transcripts.set(id, data);
+    }
+  } catch (err) {
+    if (!cached) {
+      setRefreshing("transcript", false);
+      throw err;
+    }
+    setStaleNote(messages, err.message);
+  }
+  setRefreshing("transcript", false);
   state.current = data.session;
   $("#sessionTitle").textContent = data.session.title || "Session";
-  renderTranscript(data.events || []);
   await refreshSessions();
   void refreshChanges().catch(() => undefined);
-  
+  syncRunControls();
+
   // Project of this session: root for /commands and /init, id for trust.
   state.projectId = data.session.projectId || "";
   state.projectRoot = "";
@@ -1137,13 +2239,15 @@ async function openSession(id) {
   }
 
   void loadCommands();
+  updateContextMeter();
+  state.missions = [];
+  void refreshMissions();
 
   // Enable session-specific actions
   $("#forkBtn").disabled = false;
   $("#compactBtn").disabled = false;
   $("#rewindBtn").disabled = false;
-  setAbortEnabled($("#engineStatus").classList.contains("running"));
-  
+
   // Load todos
   try {
     state.todos = await req(`/v1/sessions/${id}/todos`);
@@ -1153,8 +2257,8 @@ async function openSession(id) {
     state.todos = [];
     $("#todoPanel").classList.add("hidden");
   }
-  
-  setStatus("idle", "idle");
+
+  setStatus(isRunning(id) ? "running" : "idle", isRunning(id) ? "running" : "idle");
 }
 
 async function newSession() {
@@ -1167,43 +2271,85 @@ async function newSession() {
 
 async function send(text) {
   if (!text.trim()) return;
-  if (!state.current) await newSession();
-  setStatus("running", "running");
-  $("#sendBtn").disabled = true;
-  setAbortEnabled(true);
+  clearComposerError();
   try {
-    await req(`/v1/sessions/${state.current.id}/messages`, { method: "POST", body: JSON.stringify({ text }) });
+    if (!state.current) await newSession();
   } catch (err) {
-    setStatus("error", "error");
-    setAbortEnabled(false);
-    toast(err.message, true);
-  } finally {
-    $("#sendBtn").disabled = false;
+    showComposerError(err.message);
+    return;
   }
+  const id = state.current.id;
+  if (isRunning(id)) return;
+  const input = $("#input");
+  // Optimistic: the message shows at once, marked Sending. message.user replaces it later.
+  const item = { sessionId: id, text, node: pendingNode(text) };
+  state.pending.push(item);
+  addToTranscript(item.node, true);
+  input.value = "";
+  state.runs.add(id);
+  syncRunControls();
+  // The same unsent text reuses its key after a network failure or timeout.
+  const reuse = state.sendAttempt && state.sendAttempt.sessionId === id && state.sendAttempt.text === text;
+  const key = reuse ? state.sendAttempt.key : newKey();
+  state.sendAttempt = { sessionId: id, text, key };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS);
+  try {
+    await req(`/v1/sessions/${id}/messages`, {
+      method: "POST",
+      headers: { "Idempotency-Key": key },
+      body: JSON.stringify({ text, skills: state.pinned.slice() }),
+      signal: controller.signal,
+    });
+    state.sendAttempt = null;
+  } catch (err) {
+    removePending(item);
+    state.runs.delete(id);
+    // The text goes back in the box so it can be sent again.
+    if (!input.value) input.value = text;
+    if (!err.network) state.sendAttempt = null;
+    showComposerError(err.message);
+    syncRunControls();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function pendingNode(text) {
+  const wrap = el("div", "message user pending");
+  wrap.append(el("div", "role", "user · Sending"));
+  wrap.append(el("div", "body", text));
+  return wrap;
+}
+
+function removePending(item) {
+  const index = state.pending.indexOf(item);
+  if (index !== -1) state.pending.splice(index, 1);
+  item.node.remove();
 }
 
 function handleEvent(event) {
   const payload = event.payload || {};
-  const forCurrent = !event.sessionId || !state.current || event.sessionId === state.current.id;
+  const sid = event.sessionId;
+  const forCurrent = !sid || !state.current || sid === state.current.id;
 
   if (event.type === "session.created") {
     void refreshSessions();
     return;
   }
-  
   if (event.type === "context.usage") {
-    state.contextPct = payload.pct;
-    updateContextMeter();
+    if (sid) state.contextBySession[sid] = payload;
+    if (forCurrent) updateContextMeter();
     return;
   }
-  
   if (event.type === "todo.updated") {
-    state.todos = payload.todos || [];
-    renderTodos();
-    $("#todoPanel").classList.toggle("hidden", !state.todos.length);
+    if (forCurrent) {
+      state.todos = payload.todos || [];
+      renderTodos();
+      $("#todoPanel").classList.toggle("hidden", !state.todos.length);
+    }
     return;
   }
-  
   if (event.type === "mode.changed") {
     if (forCurrent) {
       $("#modeSelect").value = payload.mode || "default";
@@ -1211,32 +2357,62 @@ function handleEvent(event) {
     }
     return;
   }
-  
+  if (event.type === "mission.updated") {
+    upsertMission(payload.mission);
+    return;
+  }
+  if (event.type === "approval.requested" || event.type === "approval.decided") {
+    void refreshApprovals().catch(() => undefined);
+    return;
+  }
+  if (event.type === "usage.recorded") {
+    void refreshUsage().catch(() => undefined);
+    return;
+  }
+  if (event.type === "agent.settled") {
+    if (sid) settleRun(sid);
+    if (forCurrent) {
+      if (state.live && state.liveText) {
+        // Draw text that arrived after the last frame, then stop the frame loop.
+        const body = state.live;
+        const text = state.liveText;
+        cancelLive();
+        withFollow(() => renderMarkdown(text, body));
+      } else {
+        cancelLive();
+      }
+      state.live = null;
+      syncRunControls();
+      if (payload.error) appendMessage("assistant", `Run failed: ${payload.error}`);
+      else if (payload.aborted) appendMessage("assistant", "Run stopped.");
+    }
+    void refreshSessions();
+    void refreshUsage().catch(() => undefined);
+    void refreshChanges().catch(() => undefined);
+    return;
+  }
+
   if (!forCurrent) return;
 
   if (event.type === "message.user") {
-    appendMessage("user", payload.text || "");
+    // The real event replaces the optimistic copy of the same text, so it never shows twice.
+    const index = state.pending.findIndex((item) => item.sessionId === sid && item.text === payload.text);
+    if (index !== -1) removePending(state.pending[index]);
+    appendMessage("user", payload.text || "", true);
     return;
   }
   if (event.type === "message.assistant.delta") {
-    const messages = $("#messages");
-    if (!state.live) {
-      clearEmptyState(messages);
-      const wrap = el("div", "message assistant");
-      wrap.append(el("div", "role", "assistant"));
-      const body = el("div", "body", "");
-      wrap.append(body);
-      messages.append(wrap);
-      state.live = body;
-    }
-    state.live.textContent += payload.text || "";
-    messages.scrollTop = messages.scrollHeight;
+    startLive();
+    setLiveText(state.liveText + (payload.text || ""));
     return;
   }
   if (event.type === "message.assistant.final") {
     if (state.live) {
-      state.live.textContent = payload.content || state.live.textContent;
+      const body = state.live;
+      const text = payload.content || state.liveText;
+      cancelLive();
       state.live = null;
+      withFollow(() => renderMarkdown(text, body));
     } else if (payload.content) {
       appendMessage("assistant", payload.content);
     }
@@ -1268,7 +2444,7 @@ function handleEvent(event) {
     return;
   }
   if (event.type === "session.rewound") {
-    appendMessage("assistant", `rewound to checkpoint`);
+    appendMessage("assistant", "rewound to checkpoint");
     return;
   }
   if (event.type === "session.forked") {
@@ -1276,38 +2452,169 @@ function handleEvent(event) {
     return;
   }
   if (event.type === "plan.proposed") {
-    const messages = $("#messages");
-    clearEmptyState(messages);
-    const wrap = el("div", "message assistant");
-    wrap.append(el("div", "role", "plan"));
-    const body = el("div", "body");
-    body.textContent = JSON.stringify(payload.plan || {}, null, 2);
-    wrap.append(body);
-    messages.append(wrap);
-    messages.scrollTop = messages.scrollHeight;
-    return;
+    appendPlan(payload.plan);
   }
-  if (event.type === "approval.requested") {
-    void refreshApprovals();
-    return;
-  }
-  if (event.type === "approval.decided") {
-    void refreshApprovals();
-    return;
-  }
-  if (event.type === "usage.recorded") {
-    void refreshUsage();
-    return;
-  }
-  if (event.type === "agent.settled") {
-    setStatus(payload.ok ? "idle" : "error", payload.ok ? "idle" : "error");
-    state.live = null;
-    setAbortEnabled(false);
-    if (payload.error) appendMessage("assistant", `Run failed: ${payload.error}`);
-    void refreshSessions();
-    void refreshUsage().catch(() => undefined);
-    void refreshChanges().catch(() => undefined);
-  }
+}
+
+// Command menu (Ctrl+K): actions, sessions and the engine's commands in one search.
+function menuEntries(query) {
+  const actions = [
+    { kind: "Action", label: "New session", run: () => void newSession().catch((err) => toast(err.message, true)) },
+    { kind: "Action", label: "Show Files", run: () => showRail("files") },
+    { kind: "Action", label: "Show Sessions", run: () => showRail("sessions") },
+    { kind: "Action", label: "Show Changes", run: () => showRail("changes") },
+    { kind: "Action", label: "Show Tools", run: () => showRail("tools") },
+    { kind: "Action", label: "Open Providers", run: () => showTab("providers") },
+    { kind: "Action", label: "Open Approvals", run: () => showTab("approvals") },
+    { kind: "Action", label: "Open Models", run: () => showTab("models") },
+    { kind: "Action", label: "Open Usage", run: () => showTab("usage") },
+    { kind: "Action", label: "Open Missions", run: () => showTab("missions") },
+    { kind: "Action", label: "Open Skills", run: () => showTab("skills") },
+    { kind: "Action", label: "Open Doctor", run: () => showTab("doctor") },
+    { kind: "Action", label: "Sync models", run: () => $("#syncModels").click() },
+    { kind: "Action", label: "Focus the message box", run: () => $("#input").focus() },
+    { kind: "Action", label: "Jump to latest message", run: () => scrollToLatest() },
+    { kind: "Action", label: "Stop the run", key: "Esc", run: () => void stopRun(), enabled: () => isRunning() && !state.stopping.has(state.current?.id) },
+  ];
+  const sessions = state.sessions.map((session) => ({
+    kind: "Session",
+    label: session.title || "Untitled",
+    run: () => void openSession(session.id).catch((err) => toast(err.message, true)),
+  }));
+  const commands = state.commands.map((cmd) => ({
+    kind: "Command",
+    label: cmd.name,
+    detail: cmd.description || "",
+    run: () => void selectCommand(cmd.name, state.commands),
+    enabled: () => Boolean(state.current),
+  }));
+  const needle = query.trim().toLowerCase();
+  // An exact name first, then names that contain it, then descriptions.
+  const rank = (entry) => {
+    const label = entry.label.toLowerCase().replace(/^\//, "");
+    return label === needle.replace(/^\//, "") ? 0 : label.includes(needle.replace(/^\//, "")) ? 1 : 2;
+  };
+  return [...actions, ...sessions, ...commands]
+    .filter((entry) => entry.enabled?.() !== false && (!needle || rank(entry) < 2 || (entry.detail || "").toLowerCase().includes(needle)))
+    .sort((a, b) => (needle ? rank(a) - rank(b) : 0));
+}
+
+function renderMenu() {
+  const list = $("#cmdkList");
+  const items = menuEntries($("#cmdkInput").value);
+  state.cmdk.items = items;
+  state.cmdk.index = Math.min(state.cmdk.index, Math.max(0, items.length - 1));
+  list.replaceChildren();
+  items.forEach((entry, i) => {
+    const row = el("li", "cmdk-item");
+    row.id = `cmdk-${i}`;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", i === state.cmdk.index ? "true" : "false");
+    row.append(el("span", "cmdk-kind", entry.kind), el("span", "cmdk-label", entry.label));
+    if (entry.detail) row.append(el("span", "cmdk-detail muted", entry.detail));
+    if (entry.key) row.append(el("kbd", null, entry.key));
+    row.addEventListener("pointerdown", (event) => event.preventDefault());
+    row.onclick = () => runMenuItem(i);
+    list.append(row);
+  });
+  $("#cmdkEmpty").classList.toggle("hidden", items.length > 0);
+  const input = $("#cmdkInput");
+  if (items.length) input.setAttribute("aria-activedescendant", `cmdk-${state.cmdk.index}`);
+  else input.removeAttribute("aria-activedescendant");
+}
+
+function moveMenu(step) {
+  const count = state.cmdk.items.length;
+  if (!count) return;
+  state.cmdk.index = (state.cmdk.index + step + count) % count;
+  renderMenu();
+  document.getElementById(`cmdk-${state.cmdk.index}`)?.scrollIntoView({ block: "nearest" });
+}
+
+function runMenuItem(index) {
+  const entry = state.cmdk.items[index];
+  if (!entry) return;
+  closeMenu(false);
+  entry.run();
+}
+
+function openMenu() {
+  if (state.cmdk.open) return;
+  state.cmdk.open = true;
+  state.cmdk.returnTo = document.activeElement;
+  state.cmdk.index = 0;
+  const input = $("#cmdkInput");
+  input.value = "";
+  $("#cmdk").classList.remove("hidden");
+  $("#cmdk").style.transform = "";
+  renderMenu();
+  input.focus();
+  void loadCommands().then(() => state.cmdk.open && renderMenu());
+}
+
+// Closing returns focus to the element that had it when the menu opened.
+function closeMenu(restoreFocus = true) {
+  if (!state.cmdk.open) return;
+  state.cmdk.open = false;
+  $("#cmdk").classList.add("hidden");
+  $("#cmdk").style.transform = "";
+  $("#cmdk").style.transition = "";
+  const back = state.cmdk.returnTo;
+  state.cmdk.returnTo = null;
+  if (restoreFocus && back && back.isConnected) back.focus();
+}
+
+// Sheet drag: the sheet follows the pointer, can be grabbed mid-spring, and springs back when released early.
+function wireSheet(sheet, grab, onDismiss) {
+  let drag = null;
+  const motion = reducedMotion.matches ? "0ms" : "420ms";
+  grab.addEventListener("pointerdown", (event) => {
+    const transform = getComputedStyle(sheet).transform;
+    const base = transform && transform !== "none" ? new DOMMatrixReadOnly(transform).m42 : 0;
+    sheet.style.transition = "none";
+    sheet.style.transform = `translateY(${base}px)`;
+    drag = { id: event.pointerId, startY: event.clientY, base, offset: base, lastY: event.clientY, lastT: performance.now(), v: 0, height: sheet.offsetHeight };
+    grab.setPointerCapture(event.pointerId);
+  });
+  grab.addEventListener("pointermove", (event) => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const offset = Math.max(0, drag.base + (event.clientY - drag.startY));
+    const now = performance.now();
+    drag.v = (event.clientY - drag.lastY) / Math.max(1, now - drag.lastT);
+    drag.lastY = event.clientY;
+    drag.lastT = now;
+    drag.offset = offset;
+    sheet.style.transform = `translateY(${offset}px)`;
+  });
+  const release = (event) => {
+    if (!drag || event.pointerId !== drag.id) return;
+    const { offset, v, height } = drag;
+    drag = null;
+    if (offset > height * 0.35 || v > 0.6) {
+      sheet.style.transition = `transform ${reducedMotion.matches ? 0 : 180}ms ease-in`;
+      sheet.style.transform = `translateY(${height + 24}px)`;
+      setTimeout(onDismiss, reducedMotion.matches ? 0 : 180);
+    } else {
+      sheet.style.transition = `transform ${motion} cubic-bezier(0.2, 1.4, 0.4, 1)`;
+      sheet.style.transform = "translateY(0)";
+    }
+  };
+  grab.addEventListener("pointerup", release);
+  grab.addEventListener("pointercancel", release);
+}
+
+function wireTooltips() {
+  const show = (event) => {
+    const target = event.target.closest?.("[data-key]");
+    if (target) showTip(target);
+  };
+  const hide = (event) => {
+    if (event.target.closest?.("[data-key]")) hideTip();
+  };
+  document.addEventListener("pointerover", show);
+  document.addEventListener("pointerout", hide);
+  document.addEventListener("focusin", show);
+  document.addEventListener("focusout", hide);
 }
 
 function subscribe() {
@@ -1349,7 +2656,25 @@ async function init() {
   if (state.sessions.length > 0) await openSession(state.sessions[0].id);
   else await newSession();
   if (state.projectRoot) await refreshFiles();
-  setStatus("idle", "idle");
+  setStatus(isRunning() ? "running" : "idle", isRunning() ? "running" : "idle");
+}
+
+// Arrow keys, Home and End move between tabs in a tablist.
+function wireTablist(list) {
+  list.addEventListener("keydown", (event) => {
+    const tabs = [...list.querySelectorAll('[role="tab"]')];
+    const index = tabs.indexOf(document.activeElement);
+    if (index === -1) return;
+    let next = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = tabs.length - 1;
+    if (next === null) return;
+    event.preventDefault();
+    tabs[next].focus();
+    tabs[next].click();
+  });
 }
 
 function wire() {
@@ -1363,8 +2688,8 @@ function wire() {
   $("#newSession").onclick = () => void newSession().catch((err) => toast(err.message, true));
   $("#doctorBtn").onclick = () => showTab("doctor");
   $("#keysBtn").onclick = () => showTab("providers");
-  applyTheme(localStorage.getItem("infaix_theme") || "hermes");
-  $("#themeSelect").onchange = (event) => applyTheme(event.target.value);
+  applyTheme(localStorage.getItem("infaix_theme") || "brand");
+  $("#themeSelect").onchange = (event) => withTransition(() => applyTheme(event.target.value));
   $("#toggleExplorer").onclick = () => {
     const collapsed = document.body.classList.toggle("explorer-collapsed");
     $("#toggleExplorer").setAttribute("aria-pressed", collapsed ? "true" : "false");
@@ -1405,16 +2730,37 @@ function wire() {
   };
   $("#openKeysFolder").onclick = () => void openKeysFolder().catch((err) => toast(err.message, true));
   $("#reloadKeys").onclick = () => void reloadKeys().catch((err) => toast(err.message, true));
-  for (const tab of document.querySelectorAll(".activity button[data-rail]")) {
-    tab.onclick = () => showRail(tab.dataset.rail);
+  for (const tab of document.querySelectorAll(".activity [data-rail]")) {
+    tab.onclick = () => withTransition(() => showRail(tab.dataset.rail));
   }
+  const pickerColumn = $("#providerColumn");
+  pickerColumn.addEventListener("pointermove", (event) => {
+    const now = { x: event.clientX, y: event.clientY };
+    const rect = $("#modelsList").getBoundingClientRect();
+    // Leaving the safe triangle applies the row the pointer was heading to.
+    if (state.picker.pending && !(state.picker.last && inSafeTriangle(now, state.picker.last, rect))) {
+      const id = state.picker.pending;
+      state.picker.pending = null;
+      selectPickerProvider(id);
+    }
+    state.picker.last = now;
+  });
+  pickerColumn.addEventListener("pointerleave", () => {
+    state.picker.last = null;
+    if (state.picker.pending) {
+      const id = state.picker.pending;
+      state.picker.pending = null;
+      selectPickerProvider(id);
+    }
+  });
+  wireTablist($(".activity-tabs"));
+  wireTablist($("#toolsRail .tabs"));
+  wireTablist($("#editorTabs"));
 
   $("#composer").addEventListener("submit", (event) => {
     event.preventDefault();
-    const input = $("#input");
-    const text = input.value;
-    input.value = "";
-    void send(text);
+    if (isRunning()) return;
+    void send($("#input").value);
   });
 
   $("#input").addEventListener("keydown", (event) => {
@@ -1425,7 +2771,7 @@ function wire() {
         if (active) {
           void selectCommand(active.dataset.name, state.commands);
         }
-      } else {
+      } else if (!isRunning()) {
         $("#composer").requestSubmit();
       }
     } else if (event.key === "ArrowDown" && state.paletteOpen) {
@@ -1439,13 +2785,21 @@ function wire() {
       state.paletteFocused = Math.max(state.paletteFocused - 1, 0);
       items.forEach((item, i) => item.classList.toggle("active", i === state.paletteFocused));
     } else if (event.key === "Escape") {
-      state.paletteOpen = false;
-      state.mentionOpen = false;
-      $("#commandPalette").classList.add("hidden");
-      $("#mentionPalette").classList.add("hidden");
-      $("#todoPanel").classList.add("hidden");
-      $("#rewindPanel").classList.add("hidden");
+      // Closing an open panel or palette here also stops the document-level Esc (stop run).
+      if (overlayOpen()) {
+        event.preventDefault();
+        closeOverlays();
+      }
     }
+  });
+
+  // Esc stops the run only when no panel, palette, dialog or token gate is open.
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (overlayOpen()) return;
+    if (!isRunning() || state.stopping.has(state.current?.id)) return;
+    event.preventDefault();
+    void stopRun();
   });
 
   $("#input").addEventListener("input", (event) => {
@@ -1466,6 +2820,25 @@ function wire() {
         $("#mentionPalette").classList.add("hidden");
       }
     }
+  });
+
+  $("#messages").addEventListener("scroll", updateJumpButton, { passive: true });
+  $("#jumpLatest").onclick = scrollToLatest;
+
+  $("#approvalBanner").onclick = () => {
+    const card = $("#approvalCard");
+    if (card.classList.contains("hidden")) return;
+    card.focus();
+  };
+  $("#approvalAllow").onclick = () => void decideApproval($("#approvalCard").dataset.id, true);
+  $("#approvalDeny").onclick = () => void decideApproval($("#approvalCard").dataset.id, false);
+  $("#approvalCard").addEventListener("keydown", (event) => {
+    if (event.target.closest("input, textarea, select, [contenteditable]")) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const key = event.key.toLowerCase();
+    if (key !== "y" && key !== "n") return;
+    event.preventDefault();
+    void decideApproval($("#approvalCard").dataset.id, key === "y");
   });
 
   $("#modelSelect").addEventListener("change", async (event) => {
@@ -1500,9 +2873,11 @@ function wire() {
 
   document.getElementById("todoPanel").querySelector(".close-btn").onclick = () => {
     $("#todoPanel").classList.add("hidden");
+    showUndo("Todos hidden.", () => $("#todoPanel").classList.remove("hidden"));
   };
   document.getElementById("rewindPanel").querySelector(".close-btn").onclick = () => {
     $("#rewindPanel").classList.add("hidden");
+    showUndo("Checkpoints hidden.", () => $("#rewindPanel").classList.remove("hidden"));
   };
 
   $("#trustToggle").addEventListener("change", async (event) => {
@@ -1526,15 +2901,7 @@ function wire() {
     }
   });
 
-  $("#abortBtn").onclick = async () => {
-    if (!state.current) return;
-    try {
-      await req(`/v1/sessions/${state.current.id}/abort`, { method: "POST" });
-      toast("abort requested");
-    } catch (err) {
-      toast(err.message, true);
-    }
-  };
+  $("#abortBtn").onclick = () => void stopRun();
 
   $("#syncModels").onclick = async () => {
     $("#modelHint").textContent = "syncing…";
@@ -1591,15 +2958,71 @@ function wire() {
     }
   };
 
-  for (const tab of document.querySelectorAll(".tabs button")) {
-    tab.onclick = () => showTab(tab.dataset.tab);
+  $("#refreshMissions").onclick = () => void refreshMissions();
+  $("#missionForm").addEventListener("submit", (event) => void startMission(event));
+  $("#skillSearch").addEventListener("input", () => {
+    state.skillLimit = SKILL_PAGE;
+    renderSkills();
+  });
+  $("#skillSource").addEventListener("change", (event) => {
+    state.skillSource = event.target.value;
+    state.skillLimit = SKILL_PAGE;
+    renderSkills();
+  });
+  $("#skillsMore").onclick = () => {
+    state.skillLimit += SKILL_PAGE;
+    renderSkills();
+  };
+
+  // Command menu and shortcuts.
+  $("#cmdkBtn").onclick = () => openMenu();
+  $("#cmdkInput").addEventListener("input", () => {
+    state.cmdk.index = 0;
+    renderMenu();
+  });
+  $("#cmdkInput").addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveMenu(1);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveMenu(-1);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      runMenuItem(state.cmdk.index);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closeMenu(true);
+    } else if (event.key === "Tab") {
+      // Focus stays in the menu while it is open.
+      event.preventDefault();
+    }
+  });
+  wireSheet($("#cmdk"), $("#cmdkGrab"), () => closeMenu(true));
+  document.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      if (state.cmdk.open) closeMenu(true);
+      else if ($("#tokenGate").classList.contains("hidden")) openMenu();
+    }
+  });
+  wireTooltips();
+
+  $("#undoBtn").onclick = () => {
+    const undo = state.undo;
+    hideUndo();
+    undo?.();
+  };
+
+  for (const tab of document.querySelectorAll(".tabs [data-tab]")) {
+    tab.onclick = () => withTransition(() => showTab(tab.dataset.tab));
   }
 
-  $("#approvalBanner").onclick = () => showTab("approvals");
+  $("#approvalBanner").setAttribute("aria-controls", "approvalCard");
 }
 
 state.token = tokenFromUrl();
-applyTheme(localStorage.getItem("infaix_theme") || "hermes");
+applyTheme(localStorage.getItem("infaix_theme") || "brand");
 wire();
 if (state.token) void init();
 else showTokenGate();

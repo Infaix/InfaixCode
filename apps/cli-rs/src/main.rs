@@ -5,6 +5,7 @@ mod discovery;
 mod headless;
 mod http;
 mod sse;
+mod text;
 mod tui;
 
 use acp::run_acp;

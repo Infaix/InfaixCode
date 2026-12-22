@@ -15,6 +15,8 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 ureq = { version = "=3.6.0", default-features = false, features = ["json"] }
 ropey = "=1.6.1"
+# Same version and codecs GPUI already builds; used for the blurred placeholder.
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 portable-pty = "=0.9.0"
 
 [[bin]]

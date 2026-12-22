@@ -51,31 +51,50 @@ export function checkBudget(
 }
 
 export function reserve(db: DatabaseSync, id: string, sessionId: string, model: string, estimatedUsd: number, grantId?: string): void {
-  db.prepare("INSERT INTO reservations (id, session_id, model, est_cost, created_at, grant_id) VALUES (?, ?, ?, ?, ?, ?)").run(
+  db.prepare("INSERT INTO reservations (id, session_id, model, est_cost, created_at, grant_id, pid) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
     id,
     sessionId,
     model,
     estimatedUsd,
     new Date().toISOString(),
     grantId ?? null,
+    process.pid,
   );
+}
+
+const ABANDONED_MS = 60 * 60 * 1000;
+
+/** True while another gate on the same database (a second port) may still be running this request. */
+function ownedByLiveGate(pid: number | null, createdAt: string): boolean {
+  // The age limit covers a process id that another program has reused.
+  if (!pid || Date.now() - Date.parse(createdAt) > ABANDONED_MS) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 /**
  * Books requests that a crashed gate left unfinished. The provider may have billed them, so they count at their
- * estimate instead of being forgotten. Call once at start, after claiming the port: then nothing can be running.
+ * estimate instead of being forgotten. Requests of another gate that is still alive are left alone. At start this gate has run nothing yet, so
+ * a row with its process id is a reused id; later on (`running`) such rows are its own live requests.
  */
-export function settleUnfinished(db: DatabaseSync): number {
-  const rows = db.prepare("SELECT id, session_id, model, est_cost, created_at, grant_id FROM reservations").all() as Array<{
-    id: string; session_id: string; model: string; est_cost: number; created_at: string; grant_id: string | null;
+export function settleUnfinished(db: DatabaseSync, running = false): number {
+  const pending = db.prepare("SELECT id, session_id, model, est_cost, created_at, grant_id, pid FROM reservations").all() as Array<{
+    id: string; session_id: string; model: string; est_cost: number; created_at: string; grant_id: string | null; pid: number | null;
   }>;
+  const rows = pending.filter((row) => (row.pid === process.pid ? !running : !ownedByLiveGate(row.pid, row.created_at)));
+  // Booked today, like any request that finishes now: a request from before midnight must stay in today's cap.
+  const now = new Date().toISOString();
   db.exec("BEGIN");
   try {
     for (const row of rows) {
       // Ignored when the crash came after the usage was booked but before the reservation was cleared.
       const booked = db
         .prepare("INSERT OR IGNORE INTO usage (id, ts, session_id, provider, model, input_tokens, output_tokens, cost_usd, estimated) VALUES (?, ?, ?, 'unknown', ?, 0, 0, ?, 1)")
-        .run(row.id, row.created_at, row.session_id, row.model, row.est_cost);
+        .run(row.id, now, row.session_id, row.model, row.est_cost);
       if (booked.changes && row.grant_id) incrementGrantUsage(db, row.grant_id, row.est_cost);
       release(db, row.id);
     }

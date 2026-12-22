@@ -1,10 +1,11 @@
 // Skills: SKILL.md folders the user can pin to a turn. Built-in ones ship in apps/engine/skills
-// (vendored from Infaix/Skills, see skills/SOURCE.md); users add their own under ~/.infaix/skills,
+// (vendored from Infaix/Skills, see skills/SOURCE.md) and apps/engine/ecc (vendored from ECC); users add their own under ~/.infaix/skills,
 // and trusted projects under .infaix/skills. Only the markdown is read. Scripts are never run.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { infaixHome } from "#platform";
+import { ECC_DIR } from "./ecc.ts";
 
 export const BUILTIN_SKILLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills");
 const MAX_BODY = 24_000;
@@ -14,7 +15,7 @@ export interface SkillInfo {
   id: string;
   name: string;
   description: string;
-  source: "official" | "third-party" | "user" | "project";
+  source: "official" | "third-party" | "ecc" | "user" | "project";
   dir: string;
 }
 
@@ -65,11 +66,23 @@ function scan(root: string, source: SkillInfo["source"], out: Map<string, SkillI
   }
 }
 
+/** Built-in skills ship with the app and never change while it runs, so each folder is read once. */
+const builtinCache = new Map<string, Map<string, SkillInfo>>();
+
+function builtinSkills(dir: string): Map<string, SkillInfo> {
+  let found = builtinCache.get(dir);
+  if (!found) {
+    found = new Map();
+    scan(path.join(dir, "official"), "official", found);
+    scan(path.join(dir, "third-party"), "third-party", found);
+    if (dir === BUILTIN_SKILLS_DIR) scan(path.join(ECC_DIR, "skills"), "ecc", found);
+    builtinCache.set(dir, found);
+  }
+  return found;
+}
+
 export function listSkills(opts: { projectRoot?: string; trusted?: boolean; builtinDir?: string } = {}): SkillInfo[] {
-  const out = new Map<string, SkillInfo>();
-  const builtin = opts.builtinDir ?? BUILTIN_SKILLS_DIR;
-  scan(path.join(builtin, "official"), "official", out);
-  scan(path.join(builtin, "third-party"), "third-party", out);
+  const out = new Map(builtinSkills(opts.builtinDir ?? BUILTIN_SKILLS_DIR));
   scan(path.join(infaixHome(), "skills"), "user", out);
   if (opts.projectRoot && opts.trusted) scan(path.join(opts.projectRoot, ".infaix", "skills"), "project", out);
   return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
