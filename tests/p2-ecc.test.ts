@@ -61,6 +61,12 @@ describe("built-in ECC", () => {
     }
   });
 
+  it("keeps the tool limits ECC commands declare", () => {
+    assert.deepEqual(eccCommands().get("ecc:skill-create")!.allowedTools, ["bash", "read", "ls", "write", "grep", "glob"]);
+    assert.deepEqual(eccCommands().get("ecc:marketing-campaign")!.allowedTools, ["read", "ls", "grep", "glob", "web_fetch", "write"]);
+    assert.equal(eccCommands().get("ecc:plan")!.allowedTools, undefined);
+  });
+
   it("expands commands without ever running a shell line", async () => {
     assert.ok(eccCommands().size > 50);
     for (const command of eccCommands().values()) {

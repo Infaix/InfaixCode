@@ -392,7 +392,10 @@ impl Shell {
                 .bg(t.panel_2)
                 .border_1()
                 .border_color(t.accent)
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("The agent wants to run {}", ask.tool)))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(match self.asks.len() {
+                    0 => format!("The agent wants to run {}", ask.tool),
+                    n => format!("The agent wants to run {} ({n} more waiting)", ask.tool),
+                }))
                 .when(!ask.detail.is_empty(), |el| {
                     el.child(
                         div()
@@ -407,6 +410,9 @@ impl Shell {
                             .text_size(px(12.))
                             .child(ask.detail.clone()),
                     )
+                })
+                .when(ask.detail.len() > 500 || ask.detail.lines().count() > 6, |el| {
+                    el.child(div().text_size(px(12.)).text_color(t.danger).child(format!("Long request ({} characters). Scroll the box to read all of it.", ask.detail.chars().count())))
                 })
                 .when(!ask.reason.is_empty(), |el| el.child(div().text_size(px(12.)).text_color(t.muted).child(ask.reason.clone())))
                 .child(

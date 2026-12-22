@@ -263,7 +263,7 @@ Headless options:
         const approvals = await client.api<Array<Record<string, unknown>>>("/v1/approvals?status=pending");
         for (const a of approvals) {
           const req = (a.request ?? {}) as Record<string, unknown>;
-          console.log(`${a.id}  ${req.tool ?? "tool"} ${req.path ?? req.command ?? ""}`);
+          console.log(`${a.id}  ${req.tool ?? "tool"} ${req.command || req.path || req.url || req.query || ""}`);
         }
         return 0;
       }

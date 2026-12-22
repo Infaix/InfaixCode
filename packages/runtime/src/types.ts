@@ -26,6 +26,18 @@ export interface ToolHost {
   run(call: ToolCallRequest): Promise<ToolResult>;
 }
 
+/** What the user is shown before saying yes. Only fields the tool really declares are filled. */
+export interface ApprovalRequest {
+  tool: string;
+  path?: string;
+  command?: string;
+  url?: string;
+  query?: string;
+  /** What a file tool would write or replace. */
+  change?: string;
+  reason: string;
+}
+
 export interface ToolContext {
   projectRoot: string;
   mode: PermissionMode;
@@ -33,7 +45,7 @@ export interface ToolContext {
   sessionId?: string;
   signal?: AbortSignal;
   emit: (event: InfaixEvent) => void;
-  requestApproval?: (request: { tool: string; path?: string; command?: string; reason: string }) => Promise<boolean>;
+  requestApproval?: (request: ApprovalRequest) => Promise<boolean>;
   /** Called once per file before a tool mutates it (checkpoints, HF-05). */
   beforeMutation?: (absPath: string) => void | Promise<void>;
   /** PreToolUse hooks (HF-07): may block or rewrite arguments; never grant permission. */

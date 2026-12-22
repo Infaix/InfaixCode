@@ -61,6 +61,8 @@ export function eccCommands(): Map<string, CommandDefinition> {
         description: (words(data.description) || template.split("\n")[0].replace(/^#+\s*/, "")).slice(0, 200),
         argumentHint: words(data["argument-hint"]) || undefined,
         template,
+        // A list where nothing maps stays an empty list, which means no tools, not all of them.
+        allowedTools: toolList(data["allowed-tools"]),
         scope: "ecc",
         source,
       },

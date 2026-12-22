@@ -73,7 +73,8 @@ export function formatToolFinished(ok: boolean, name: unknown, output: unknown, 
 
 export function formatApprovalDetail(tool: unknown, target: unknown, reason: unknown): string {
   const bits = [String(tool ?? "tool"), String(target ?? "").trim(), String(reason ?? "").trim()].filter(Boolean);
-  return bits.join(", ");
+  // Later lines are indented, so a line break in a command cannot pass for a line of ours.
+  return bits.join(", ").replace(/\n/g, "\n      ");
 }
 
 function shortPlain(text: string, max: number): string {
@@ -312,9 +313,10 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
       case "approval.requested": {
         pending.set(String(payload.id), payload);
         const request = (payload.request ?? {}) as Record<string, unknown>;
-        const target = request.path ?? request.command ?? "";
+        const target = request.command || request.path || request.url || request.query || "(the tool named no target)";
         console.log(amber(`\n! approval needed: ${payload.id}`));
         console.log(amber(`  ${formatApprovalDetail(request.tool, target, request.reason)}`));
+        if (request.change) console.log(dim(String(request.change).replace(/^/gm, "    ")));
         console.log(amber(`  type: approve ${payload.id}  (or deny ${payload.id})`));
         break;
       }
@@ -470,7 +472,7 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
         if (approvals.length === 0) console.log(dim("no pending approvals"));
         for (const approval of approvals) {
           const request = (approval.request ?? {}) as Record<string, unknown>;
-          console.log(`${approval.id}  ${request.tool ?? "tool"} ${request.path ?? request.command ?? ""}`);
+          console.log(`${approval.id}  ${request.tool ?? "tool"} ${request.command || request.path || request.url || request.query || ""}`);
         }
         return true;
       }

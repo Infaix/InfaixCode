@@ -201,14 +201,19 @@ fn ask_permission(
 ) -> Result<bool, String> {
     let request_id = *next_client_id;
     *next_client_id += 1;
-    let tool = event.pointer("/payload/request/tool").and_then(Value::as_str).unwrap_or("tool");
+    let part = |key: &str| event.pointer(&format!("/payload/request/{key}")).and_then(Value::as_str).unwrap_or("");
+    let target: Vec<&str> = ["command", "path", "url", "query"].into_iter().map(part).filter(|text| !text.is_empty()).collect();
+    let tool = if part("tool").is_empty() { "tool" } else { part("tool") };
+    let tool = if part("reason").starts_with("asked by a subagent") { format!("subagent {tool}") } else { tool.to_string() };
+    let content = if part("change").is_empty() { json!([]) } else { json!([{ "type": "content", "content": { "type": "text", "text": part("change") } }]) };
+    let title = if target.is_empty() { format!("{tool} (named no target)") } else { format!("{tool}: {}", target.join(" ")) };
     write_rpc(json!({
         "jsonrpc": "2.0",
         "id": request_id,
         "method": "session/request_permission",
         "params": {
             "sessionId": session_id,
-            "toolCall": { "toolCallId": event.pointer("/payload/id").cloned().unwrap_or(json!("")), "title": tool },
+            "toolCall": { "toolCallId": event.pointer("/payload/id").cloned().unwrap_or(json!("")), "title": title, "content": content },
             "options": [
                 { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
                 { "optionId": "deny", "name": "Deny", "kind": "reject_once" }

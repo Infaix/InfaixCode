@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createEvent } from "#contracts";
 import type { InfaixEvent, RunRequest, WorkerLine } from "#contracts";
 import { killTree, logPath, spawnNode, ensureDir } from "#platform";
-import { createApproval, decideApproval, markBashAfter, mirrorUsage, recordCheckpointFile, saveTodos, updateSessionStatus } from "#store";
+import { createApproval, decideApproval, expireApprovals, getApproval, markBashAfter, mirrorUsage, recordCheckpointFile, saveTodos, updateSessionStatus } from "#store";
 import type { Db } from "#store";
 import { redactSecrets, resolveWithin } from "#security";
 
@@ -26,6 +26,8 @@ export type RunOutcome = { ok: boolean; text?: string; error?: string; aborted?:
 
 interface RunState {
   sessionId: string;
+  /** The session the user is looking at: this one, or the one that started this subagent. */
+  root: string;
   child: ChildProcess;
   routeToken: string;
   finished: boolean;
@@ -90,7 +92,7 @@ export function startRun(
     env: cleanEnv(),
     stdio: ["pipe", "pipe", "pipe"],
   });
-  const run: RunState = { sessionId: request.sessionId, child, routeToken: request.routeToken, finished: false, aborting: false, children: new Set(), finish: () => {} };
+  const run: RunState = { sessionId: request.sessionId, root: parent?.root ?? request.sessionId, child, routeToken: request.routeToken, finished: false, aborting: false, children: new Set(), finish: () => {} };
   runs.set(request.sessionId, run);
   parent?.children.add(request.sessionId);
 
@@ -102,6 +104,7 @@ export function startRun(
     parent?.children.delete(request.sessionId);
     for (const child of run.children) abortRun(deps, child);
     updateSessionStatus(deps.db, request.sessionId, "idle");
+    closeApprovals(deps, request.sessionId, run.root);
     deps.broadcast(
       createEvent(
         "agent.settled",
@@ -185,15 +188,21 @@ function handleLine(
     }
     return;
   }
+  const root = runs.get(request.sessionId)?.root ?? request.sessionId;
   if (message.type === "approval.request") {
+    const asked = message.approval.request as { reason?: string };
     const approval = createApproval(deps.db, {
       id: message.approval.id,
       kind: "tool",
       sessionId: message.approval.sessionId ?? request.sessionId,
-      request: message.approval.request,
+      request: root === request.sessionId ? asked : { ...asked, reason: `asked by a subagent: ${asked.reason ?? ""}` },
     });
-    deps.broadcast(createEvent("approval.requested", approval, { sessionId: request.sessionId }));
+    deps.broadcast(createEvent("approval.requested", approval, { sessionId: root }));
     deps.onApprovalRequested?.(request, approval);
+    return;
+  }
+  if (message.type === "approval.expired") {
+    closeApprovals(deps, request.sessionId, root, String(message.id));
     return;
   }
   if (message.type === "task.request") {
@@ -263,10 +272,24 @@ export function abortRun(deps: SupervisorDeps, sessionId: string): boolean {
   return true;
 }
 
-export function decideToolApproval(deps: SupervisorDeps, approvalId: string, approved: boolean): boolean {
-  const approval = decideApproval(deps.db, approvalId, approved);
-  if (!approval) return false;
-  const run = approval.sessionId ? runs.get(approval.sessionId) : undefined;
+/** Takes requests that can no longer be answered off every screen. */
+function closeApprovals(deps: SupervisorDeps, sessionId: string, root: string, id?: string): void {
+  for (const closed of expireApprovals(deps.db, { sessionId, id })) {
+    deps.broadcast(createEvent("approval.decided", { id: closed, approved: false, expired: true }, { sessionId: root }));
+  }
+}
+
+/** "closed" when it was answered before, timed out, or its run is over: saying yes would do nothing. */
+export function decideToolApproval(deps: SupervisorDeps, approvalId: string, approved: boolean): "decided" | "closed" | "unknown" {
+  const known = getApproval(deps.db, approvalId);
+  if (!known) return "unknown";
+  if (known.status !== "pending") return "closed";
+  const run = known.sessionId ? runs.get(known.sessionId) : undefined;
+  if (known.sessionId && !run) {
+    closeApprovals(deps, known.sessionId, known.sessionId, approvalId);
+    return "closed";
+  }
+  const approval = decideApproval(deps.db, approvalId, approved)!;
   if (run) {
     try {
       run.child.stdin?.write(`${JSON.stringify({ type: "approval.decide", id: approvalId, approved })}\n`);
@@ -274,8 +297,8 @@ export function decideToolApproval(deps: SupervisorDeps, approvalId: string, app
       // worker gone; decision stays recorded
     }
   }
-  deps.broadcast(createEvent("approval.decided", { id: approvalId, approved }, { sessionId: approval.sessionId ?? undefined }));
-  return true;
+  deps.broadcast(createEvent("approval.decided", { id: approvalId, approved }, { sessionId: run?.root ?? approval.sessionId ?? undefined }));
+  return "decided";
 }
 
 export function shutdownRuns(deps: SupervisorDeps): void {

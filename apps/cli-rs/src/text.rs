@@ -372,12 +372,12 @@ pub fn slash_matches<'a>(input: &str, commands: &[(&'a str, &'a str)]) -> Vec<(&
     commands.iter().copied().filter(|(cmd, _)| cmd.starts_with(input)).collect()
 }
 
-/// Rows of an approval request: tool, command, path and reason, each wrapped under a label.
-/// Capped at `max_rows`; a cut row ends with an ellipsis.
-pub fn approval_rows(tool: &str, command: &str, path: &str, reason: &str, width: usize, max_rows: usize) -> Vec<String> {
+/// Rows of an approval request, each value wrapped under a label. Nothing is cut: the view scrolls instead.
+/// The reason comes early so a long command cannot push it out of sight.
+pub fn approval_rows(tool: &str, command: &str, path: &str, url: &str, change: &str, reason: &str, width: usize) -> Vec<String> {
     const LABEL: usize = 9;
     let value_width = width.saturating_sub(LABEL).max(1);
-    let items = [("tool", tool), ("command", command), ("path", path), ("reason", reason)];
+    let items = [("tool", tool), ("reason", reason), ("command", command), ("path", path), ("address", url), ("change", change)];
     let mut rows = Vec::new();
     for (label, value) in items {
         let value = value.trim();
@@ -392,11 +392,8 @@ pub fn approval_rows(tool: &str, command: &str, path: &str, reason: &str, width:
             }
         }
     }
-    if rows.len() > max_rows {
-        rows.truncate(max_rows);
-        if let Some(last) = rows.last_mut() {
-            *last = format!("{}…", take_width(last, width.saturating_sub(1)));
-        }
+    if [command, path, url].iter().all(|value| value.trim().is_empty()) {
+        rows.push(take_width("This tool named no command, path or address.", width));
     }
     rows
 }
@@ -566,20 +563,21 @@ mod tests {
 
     #[test]
     fn approval_rows_label_each_field() {
-        let rows = approval_rows("bash", "git status", "", "needs network", 40, 6);
+        let rows = approval_rows("bash", "git status", "", "", "", "needs network", 40);
         assert_eq!(rows.len(), 3);
         assert!(rows[0].starts_with("tool"));
         assert!(rows[0].ends_with("bash"));
-        assert!(rows[1].starts_with("command"));
-        assert!(rows[2].starts_with("reason"));
+        assert!(rows[1].starts_with("reason"));
+        assert!(rows[2].starts_with("command"));
     }
 
     #[test]
-    fn approval_rows_cap_with_ellipsis() {
-        let long = "word ".repeat(40);
-        let rows = approval_rows("bash", &long, "/a/b", "why", 20, 6);
-        assert_eq!(rows.len(), 6);
-        assert!(rows[5].ends_with('…'));
+    fn approval_rows_never_cut_the_command() {
+        let long = format!("{}the-end", "word ".repeat(40));
+        let rows = approval_rows("bash", &long, "", "", "", "why", 20);
+        assert!(rows.len() > 6);
+        assert!(rows.concat().contains("the-end") || rows.last().unwrap().ends_with("end"));
+        assert!(approval_rows("odd", "", "", "", "", "why", 60).last().unwrap().contains("named no command"));
         assert!(rows.iter().all(|row| display_width(row) <= 20));
     }
 }

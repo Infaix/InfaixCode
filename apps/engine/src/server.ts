@@ -665,7 +665,8 @@ export function createHandler(state: EngineState) {
         const approved = body.approved;
         const id = decodeURIComponent(approvalMatch[1]);
         const decided = decideToolApproval(depsFor(state), id, approved);
-        if (!decided) throw new ApiError(ErrorCodes.NOT_FOUND, "approval not found", 404);
+        if (decided === "unknown") throw new ApiError(ErrorCodes.NOT_FOUND, "approval not found", 404);
+        if (decided === "closed") throw new ApiError(ErrorCodes.CONFLICT, "this request is no longer waiting for an answer", 409);
         sendJson(res, 200, { ok: true, approval: getApproval(state.db, id) });
         return;
       }

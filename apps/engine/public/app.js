@@ -55,6 +55,8 @@ const state = {
   models: [],
   providers: [],
   approvals: [],
+  approvalShownAt: 0,
+  deciding: false,
   usage: [],
   source: null,
   runs: new Set(),
@@ -1120,6 +1122,12 @@ async function refreshProviders() {
 }
 
 // Approvals: the card above the composer shows the first pending request.
+/** Everything the tool will act on. The engine only fills fields the tool really takes. */
+function approvalTarget(request) {
+  const target = [request.command, request.path, request.url, request.query].filter(Boolean).join("\n") || "This tool named no command, path or address.";
+  return request.change ? `${target}\n\n${request.change}` : target;
+}
+
 function renderApprovalCard() {
   const card = $("#approvalCard");
   const banner = $("#approvalBanner");
@@ -1133,17 +1141,29 @@ function renderApprovalCard() {
   const request = first.request || {};
   const tool = request.tool || request.name || "tool";
   $("#approvalTool").textContent = tool;
-  $("#approvalTarget").textContent = request.command || request.path || "(no command or path given)";
+  $("#approvalTarget").textContent = approvalTarget(request);
   $("#approvalReason").textContent = request.reason || "No reason given.";
   $("#approvalCount").textContent = state.approvals.length > 1 ? `1 of ${state.approvals.length}` : "";
-  card.dataset.id = first.id;
+  if (card.dataset.id !== String(first.id)) {
+    card.dataset.id = first.id;
+    state.approvalShownAt = performance.now();
+    $("#approvalTarget").scrollTop = 0;
+    if (card.contains(document.activeElement)) card.focus(); // off the Allow button
+  }
   card.classList.remove("hidden");
   banner.textContent = `Approval waiting: ${tool}. Open to allow or deny.`;
   banner.classList.remove("hidden");
 }
 
 async function decideApproval(id, approved) {
-  if (!id) return;
+  if (!id || state.deciding) return;
+  // The key or click may have been meant for the request that was here a moment ago.
+  if (approved && performance.now() - state.approvalShownAt < 600) {
+    state.approvalShownAt = performance.now(); // so a key held down never gets there
+    toast("A new request just appeared. Read it, then allow it.");
+    return;
+  }
+  state.deciding = true;
   const buttons = [$("#approvalAllow"), $("#approvalDeny")];
   buttons.forEach((button) => (button.disabled = true));
   try {
@@ -1151,7 +1171,9 @@ async function decideApproval(id, approved) {
     await refreshApprovals();
   } catch (err) {
     toast(err.message, true);
+    if (/no longer waiting/.test(err.message)) void refreshApprovals().catch(() => {}); // answered elsewhere or timed out
   } finally {
+    state.deciding = false;
     buttons.forEach((button) => (button.disabled = false));
   }
 }
@@ -1175,8 +1197,8 @@ async function refreshApprovals() {
     const card = el("div", "card");
     const request = approval.request || {};
     const tool = request.tool || request.name || "tool";
-    const target = request.path || request.command || "";
-    card.append(el("div", null, `${tool} · ${target}`));
+    const target = approvalTarget(request);
+    card.append(el("div", null, tool), el("pre", "approval-target", target));
     card.append(el("div", "mono", request.reason || "approval required"));
     const actions = el("div", "approval-actions");
     for (const [label, approved] of [["Allow", true], ["Deny", false]]) {
@@ -2838,6 +2860,7 @@ function wire() {
     const key = event.key.toLowerCase();
     if (key !== "y" && key !== "n") return;
     event.preventDefault();
+    if (event.repeat) return;
     void decideApproval($("#approvalCard").dataset.id, key === "y");
   });
 

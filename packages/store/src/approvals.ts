@@ -69,3 +69,11 @@ export function decideApproval(db: Db, id: string, approved: boolean, decision: 
   );
   return getApproval(db, id);
 }
+
+/** Closes requests nobody can answer any more: one, all of a session, or (at engine start) every one. Returns their ids. */
+export function expireApprovals(db: Db, only: { id?: string; sessionId?: string } = {}): string[] {
+  const rows = db
+    .prepare("UPDATE approvals SET status = 'expired', decided_at = ? WHERE status = 'pending' AND (? IS NULL OR id = ?) AND (? IS NULL OR session_id = ?) RETURNING id")
+    .all(new Date().toISOString(), only.id ?? null, only.id ?? null, only.sessionId ?? null, only.sessionId ?? null) as Array<{ id: string }>;
+  return rows.map((row) => row.id);
+}

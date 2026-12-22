@@ -108,6 +108,12 @@ export interface WorkerApprovalLine {
   approval: { id: string; kind: "tool"; sessionId?: string; request: unknown; requestedAt: string };
 }
 
+/** Nobody answered in time: the worker went on without the tool. */
+export interface WorkerApprovalExpiredLine {
+  type: "approval.expired";
+  id: string;
+}
+
 export interface WorkerDoneLine {
   type: "done";
   result: { text: string; usage?: unknown; aborted?: boolean };
@@ -126,4 +132,4 @@ export interface WorkerTaskLine {
   prompt: string;
 }
 
-export type WorkerLine = WorkerEventLine | WorkerApprovalLine | WorkerDoneLine | WorkerErrorLine | WorkerTaskLine;
+export type WorkerLine = WorkerEventLine | WorkerApprovalLine | WorkerApprovalExpiredLine | WorkerDoneLine | WorkerErrorLine | WorkerTaskLine;

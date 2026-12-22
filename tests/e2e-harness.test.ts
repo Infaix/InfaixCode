@@ -200,22 +200,22 @@ describe("e2e harness", { timeout: 120_000 }, () => {
     const prompt = `tool bash ${JSON.stringify({ command: "echo hi" })}`;
     const sent = await api("POST", `/v1/sessions/${own.id}/messages`, { text: `tool task ${JSON.stringify({ subagent: "runner", prompt })}`, model: "echo/echo" });
     assert.equal(sent.status, 202);
-    let child: any;
-    const waiting = await waitFor(async () => {
-      const list = (await api("GET", `/v1/sessions?projectId=${own.projectId}`)).body.filter((s: any) => s.title === "subagent: runner");
-      for (const s of list) {
-        const events = (await api("GET", `/v1/sessions/${s.id}/transcript`)).body.events;
-        if (events.some((e: any) => e.type === "approval.requested") && !events.some((e: any) => e.type === "agent.settled")) child = s;
-      }
-      return Boolean(child);
-    }, 20_000, 100);
-    assert.ok(waiting, "subagent never asked for approval");
+    // It shows in the session the user is looking at, not only in the subagent's own.
+    const inOwn = async (type: string) => (await api("GET", `/v1/sessions/${own.id}/transcript`)).body.events.find((e: any) => e.type === type);
+    let asked: any;
+    assert.ok(await waitFor(async () => Boolean((asked = await inOwn("approval.requested"))), 20_000, 100), "subagent never asked for approval");
+    const child = { id: asked.payload.sessionId };
+    assert.notEqual(child.id, own.id);
+    assert.match(asked.payload.request.reason, /^asked by a subagent: /);
     await api("POST", `/v1/sessions/${own.id}/abort`);
     for (const id of [own.id, child.id]) {
       const settled = (await settle(id, 0)).filter((e: any) => e.type === "agent.settled");
       assert.equal(settled.length, 1);
       assert.equal(settled[0].payload.aborted, true);
     }
+    // Nobody can answer it any more: it leaves the screen, and a late yes is refused.
+    assert.equal((await inOwn("approval.decided"))?.payload.expired, true);
+    assert.equal((await api("POST", `/v1/approvals/${asked.payload.id}/decide`, { approved: true })).status, 409);
     const again = await send(own.id, "héllo wörld ✓");
     assert.ok(again.some((e: any) => e.type === "message.assistant.final" && e.payload.content.includes("héllo wörld ✓")));
   });
@@ -310,6 +310,7 @@ describe("e2e harness", { timeout: 120_000 }, () => {
       "exit_plan approval not requested",
     );
     assert.equal((await api("POST", `/v1/approvals/${approval.id}/decide`, { approved: true })).status, 200);
+    assert.equal((await api("POST", `/v1/approvals/${approval.id}/decide`, { approved: false })).status, 409);
     const events = await settle(sessionId, before);
     assert.ok(events.some((e) => e.type === "plan.proposed"));
     assert.ok(events.some((e) => e.type === "mode.changed" && e.payload.mode === "default"));

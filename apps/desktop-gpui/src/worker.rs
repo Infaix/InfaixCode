@@ -107,7 +107,8 @@ pub enum Msg {
     Nothing,
     Models(Vec<ModelRow>),
     Usage { today: Spend },
-    Decided { approved: bool },
+    Decided { id: String, approved: bool },
+    DecideFailed { id: String, err: String },
     Skills(Vec<SkillRow>),
     Missions(Vec<MissionRow>),
     MissionStarted { session: String },
@@ -392,8 +393,8 @@ fn run(client: &Client, cmd: Cmd, early: &Sender<Msg>) -> Msg {
         },
         Cmd::Decide { id, approved } => {
             match client.post(&format!("/v1/approvals/{}/decide", encode(&id)), json!({ "approved": approved })) {
-                Ok(_) => Msg::Decided { approved },
-                Err(err) => Msg::Error(format!("Approval was not sent: {err}")),
+                Ok(_) => Msg::Decided { id, approved },
+                Err(err) => Msg::DecideFailed { id, err: err.to_string() },
             }
         }
     }

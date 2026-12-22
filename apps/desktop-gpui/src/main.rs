@@ -125,6 +125,8 @@ struct Ask {
     tool: String,
     detail: String,
     reason: String,
+    /// A yes in the first moment was probably meant for the request before this one.
+    shown: Instant,
 }
 
 /// The part of a tool call worth showing: its command, path, or search.
@@ -288,6 +290,8 @@ struct Shell {
     cards: Vec<Card>,
     next_id: u64,
     approval: Option<Ask>,
+    /// Requests behind the one on screen: subagents can ask at the same time.
+    asks: Vec<Ask>,
     today_tokens: Tween,
     today_cost: Tween,
     logo: Arc<Image>,
@@ -383,6 +387,7 @@ impl Shell {
         self.lines.clear();
         self.open_tools.clear();
         self.approval = None;
+        self.asks.clear();
     }
 
     /// Parses replies that changed. Once per drain, so a burst of small pieces costs one parse.
@@ -586,8 +591,15 @@ impl Shell {
                     self.today_tokens.set(today.tokens, self.reduced);
                     self.today_cost.set(today.cost, self.reduced);
                 }
-                Msg::Decided { approved } => {
-                    self.approval = None;
+                Msg::DecideFailed { id, err } => {
+                    // Answered elsewhere, timed out, or its turn is over: there is nothing left to answer.
+                    if err.contains("no longer waiting") {
+                        self.close_ask(&id);
+                    }
+                    self.toast(format!("Your answer was not used: {err}"), Tone::Danger);
+                }
+                Msg::Decided { id, approved } => {
+                    self.close_ask(&id);
                     self.toast(if approved { "Tool call allowed" } else { "Tool call denied" }, Tone::Info);
                 }
                 Msg::Event(event) => self.ingest(&event, false),
@@ -796,18 +808,27 @@ impl Shell {
                 let part = |key: &str| payload.pointer(&format!("/request/{key}")).and_then(Value::as_str).unwrap_or("").to_string();
                 // On replay it only still matters when that turn is running.
                 if !replay || self.busy() {
-                    let detail = [part("command"), part("path"), part("url")].into_iter().find(|text| !text.is_empty()).unwrap_or_default();
+                    let detail: Vec<String> = ["command", "path", "url", "query", "change"].into_iter().map(part).filter(|text| !text.is_empty()).collect();
+                    let detail = if detail.is_empty() { "This tool named no command, path or address.".into() } else { detail.join("\n") };
                     let tool = Some(part("tool")).filter(|tool| !tool.is_empty()).unwrap_or_else(|| "a tool".into());
-                    self.approval = Some(Ask { id: text("id"), tool, detail, reason: part("reason") });
+                    let ask = Ask { id: text("id"), tool, detail, reason: part("reason"), shown: Instant::now() };
+                    if self.approval.iter().chain(&self.asks).all(|known| known.id != ask.id) {
+                        if self.approval.is_some() {
+                            self.asks.push(ask);
+                        } else {
+                            self.approval = Some(ask);
+                        }
+                    }
                     self.set_status("approval waiting");
                 }
             }
-            "approval.decided" => self.approval = None,
+            "approval.decided" => self.close_ask(&text("id")),
             "todo.updated" => self.sync_cards(&payload),
             "agent.settled" if !replay => {
                 let stopped = std::mem::take(&mut self.stopping);
                 self.live = false;
                 self.approval = None;
+                self.asks.clear();
                 let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
                 self.set_status(if stopped { "turn stopped" } else if ok { "turn finished" } else { "turn failed" });
                 if stopped {
@@ -1092,8 +1113,26 @@ impl Shell {
         self.carousel.set(index as f64, self.reduced);
     }
 
+    /// Only the request that was answered goes away. A newer one may already be on screen.
+    fn close_ask(&mut self, id: &str) {
+        self.asks.retain(|ask| ask.id != id);
+        if self.approval.as_ref().is_some_and(|ask| ask.id == id) {
+            self.approval = None;
+            if !self.asks.is_empty() {
+                let mut next = self.asks.remove(0);
+                next.shown = Instant::now();
+                self.approval = Some(next);
+            }
+        }
+    }
+
     fn decide(&mut self, approved: bool) {
-        if let Some(ask) = &self.approval {
+        if let Some(ask) = &mut self.approval {
+            if approved && ask.shown.elapsed() < Duration::from_millis(600) {
+                ask.shown = Instant::now(); // so a key held down never gets there
+                self.toast("A new request just appeared. Read it, then allow it.", Tone::Info);
+                return;
+            }
             let id = ask.id.clone();
             self.send_cmd(Cmd::Decide { id, approved });
         }
@@ -2331,6 +2370,7 @@ fn main() {
                         cards: Vec::new(),
                         next_id: 0,
                         approval: None,
+                        asks: Vec::new(),
                         today_tokens: Tween::new(0.0, 900),
                         today_cost: Tween::new(0.0, 900),
                         logo,

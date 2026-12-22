@@ -40,6 +40,20 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
+### 2026-12-22 — free-model run and headless approval fix (Claude)
+- First tool-using turn on a real model: openrouter nemotron-3.5-lightning:free, isolated home, $0 (read, edit, approved bash, answer).
+- Fixed: Node headless left approvals unanswered under accept-edits/bypass (each waited 5 min). It now always denies. Test: `tests/p2-headless-approval.test.ts` (2 of 4 failed before).
+- Fixed: Ctrl+C on Node headless left the run going. It now aborts the run and exits 130. Unit test in the same file; checked on an isolated engine by emitting SIGINT, not with a real keypress. A force kill still leaves the run.
+- `npm test` full: 566/566.
+- Seen, not fixed: force-killing the CLI leaves the run going; glm/gemma free routes returned 429; Lyria routes classed free (billing unchecked); headless json `turns` counts durable events.
+
+### 2026-12-22 — approval prompts hardened (Claude)
+- Requests carry only arguments the tool declares: `command`, `path`, `url`, `query`, and `change` for the file change and every other option (first 20000 characters, with a warning on top when cut). Hidden and direction characters are spelled out once, in `packages/runtime/src/approval-text.ts`.
+- New worker line `approval.expired`. Requests expire after 5 minutes, when their run ends and at engine start. A second or late answer gets 409.
+- Clients ignore a yes in the first 600 ms, and close only the request that was answered. The Rust TUI wants the whole request read first. ECC commands keep their `allowed-tools`.
+- A subagent's requests are broadcast in the session that started it. The Rust TUI and the desktop queue several requests.
+- Open: the Rust CLI headless mode approves every request of its own session under `accept-edits`.
+
 ### 2026-12-22 — automatic model sync, ECC built in, UI round (Claude)
 - Gate: `autosync.ts` refreshes model lists older than 6 h at start and every 30 min, with backoff. A DeepSeek key is only sent to DeepSeek for model lists too. `settleUnfinished` books crashed requests on today's date, leaves another live gate's requests alone (`reservations.pid`), and repeats every 30 min.
 - Engine: ECC vendored as text at a fixed commit (`apps/engine/ecc`, `scripts/vendor-ecc.mjs`, `ecc.ts`), setting `ecc` (default on). `Idempotency-Key` on POST (`idempotency.ts`), used by the desktop app and the CLI for messages, commands and missions.

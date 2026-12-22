@@ -139,10 +139,8 @@ export async function runHeadless(client: EngineClient, opts: HeadlessOptions): 
             if (opts.outputFormat === "text") process.stderr.write(`[approval required]\n`);
             else if (opts.outputFormat === "stream-json") process.stdout.write(`${JSON.stringify(event)}\n`);
 
-            // Auto-deny approvals unless permission mode allows
-            if (opts.permissionMode !== "accept-edits" && opts.permissionMode !== "bypass") {
-              void client.api(`/v1/approvals/${String(payload.id)}/decide`, { method: "POST", body: { approved: false } }).catch(() => {});
-            }
+            // Nobody is here to ask, so deny. What a mode allows never reaches this point.
+            void client.api(`/v1/approvals/${String(payload.id)}/decide`, { method: "POST", body: { approved: false } }).catch(() => {});
             break;
           }
           case "agent.settled": {
@@ -179,8 +177,22 @@ export async function runHeadless(client: EngineClient, opts: HeadlessOptions): 
       body: { text, model: opts.model, mode: opts.permissionMode, maxTurns: opts.maxTurns, allowedTools: opts.allowedTools },
     });
 
+  let sent = 0;
+  // Ctrl+C stops the run in the engine too; left alone it would keep working. A second Ctrl+C just exits.
+  const turn = async (text: string) => {
+    const started = send(text);
+    const stop = () =>
+      void started.then(() => client.api(`/v1/sessions/${session.id}/abort`, { method: "POST" })).catch(() => {});
+    process.once("SIGINT", stop);
+    try {
+      await started;
+      await waitForSettle(++sent);
+    } finally {
+      process.off("SIGINT", stop);
+    }
+  };
+
   try {
-    let sent = 0;
     // `echo "fix the bug" | infaix -p` / `infaix run < prompt.txt`: piped text is the prompt.
     if (!opts.prompt && opts.inputFormat !== "stream-json" && !process.stdin.isTTY) {
       const chunks: string[] = [];
@@ -188,9 +200,7 @@ export async function runHeadless(client: EngineClient, opts: HeadlessOptions): 
       opts = { ...opts, prompt: chunks.join("").trim() || undefined };
     }
     if (opts.prompt) {
-      await send(opts.prompt);
-      sent += 1;
-      await waitForSettle(sent);
+      await turn(opts.prompt);
     }
     // stream-json input: one {"type":"user","text":...} per line, each waits for the previous turn to settle.
     if (opts.inputFormat === "stream-json" && !process.stdin.isTTY) {
@@ -208,9 +218,7 @@ export async function runHeadless(client: EngineClient, opts: HeadlessOptions): 
           continue; // ignore malformed lines
         }
         if (msg.type !== "user" || !msg.text) continue;
-        await send(msg.text);
-        sent += 1;
-        await waitForSettle(sent);
+        await turn(msg.text);
         if (settledEvent && !settledEvent.ok) break;
       }
     }

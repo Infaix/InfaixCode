@@ -2,7 +2,7 @@ import readline from "node:readline";
 import { createEvent, ulid } from "#contracts";
 import type { RunRequest } from "#contracts";
 import { buildSystemPrompt, compactHistory, runAgent, runHooks } from "#runtime";
-import type { AgentRunOptions, ExtraTool, HookConfig, HookEvent, ToolHookOutcome } from "#runtime";
+import type { AgentRunOptions, ApprovalRequest, ExtraTool, HookConfig, HookEvent, ToolHookOutcome } from "#runtime";
 import { writeBlob } from "#store";
 
 // Worker process: one agent run, JSONL over stdio (Doc 03 §5.2). Never receives provider keys or the engine token.
@@ -60,7 +60,7 @@ async function start(req: RunRequest): Promise<void> {
   const agentId = `agent_${ulid().slice(-10)}`;
   const emit = (event: unknown) => send({ type: "event", event });
 
-  const requestApproval = (request: { tool: string; path?: string; command?: string; reason: string }) =>
+  const requestApproval = (request: ApprovalRequest) =>
     new Promise<boolean>((resolve) => {
       const id = ulid();
       pendingApprovals.set(id, resolve);
@@ -69,7 +69,9 @@ async function start(req: RunRequest): Promise<void> {
         approval: { id, kind: "tool", sessionId: req.sessionId, request, requestedAt: new Date().toISOString() },
       });
       const timer = setTimeout(() => {
-        if (pendingApprovals.delete(id)) resolve(false);
+        if (!pendingApprovals.delete(id)) return;
+        send({ type: "approval.expired", id });
+        resolve(false);
       }, 300_000);
       timer.unref?.();
     });

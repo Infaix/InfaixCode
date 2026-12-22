@@ -238,7 +238,13 @@ struct Approval {
     tool: String,
     command: String,
     path: String,
+    url: String,
+    change: String,
     reason: String,
+    /// First row on screen, and whether the last row has been on screen. Yes only counts after that.
+    scroll: std::cell::Cell<usize>,
+    read: std::cell::Cell<bool>,
+    since: Instant,
     /// A decision is on its way to the engine; keys are ignored until it lands or fails.
     busy: bool,
 }
@@ -277,6 +283,8 @@ struct App {
     history_idx: Option<usize>,
     running: bool,
     pending_approval: Option<Approval>,
+    /// Requests behind the one on screen: subagents can ask at the same time.
+    waiting_approvals: Vec<Approval>,
     quit_armed: Option<Instant>,
     /// Rows scrolled up from the bottom of the transcript.
     scroll: usize,
@@ -344,6 +352,7 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
         history_idx: None,
         running: false,
         pending_approval: None,
+        waiting_approvals: Vec::new(),
         quit_armed: None,
         scroll: 0,
         new_lines: 0,
@@ -502,6 +511,33 @@ fn trim_lines(app: &mut App) {
     }
 }
 
+fn keep_open_approvals(app: &mut App, open: &[String]) {
+    let shown = app.pending_approval.take().into_iter();
+    let mut still: Vec<Approval> = shown.chain(std::mem::take(&mut app.waiting_approvals)).filter(|approval| open.contains(&approval.id)).collect();
+    if !still.is_empty() {
+        app.pending_approval = Some(still.remove(0));
+    } else if app.status == "approval" {
+        app.status = "idle".into();
+    }
+    app.waiting_approvals = still;
+}
+
+/// Takes one request away and brings up the next. True when it was still open.
+fn close_approval(app: &mut App, id: &str) -> bool {
+    let before = app.waiting_approvals.len();
+    app.waiting_approvals.retain(|approval| approval.id != id);
+    if app.pending_approval.as_ref().is_none_or(|approval| approval.id != id) {
+        return app.waiting_approvals.len() < before;
+    }
+    app.pending_approval = None;
+    if !app.waiting_approvals.is_empty() {
+        let mut next = app.waiting_approvals.remove(0);
+        next.since = Instant::now();
+        app.pending_approval = Some(next);
+    }
+    true
+}
+
 fn apply_outcome(app: &mut App, outcome: Outcome) {
     match outcome {
         Outcome::Sent { text, result: Err(err) } => {
@@ -522,10 +558,12 @@ fn apply_outcome(app: &mut App, outcome: Outcome) {
         }
         Outcome::Aborted(Ok(_)) => {}
         Outcome::Decided { id, approved, result: Ok(_) } => {
-            if app.pending_approval.as_ref().is_some_and(|approval| approval.id == id) {
-                app.pending_approval = None;
-            }
+            close_approval(app, &id);
             app.lines.push(if approved { "approval: allowed".into() } else { "approval: denied".into() });
+        }
+        Outcome::Decided { id, result: Err(err), .. } if err.contains("no longer waiting") => {
+            close_approval(app, &id);
+            app.lines.push(format!("approval: {err}"));
         }
         Outcome::Decided { id, result: Err(err), .. } => {
             // The approval stays on screen so the user can answer again.
@@ -635,6 +673,22 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
 }
 
 fn handle_approval_key(app: &mut App, key: KeyEvent) {
+    if let Some(approval) = &app.pending_approval {
+        let at = approval.scroll.get();
+        let to = match key.code {
+            KeyCode::Up => Some(at.saturating_sub(1)),
+            KeyCode::Down => Some(at.saturating_add(1)),
+            KeyCode::PageUp => Some(at.saturating_sub(APPROVAL_MAX_ROWS - 1)),
+            KeyCode::PageDown => Some(at.saturating_add(APPROVAL_MAX_ROWS - 1)),
+            KeyCode::Home => Some(0),
+            KeyCode::End => Some(usize::MAX),
+            _ => None,
+        };
+        if let Some(to) = to {
+            approval.scroll.set(to); // drawing clamps it
+            return;
+        }
+    }
     let approved = match key.code {
         KeyCode::Char('y') | KeyCode::Char('Y') => true,
         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => false,
@@ -644,6 +698,16 @@ fn handle_approval_key(app: &mut App, key: KeyEvent) {
         return;
     };
     if approval.busy {
+        return;
+    }
+    if approved && !approval.read.get() {
+        app.status = "scroll down to read all of it, then press y".into();
+        return;
+    }
+    // A held or early y was probably meant for the request before this one.
+    if approved && approval.since.elapsed() < Duration::from_millis(600) {
+        approval.since = Instant::now(); // so a key held down never gets there
+        app.status = "new request: read it, then press y".into();
         return;
     }
     approval.busy = true;
@@ -1111,12 +1175,19 @@ fn load_session(client: &Client, app: &mut App, session_id: &str) -> Result<Opti
     app.running = false;
     app.status = "idle".into();
     app.pending_approval = None;
+    app.waiting_approvals.clear();
     app.scroll = 0;
     app.new_lines = 0;
     if let Some(events) = transcript.get("events").and_then(Value::as_array) {
         for event in events {
             apply_event(app, event);
         }
+    }
+    if app.pending_approval.is_some() {
+        // The transcript can end on a request whose engine stopped before anyone answered. Only open ones may show.
+        let open = client.get("/v1/approvals?status=pending")?;
+        let open: Vec<String> = open.as_array().into_iter().flatten().map(|row| json_str(row, "id")).collect();
+        keep_open_approvals(app, &open);
     }
     if app.lines.is_empty() {
         app.lines.push(EMPTY_HINT.into());
@@ -1240,10 +1311,15 @@ fn apply_event(app: &mut App, event: &Value) {
                 tool: tool.clone(),
                 command: field("command"),
                 path: field("path"),
+                url: if field("url").is_empty() { field("query") } else { field("url") },
+                change: field("change"),
                 reason: field("reason"),
+                scroll: Default::default(),
+                read: Default::default(),
+                since: Instant::now(),
                 busy: false,
             };
-            let target = if approval.command.is_empty() { approval.path.clone() } else { approval.command.clone() };
+            let target = [&approval.command, &approval.path, &approval.url].into_iter().find(|text| !text.is_empty()).cloned().unwrap_or_default();
             let mut line = format!("approval  {tool}");
             if !target.is_empty() {
                 line.push_str(&format!("  {target}"));
@@ -1251,11 +1327,25 @@ fn apply_event(app: &mut App, event: &Value) {
             line.push_str("  y allow, n deny");
             app.lines.push(line);
             app.fx.toast(format!("{tool} needs approval: y allows, n denies"), false);
-            app.pending_approval = Some(approval);
+            let known = |other: &Approval| other.id == approval.id;
+            if app.pending_approval.as_ref().is_some_and(known) || app.waiting_approvals.iter().any(known) {
+                return;
+            }
+            if app.pending_approval.is_some() {
+                app.waiting_approvals.push(approval);
+            } else {
+                app.pending_approval = Some(approval);
+            }
             app.status = "approval".into();
         }
         "approval.decided" => {
-            app.pending_approval = None;
+            // Only the request that was answered goes away. A newer one may already be on screen.
+            let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+            if close_approval(app, id) {
+                if payload.get("expired").and_then(Value::as_bool).unwrap_or(false) {
+                    app.lines.push("approval: closed, nobody answered in time or the turn ended".into());
+                }
+            }
         }
         "todo.updated" => {
             app.todos = payload
@@ -1294,6 +1384,9 @@ fn apply_event(app: &mut App, event: &Value) {
         }
         "agent.settled" => {
             app.running = false;
+            // Whatever that turn was still asking is over.
+            app.pending_approval = None;
+            app.waiting_approvals.clear();
             let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
             app.status = if ok { "done".into() } else { "error".into() };
             if ok {
@@ -1465,8 +1558,8 @@ fn regions(area: Rect, app: &App) -> Regions {
 fn composer_height(app: &App, width: u16) -> u16 {
     let inner = width.saturating_sub(2) as usize;
     if let Some(approval) = &app.pending_approval {
-        let rows = text::approval_rows(&approval.tool, &approval.command, &approval.path, &approval.reason, inner, APPROVAL_MAX_ROWS);
-        return rows.len().max(1) as u16 + 2;
+        let rows = text::approval_rows(&approval.tool, &approval.command, &approval.path, &approval.url, &approval.change, &approval.reason, inner);
+        return rows.len().clamp(1, APPROVAL_MAX_ROWS) as u16 + 2;
     }
     let layout = text::input_layout(&app.input, app.cursor, inner);
     layout.rows.len().clamp(1, COMPOSER_MAX_ROWS) as u16 + 2
@@ -1626,13 +1719,33 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
 
     let inner = geo.composer.width.saturating_sub(2) as usize;
     if let Some(approval) = &app.pending_approval {
-        let title = if approval.busy { " approval  sending decision " } else { " approval  y allow, n deny " };
-        let lines: Vec<Line> = text::approval_rows(&approval.tool, &approval.command, &approval.path, &approval.reason, inner, APPROVAL_MAX_ROWS)
+        let rows = text::approval_rows(&approval.tool, &approval.command, &approval.path, &approval.url, &approval.change, &approval.reason, inner);
+        let fits = geo.composer.height.saturating_sub(2) as usize;
+        let top = approval.scroll.get().min(rows.len().saturating_sub(fits));
+        approval.scroll.set(top);
+        let below = rows.len().saturating_sub(top + fits);
+        if below == 0 && fits > 0 {
+            approval.read.set(true);
+        }
+        let more = match app.waiting_approvals.len() {
+            0 => String::new(),
+            n => format!("({n} more waiting) "),
+        };
+        let title = if approval.busy {
+            format!(" approval  sending decision {more}")
+        } else if below > 0 {
+            format!(" approval  {below} more rows, Down to read, n deny {more}")
+        } else {
+            format!(" approval  y allow, n deny {more}")
+        };
+        let lines: Vec<Line> = rows
             .into_iter()
+            .skip(top)
+            .take(fits)
             .map(|row| Line::from(Span::styled(row, Style::default().fg(p.paper))))
             .collect();
         frame.render_widget(
-            Paragraph::new(lines).block(panel(title, true, p).border_style(Style::default().fg(p.danger))),
+            Paragraph::new(lines).block(panel(&title, true, p).border_style(Style::default().fg(p.danger))),
             geo.composer,
         );
     } else {
@@ -1755,6 +1868,7 @@ mod tests {
             history_idx: None,
             running: true,
             pending_approval: None,
+        waiting_approvals: Vec::new(),
             quit_armed: None,
             scroll: 0,
             new_lines: 0,
@@ -1847,12 +1961,64 @@ mod tests {
             tool: "bash".into(),
             command: String::new(),
             path: String::new(),
+            url: String::new(),
+            change: String::new(),
             reason: String::new(),
+            scroll: Default::default(),
+            read: Default::default(),
+            since: Instant::now(),
             busy: true,
         });
         apply_outcome(&mut app, Outcome::Decided { id: "ap1".into(), approved: true, result: Err("timeout".into()) });
         let approval = app.pending_approval.as_ref().expect("still pending");
         assert!(!approval.busy);
+    }
+
+    #[test]
+    fn an_answer_only_closes_its_own_request() {
+        let mut app = test_app();
+        let ask = |id: &str| json!({"type":"approval.requested","payload":{"id":id,"request":{"tool":"bash","command":"ls"}}});
+        apply_event(&mut app, &ask("ap1"));
+        apply_event(&mut app, &ask("ap2"));
+        apply_event(&mut app, &json!({"type":"approval.decided","payload":{"id":"ap1","approved":true}}));
+        assert_eq!(app.pending_approval.as_ref().unwrap().id, "ap2", "the next one comes up");
+        apply_event(&mut app, &ask("ap2"));
+        apply_event(&mut app, &ask("ap3"));
+        assert_eq!(app.waiting_approvals.len(), 1, "a repeated event adds nothing");
+        apply_event(&mut app, &json!({"type":"approval.decided","payload":{"id":"ap3","approved":true}}));
+        assert_eq!(app.pending_approval.as_ref().unwrap().id, "ap2");
+        apply_event(&mut app, &json!({"type":"approval.decided","payload":{"id":"ap2","approved":false,"expired":true}}));
+        assert!(app.pending_approval.is_none());
+    }
+
+    #[test]
+    fn requests_that_are_no_longer_open_do_not_come_back() {
+        let mut app = test_app();
+        for id in ["dead", "open"] {
+            apply_event(&mut app, &json!({"type":"approval.requested","payload":{"id":id,"request":{"tool":"bash","command":"ls"}}}));
+        }
+        keep_open_approvals(&mut app, &["open".into()]);
+        assert_eq!(app.pending_approval.as_ref().unwrap().id, "open");
+        keep_open_approvals(&mut app, &[]);
+        assert!(app.pending_approval.is_none() && app.waiting_approvals.is_empty());
+        assert_eq!(app.status, "idle");
+    }
+
+    #[test]
+    fn a_long_command_has_to_be_read_before_yes_counts() {
+        let mut app = test_app();
+        let command = format!("{} && the-end", "echo step ".repeat(80));
+        apply_event(&mut app, &json!({"type":"approval.requested","payload":{"id":"ap1","request":{"tool":"bash","command":command,"reason":"why"}}}));
+        app.pending_approval.as_mut().unwrap().since = Instant::now() - Duration::from_secs(5);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        handle_approval_key(&mut app, KeyEvent::from(KeyCode::Char('y')));
+        assert!(!app.pending_approval.as_ref().unwrap().busy, "the end was never on screen");
+        handle_approval_key(&mut app, KeyEvent::from(KeyCode::End));
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        assert!(app.pending_approval.as_ref().unwrap().read.get());
+        handle_approval_key(&mut app, KeyEvent::from(KeyCode::Char('y')));
+        assert!(app.pending_approval.as_ref().unwrap().busy);
     }
 
     #[test]
@@ -1863,7 +2029,12 @@ mod tests {
             tool: "bash".into(),
             command: String::new(),
             path: String::new(),
+            url: String::new(),
+            change: String::new(),
             reason: String::new(),
+            scroll: Default::default(),
+            read: Default::default(),
+            since: Instant::now(),
             busy: true,
         });
         apply_outcome(&mut app, Outcome::Decided { id: "ap1".into(), approved: false, result: Ok(Value::Null) });

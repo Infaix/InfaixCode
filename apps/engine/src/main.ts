@@ -3,7 +3,7 @@ import path from "node:path";
 import { createServer } from "node:http";
 import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { appendEvent, getSettings, openDb } from "#store";
+import { appendEvent, expireApprovals, getSettings, openDb } from "#store";
 import type { InfaixEvent } from "#contracts";
 import { redactSecrets } from "#security";
 import {
@@ -66,6 +66,7 @@ async function main(): Promise<void> {
   }
 
   const db = openDb();
+  expireApprovals(db); // their runs ended with the last engine
   getSettings(db);
   const adminToken = readJson<{ token?: string }>(gateAdminTokenPath())?.token ?? randomToken(32);
   writeJson(gateAdminTokenPath(), { token: adminToken }, { mode: 0o600 });

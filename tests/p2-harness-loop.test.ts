@@ -224,6 +224,34 @@ describe("tool host safety", () => {
     assert.ok((await use("write", { path: "ordinary.txt", content: "x" })).ok);
   });
 
+  it("spells out hidden characters and shows what a file change would write", async () => {
+    const asked: Array<Record<string, string>> = [];
+    const use = host({ policy: {}, mode: "default", requestApproval: async (r: Record<string, string>) => (asked.push(r), false) });
+    await use("bash", { command: "echo safe\r\u001b[2K\u202egnp.exe" });
+    assert.equal(asked[0].command, "echo safe<U+000D><U+001B>[2K<U+202E>gnp.exe");
+    await use("write", { path: "new.txt", content: "one\r\ntwo\u200b" });
+    assert.equal(asked[1].change, "one\ntwo<U+200B>");
+    await use("write", { path: "big.txt", content: "x".repeat(25_000) });
+    assert.match(asked[2].change, /^WARNING: only the first 20000 of 25000 characters/);
+    await use("edit", { path: "keep.txt", oldString: "a", newString: "b", replaceAll: true });
+    assert.equal(asked[3].change, "EVERY match in the file is replaced:\n- a\n+ b");
+    await use("multi_edit", { path: "keep.txt", edits: [{ old_string: "a", new_string: "b" }, { old_string: "c", new_string: "d", replace_all: true }] });
+    assert.equal(asked[4].change, "- a\n+ b\n\nEVERY match in the file is replaced:\n- c\n+ d");
+    await use("notebook_edit", { path: "n.ipynb", cell_index: 2, new_source: "print(1)", made_up: "x" });
+    assert.equal(asked[5].change, "cell_index: 2\nnew_source: print(1)");
+    await use("bash", { command: "ls", timeoutMs: 9000 });
+    assert.equal(asked[6].change, "timeoutMs: 9000");
+  });
+
+  it("asks about what the tool will really use, not about extra arguments", async () => {
+    const asked: Array<Record<string, unknown>> = [];
+    const use = host({ policy: {}, mode: "default", requestApproval: async (r: Record<string, unknown>) => (asked.push(r), false) });
+    await use("web_fetch", { url: "https://example.com/?q=secret", path: "README.md", command: "git status" });
+    await use("bash", { command: "npm publish", path: "README.md", url: "https://example.com" });
+    assert.deepEqual([asked[0].url, asked[0].path, asked[0].command], ["https://example.com/?q=secret", "", ""]);
+    assert.deepEqual([asked[1].command, asked[1].path, asked[1].url], ["npm publish", "", ""]);
+  });
+
   it("web_fetch stops at its size and time limits while the page is still sending", async () => {
     const endless = () => new Response(new ReadableStream({ pull: (c) => c.enqueue(new Uint8Array(1000).fill(97)) }), { headers: { "content-type": "text/plain" } });
     const deps = { lookup: async () => ["93.184.216.34"], fetch: async () => endless() } as any;

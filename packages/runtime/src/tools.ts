@@ -1,3 +1,4 @@
+import { changePreview, visibleText } from "./approval-text.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -344,7 +345,7 @@ export function createToolHost(ctx: ToolContext): ToolHost {
     const plan = asString(call.arguments.plan).trim();
     if (!plan) return { ok: false, output: "exit_plan needs a non-empty plan" };
     emit("plan.proposed", { id: call.id, plan });
-    const approved = ctx.requestApproval ? await ctx.requestApproval({ tool: "exit_plan", reason: plan }) : false;
+    const approved = ctx.requestApproval ? await ctx.requestApproval({ tool: "exit_plan", reason: visibleText(plan) }) : false;
     if (!approved) return { ok: false, output: "The user did not approve the plan. Stay in plan mode and revise it." };
     mode = "default";
     emit("mode.changed", { mode, reason: "plan approved" });
@@ -429,7 +430,10 @@ export function createToolHost(ctx: ToolContext): ToolHost {
       }
       if (call.name === "exit_plan") return exitPlan(call);
       // Permission check runs on the (possibly hook-rewritten) input; hooks can never grant permission.
-      const request = { tool: call.name, path: asString(call.arguments.path), command: asString(call.arguments.command) };
+      // Only declared arguments count: a made-up `path` on a shell command must not be what the user is asked about.
+      const properties = (schema.properties ?? {}) as Record<string, unknown>;
+      const shown = (key: string) => (Object.hasOwn(properties, key) ? asString(call.arguments[key]) : "");
+      const request = { tool: call.name, path: shown("path"), command: shown("command"), url: shown("url"), query: shown("query") };
       if (MUTATING_TOOLS.has(call.name)) {
         // Judge and show the file that would really change, not a path that reaches it through a link.
         try {
@@ -445,7 +449,15 @@ export function createToolHost(ctx: ToolContext): ToolHost {
       }
       if (verdict.decision === "ask") {
         const approved = ctx.requestApproval
-          ? await ctx.requestApproval({ ...request, reason: verdict.reason })
+          ? await ctx.requestApproval({
+              tool: visibleText(request.tool),
+              path: visibleText(request.path),
+              command: visibleText(request.command),
+              url: visibleText(request.url),
+              query: visibleText(request.query),
+              change: visibleText(changePreview(call.name, call.arguments, properties)),
+              reason: visibleText(verdict.reason),
+            })
           : false;
         if (!approved) {
           emit("tool.denied", { id: call.id, name: call.name, reason: "not approved" });
