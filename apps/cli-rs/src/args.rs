@@ -53,7 +53,7 @@ pub fn parse_args(argv: &[String]) -> Result<CliArgs, String> {
             "help" | "--help" | "-h" => args.help = true,
             "version" | "--version" | "-V" => args.version = true,
             "doctor" => args.doctor = true,
-            "sessions" | "models" | "providers" | "usage" | "approvals" | "engine" | "commands" | "hooks" | "agents" | "keys" | "acp" => {
+            "sessions" | "models" | "providers" | "usage" | "approvals" | "engine" | "commands" | "hooks" | "agents" | "keys" | "acp" | "update" | "mcp" | "trace" | "flows" => {
                 args.command = Some(token.to_string());
                 args.command_args = argv[i + 1..].to_vec();
                 break;
@@ -130,6 +130,14 @@ Usage:
   infaix attach <id>           Attach to an existing session
   infaix doctor                Diagnostics
   infaix acp                   Agent Client Protocol on stdio (editor bridge)
+  infaix update [--check]      Get the newest version. Your data stays
+  infaix trace <session id>    What ran, how long it took, what it cost
+  infaix flows                 List team flows
+  infaix flows run <name> [task]
+  infaix mcp                   List tool servers (Playwright is built in)
+  infaix mcp on|off <name>     Turn a tool server on or off
+  infaix mcp add <name> <command> [args]
+  infaix mcp rm <name>
   infaix sessions|models|providers|usage|approvals|commands|hooks|agents|keys
 
 Headless options:

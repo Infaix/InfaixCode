@@ -15,7 +15,20 @@ Headless:
 cargo run --manifest-path apps/cli-rs/Cargo.toml -- -p "hello" --model echo/echo --output-format json
 ```
 
-Interactive keys: Enter send, Shift+Enter newline, Esc interrupt, Shift+Tab mode, `y`/`n` on a pending approval, `/help`, `/quit`. The TUI is navy, with the transcript as the main pane and the folder in the header. Closing the TUI leaves the engine running.
+| Key | Action |
+|---|---|
+| Enter / Shift+Enter | Send / new line |
+| Ctrl+P or `/` | Commands. Up and Down choose, Enter picks |
+| Ctrl+R | Sessions |
+| Shift+Tab | Mode: ask first, auto edit, plan |
+| Esc | Stop the turn |
+| y / n | Answer a request |
+| Ctrl+O | Full tool output |
+| Ctrl+T | Dark and light |
+
+`/trace` shows what ran, how long it took, who allowed it and what it cost. Closing the window leaves the engine running. `NO_COLOR=1` turns colours off, `INFAIX_REDUCED_MOTION=1` turns movement off.
+
+Also: `infaix update`, `infaix flows`, `infaix mcp`, `infaix trace <session>`. See `infaix --help`.
 
 Paste a provider key without printing it:
 

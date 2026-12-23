@@ -42,6 +42,9 @@ try {
 
 pub const LANGS: [(&str, &str); 2] = [("en-US", "English (US)"), ("en-GB", "English (UK)")];
 
+/// Offline dictation uses the speech recognizers Windows ships with. A Mac has its own dictation, which types into any field.
+pub const HERE: bool = cfg!(windows);
+
 impl Voice {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
@@ -56,8 +59,8 @@ impl Voice {
         if self.child.is_some() {
             return;
         }
-        if !cfg!(windows) {
-            let _ = self.tx.send((self.generation, VoiceMsg::Error("voice input needs Windows speech recognition for now".into())));
+        if !HERE {
+            let _ = self.tx.send((self.generation, VoiceMsg::Error("press the dictation key of your Mac instead: it types into the message box".into())));
             return;
         }
         let lang = if LANGS.iter().any(|(code, _)| *code == lang) { lang } else { "en-US" };

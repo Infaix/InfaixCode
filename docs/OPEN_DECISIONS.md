@@ -188,3 +188,19 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Options:** (a) microsandbox first (native Windows via WHP, macOS, Linux), BoxLite second (macOS/Linux, Windows via WSL2), `none` fallback with a "not isolated" banner and approvals on; (b) Docker containers; (c) worktrees only, no isolation.
 - **Recommendation:** (a). Box manager as a separate Rust binary `apps/boxd`; no provider keys inside a box; network default deny. Bypass stays disabled outside a box (OD-21 unchanged for normal sessions).
 - **Blocks:** NA-08 (security review required). **Status:** recommended.
+
+### OD-29 — Updates come from the git remote and are built on the user's computer
+- **Issue:** Cedric (2026-12-22) asked for an update button that syncs the app with the repo without deleting user data. There are no signed releases yet.
+- **What was built:** `apps/updater` fetches, fast-forwards and runs `cargo build --locked`. It trusts whatever the configured remote branch holds, so anyone who can push there can run code on every updated computer. Data is backed up first, keys are not copied.
+- **Options:** (a) keep this for a one-person project; (b) only accept signed commits or tags; (c) signed release downloads (needs code signing for Windows and a Mac).
+- **Recommendation:** (a) now, (c) before anyone else uses the app. **Status:** open.
+
+### OD-30 — Tool servers (MCP) run outside a sandbox
+- **Issue:** Cedric asked for Playwright and other tools. A tool server is a program that runs with the user's rights; there is no sandbox (OD-21, OD-27).
+- **What was built:** off until turned on, only the user can add one, the version of Playwright is fixed, provider keys are removed from its environment, every call asks unless the user turns that off per server, none in plan mode or for subagents. A server the user adds can still read files the user can read.
+- **Recommendation:** keep, and move servers into the box once OD-27 is decided. **Status:** open.
+
+### OD-31 — Team flows are our own, not Flowise
+- **Issue:** Cedric named Flowise and Rakazo for Cowork. Flowise's owners archived the project, and it is a separate Node server with its own database.
+- **What was built:** teammates and flows in the engine (`apps/engine/src/team.ts`) with the ideas of both and none of their code. The goal loop stays as a second view.
+- **Recommendation:** keep. **Status:** open.

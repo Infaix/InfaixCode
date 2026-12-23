@@ -261,13 +261,15 @@ async function handleSessionExtras(
     if (!def) throw new ApiError(ErrorCodes.NOT_FOUND, `unknown command '/${name}'`, 404);
     const settings = ctx.getSettings();
     const prepared = prepareRun(project.rootPath, settings);
-    const mode = sessionMode(db, sessionId) ?? prepared.mode ?? settings.mode;
+    if (body.mode !== undefined && !isMode(body.mode)) throw new ApiError(ErrorCodes.BAD_REQUEST, "unknown mode");
+    const mode = body.mode ?? sessionMode(db, sessionId) ?? prepared.mode ?? settings.mode;
+    assertModeAllowed(mode);
     const expanded = await expandCommand(def, typeof body.args === "string" ? body.args : "", {
       root: project.rootPath,
       runBang: bangRunner(project.rootPath, mode, prepared.policy, def.scope === "user" || trusted),
     });
     if (!expanded.ok) throw new ApiError(ErrorCodes.BAD_REQUEST, expanded.error);
-    await ctx.startTurn(sessionId, { text: expanded.text, model: def.model, allowedTools: def.allowedTools });
+    await ctx.startTurn(sessionId, { text: expanded.text, model: def.model, mode: body.mode, allowedTools: def.allowedTools });
     sendJson(res, 202, { sessionId, accepted: true, text: expanded.text });
     return true;
   }

@@ -17,6 +17,14 @@ pub struct Prefs {
     pub skills: Vec<String>,
     pub default_model: String,
     pub include_open_file: bool,
+    /// What the agent may do without asking: "default", "accept-edits" or "plan".
+    pub mode: String,
+    pub rail_open: bool,
+    pub agent_open: bool,
+    pub term_open: bool,
+    pub rail_w: f32,
+    pub agent_w: f32,
+    pub term_h: f32,
 }
 
 impl Default for Prefs {
@@ -31,9 +39,23 @@ impl Default for Prefs {
             skills: Vec::new(),
             default_model: String::new(),
             include_open_file: true,
+            mode: "default".into(),
+            rail_open: true,
+            agent_open: true,
+            term_open: true,
+            rail_w: 240.,
+            agent_w: 390.,
+            term_h: 210.,
         }
     }
 }
+
+/// Permission modes: the engine's name, the label, and what it means.
+pub const MODES: [(&str, &str, &str); 3] = [
+    ("default", "Ask first", "Edits and commands wait for your OK"),
+    ("accept-edits", "Auto edit", "Edits files in this folder without asking. Commands still ask"),
+    ("plan", "Plan", "Reads and plans. Changes nothing"),
+];
 
 pub const TEXT_MIN: u8 = 12;
 pub const TEXT_MAX: u8 = 18;
@@ -83,6 +105,13 @@ impl Prefs {
         self.mission_rounds = self.mission_rounds.clamp(ROUNDS_MIN, ROUNDS_MAX);
         self.name = self.name.chars().take(60).collect();
         self.skills.truncate(4);
+        if !MODES.iter().any(|(mode, _, _)| *mode == self.mode) {
+            self.mode = "default".into();
+        }
+        let fit = |size: f32, low: f32, high: f32| if size.is_finite() { size.clamp(low, high) } else { low };
+        self.rail_w = fit(self.rail_w, 170., 480.);
+        self.agent_w = fit(self.agent_w, 300., 720.);
+        self.term_h = fit(self.term_h, 90., 600.);
     }
 
     /// Up to two initials for the profile avatar; "?" until a name is set (no invented portrait).

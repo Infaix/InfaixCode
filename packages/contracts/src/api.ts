@@ -96,6 +96,17 @@ export interface RunRequest {
   subagents?: Array<{ name: string; description: string }>;
   /** Restrict the tool set (subagent child runs). */
   tools?: string[];
+  /** Tools of the tool servers you turned on. The worker asks the engine to call them. */
+  mcpTools?: McpTool[];
+}
+
+export interface McpTool {
+  /** The name the model uses, such as mcp__playwright__browser_click. */
+  name: string;
+  server: string;
+  tool: string;
+  description: string;
+  schema: Record<string, unknown>;
 }
 
 export interface WorkerEventLine {
@@ -132,4 +143,12 @@ export interface WorkerTaskLine {
   prompt: string;
 }
 
-export type WorkerLine = WorkerEventLine | WorkerApprovalLine | WorkerApprovalExpiredLine | WorkerDoneLine | WorkerErrorLine | WorkerTaskLine;
+/** Worker asks the engine to call a tool server. Answered with {type:"task.result", id, ok, output}. */
+export interface WorkerMcpLine {
+  type: "mcp.request";
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+export type WorkerLine = WorkerMcpLine | WorkerEventLine | WorkerApprovalLine | WorkerApprovalExpiredLine | WorkerDoneLine | WorkerErrorLine | WorkerTaskLine;

@@ -269,7 +269,7 @@ process.exit(0);`,
       assert.strictEqual(result.ran[0].timedOut, true);
       assert.ok(elapsed < 2000, `should timeout fast but took ${elapsed}ms`);
     } finally {
-      fs.rmSync(tmpdir, { recursive: true, force: true });
+      fs.rmSync(tmpdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   });
 

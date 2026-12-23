@@ -27,6 +27,23 @@ export function readJson<T>(file: string): T | undefined {
   }
 }
 
+/** For files that are written back whole: one that cannot be read is moved aside first, so saving never destroys it. */
+export function readJsonOrSetAside<T>(file: string): T | undefined {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw err;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    fs.renameSync(file, `${file}.damaged-${Date.now()}`);
+    return undefined;
+  }
+}
+
 export function writeJson(file: string, value: unknown, opts: WriteOptions = {}): void {
   writeFileAtomic(file, JSON.stringify(value, null, 2), opts);
 }

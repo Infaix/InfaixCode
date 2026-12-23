@@ -3,11 +3,15 @@
 //!
 //! Engine I/O runs on `worker`; this file only renders state and turns input into `Cmd`s.
 //! Motion lives in `motion` and is time based: frames are requested only while something moves.
+mod buffer;
 mod cowork_view;
 mod dev_extra;
 mod diff;
 mod discovery;
+mod editor;
+mod activity;
 mod flow;
+mod flow_view;
 mod http;
 mod image_view;
 mod input;
@@ -19,23 +23,25 @@ mod prefs;
 mod settings_view;
 mod skills_view;
 mod sse;
+mod syntax;
 mod term;
 mod theme;
 mod transcript_view;
+mod updates;
 mod voice;
 mod widgets;
 mod worker;
+mod workspace;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, Image,
     ImageFormat, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, ScrollHandle,
-    SharedString, UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, canvas, div, img, point,
-    prelude::*, px, relative, size, uniform_list,
+    SharedString, Window, WindowBounds, WindowOptions, actions, canvas, div, img, point,
+    prelude::*, px, relative, size,
 };
 use gpui_platform::application;
 use input::{InputColors, Quit, TextInput};
 use motion::{Tween, decode, ease_in_out, ease_out, lerp, odometer, progress};
-use ropey::Rope;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -47,7 +53,7 @@ use prefs::Prefs;
 use flow::{Cache, Undo};
 use image_view::Picture;
 use voice::{Voice, VoiceMsg, append_phrase};
-use widgets::{DISPLAY, MONO, UI, avatar, ghost, primary, tag, tip};
+use widgets::{bind, DISPLAY, MONO, UI, avatar, ghost, primary, tag, tip};
 use worker::{ChangeRow, Cmd, MissionRow, ModelRow, Msg, SkillRow};
 
 const INTER_TTF: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
@@ -70,6 +76,7 @@ const SWIPE_OPEN: f32 = -136.0;
 actions!(
     shell,
     [
+        SaveFile, CloseFile, NextFile, PreviousFile, AddSelection, ToggleRail, ToggleAgent, ToggleTerminal, ShowActivity,
         Submit, ToggleTheme, ShowChat, ShowDev, ShowCowork, ToggleCommands, Dismiss, ToggleMotion, PrevModel, NextModel,
         ToggleVoice, QuickOpen, FocusAgent, ShowSettings, ToggleSkills, FocusNext, FocusPrev,
         ChooseModel, StopTurn, Allow, Deny, NewSession, GoBack
@@ -218,7 +225,20 @@ struct Shell {
     tab: Tab,
     palette: bool,
     composer: Entity<TextInput>,
-    term_input: Entity<TextInput>,
+    new_file_input: Entity<TextInput>,
+    space: workspace::Workspace,
+    updates: updates::Updates,
+    crew: flow_view::Crew,
+    activity: activity::Activity,
+    starter_builder: Option<String>,
+    /// Where the pointer is on the flow canvas.
+    pointer: (f32, f32),
+    /// Tool servers as the engine describes them.
+    servers: Option<Vec<Value>>,
+    /// Closing the app once every running save is done.
+    quitting: bool,
+    /// Tokens the current conversation takes up, and how many the model can hold.
+    context: Option<(f64, f64)>,
     focus: FocusHandle,
     cmd: Sender<Cmd>,
     rx: Receiver<Msg>,
@@ -263,7 +283,6 @@ struct Shell {
     model_free: bool,
     /// Highlighted row in the open search list.
     pick: usize,
-    term_scroll: ScrollHandle,
     /// The last line is an answer still being written.
     live: bool,
     transcript_scroll: ScrollHandle,
@@ -272,13 +291,8 @@ struct Shell {
     collapsing: HashMap<String, Instant>,
     swipe: Option<Swipe>,
     files: Option<Vec<(String, String, bool)>>,
-    file_dir: String,
     quick_results: Vec<String>,
     quick_sent: String,
-    editor: Rope,
-    editor_path: String,
-    editor_scroll: UniformListScrollHandle,
-    terminal: UserTerminal,
     models: Vec<ModelRow>,
     model_idx: usize,
     carousel: Tween,
@@ -384,6 +398,7 @@ impl Shell {
 
     fn clear_transcript(&mut self) {
         self.live = false;
+        self.context = None;
         self.lines.clear();
         self.open_tools.clear();
         self.approval = None;
@@ -427,7 +442,13 @@ impl Shell {
             "models" => Cmd::Models,
             "sessions" => Cmd::Sessions,
             "skills" => Cmd::Skills { root },
+            "team" => Cmd::Api { method: "GET", path: "/v1/team".into(), body: Value::Null, what: "team" },
+            "tools" => Cmd::Api { method: "GET", path: "/v1/mcp".into(), body: Value::Null, what: "tools" },
             "files" => Cmd::Files { root, dir: String::new() },
+            "trace" => {
+                self.activity.stale = true;
+                return;
+            }
             "changes" => match self.session.clone() {
                 Some(session) => Cmd::Changes { session },
                 None => return,
@@ -465,22 +486,19 @@ impl Shell {
             selection: alpha(t.accent, 0.3),
         };
         // Every text field follows the skin, not just the composer.
-        for field in [&self.composer, &self.skill_query, &self.check_input, &self.menu_query, &self.model_query, &self.quick_input, &self.name_input] {
+        for field in [&self.composer, &self.skill_query, &self.check_input, &self.menu_query, &self.model_query, &self.quick_input, &self.name_input, &self.new_file_input].into_iter().chain(self.crew.fields.all()) {
             field.update(cx, |input, cx| {
                 input.colors = colors;
                 cx.notify();
             });
         }
-        self.term_input.update(cx, |input, cx| {
-            input.colors = InputColors { bg: t.code, ..colors };
-            cx.notify();
-        });
+        self.restyle_editors(cx);
     }
 
     // ---------- engine messages ----------
 
-    fn drain(&mut self, _: &mut Window, cx: &mut Context<Self>) -> bool {
-        let mut changed = false;
+    fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut changed = self.drain_workspace(cx) | self.drain_updates(cx) | self.drain_team();
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
@@ -493,6 +511,7 @@ impl Shell {
                     self.send_cmd(Cmd::EngineSettings { ecc: None });
                     self.send_cmd(Cmd::TrustState { root: self.project_root.clone() });
                     self.set_status(format!("engine ready on port {port}"));
+                    self.check_update();
                     self.send_cmd(Cmd::Sessions);
                     self.send_cmd(Cmd::Models);
                     self.send_cmd(Cmd::Usage);
@@ -504,6 +523,7 @@ impl Shell {
                     self.engine = Engine::Failed(err);
                 }
                 Msg::LoadFailed { what, err } => {
+                    self.activity_failed();
                     self.load_errors.insert(what, err);
                 }
                 Msg::Sessions(rows) => {
@@ -531,18 +551,28 @@ impl Shell {
                 }
                 Msg::Files { dir, rows } => {
                     self.load_errors.remove("files");
-                    self.file_dir = dir;
-                    self.files = Some(rows);
+                    if dir.is_empty() {
+                        self.files = Some(rows.clone());
+                    }
+                    self.space.tree.insert(dir, rows);
                 }
                 Msg::Mentions { query, paths } => {
                     if query == self.quick_sent {
                         self.quick_results = paths;
                     }
                 }
-                Msg::File { path, text } => {
-                    self.editor = Rope::from_str(&text);
-                    self.editor_path = path;
-                    self.editor_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                Msg::File(file) => self.file_opened(file, window, cx),
+                Msg::Saved { editor, at, version } => self.saved(editor, at, version, cx),
+                Msg::SaveFailed { editor, err } => self.save_failed(editor, err, cx),
+                Msg::FilesChanged(files) => self.files_changed(files, cx),
+                Msg::Created { path } => {
+                    self.reload_tree();
+                    self.open_file(path, cx);
+                }
+                Msg::Reverted { path } => {
+                    self.toast(format!("{path} is back to how it was before the agent changed it"), Tone::Ok);
+                    self.diff_of = None;
+                    self.reload("changes");
                 }
                 Msg::Sent => self.send_cmd(Cmd::Sessions),
                 Msg::Nothing => {}
@@ -602,7 +632,17 @@ impl Shell {
                     self.close_ask(&id);
                     self.toast(if approved { "Tool call allowed" } else { "Tool call denied" }, Tone::Info);
                 }
-                Msg::Event(event) => self.ingest(&event, false),
+                Msg::Event(event) => match event.get("type").and_then(Value::as_str) {
+                    Some(kind @ ("flow.updated" | "team.updated")) => self.team_event(kind, &event["payload"], cx),
+                    Some("mcp.updated") => self.servers = event["payload"]["servers"].as_array().cloned(),
+                    _ => self.ingest(&event, false),
+                },
+                Msg::Api { what: "tools", body } => {
+                    self.load_errors.remove("tools");
+                    self.servers = body["servers"].as_array().cloned();
+                }
+                Msg::Api { what: what @ ("trace" | "checkpoints" | "rewind"), body } => self.activity_answer(what, body),
+                Msg::Api { what, body } => self.team_answer(what, body, cx),
                 Msg::Error(err) => {
                     self.refreshing = false;
                     self.toast(err, Tone::Danger);
@@ -638,6 +678,7 @@ impl Shell {
                     if self.session.as_deref() == Some(session.as_str()) {
                         self.load_errors.remove("changes");
                         self.changes = Some(files);
+                        self.check_files(cx);
                         // Keep an open review current instead of dropping its cache.
                         if let Some(path) = self.diff_of.clone() {
                             self.review(path);
@@ -719,6 +760,9 @@ impl Shell {
             if event.get("sessionId").and_then(Value::as_str).is_some_and(|id| id != current) {
                 return;
             }
+            if !kind.ends_with(".delta") && kind != "tool.output" {
+                self.activity.stale = true;
+            }
         }
         let payload = event.get("payload").cloned().unwrap_or(Value::Null);
         let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("").to_string();
@@ -777,6 +821,10 @@ impl Shell {
                         line.title = model;
                     }
                 }
+            }
+            "context.usage" => {
+                let number = |key: &str| payload.get(key).and_then(Value::as_f64);
+                self.context = number("used").zip(number("limit"));
             }
             "tool.requested" => {
                 let args = brief_args(payload.get("arguments").unwrap_or(&Value::Null));
@@ -886,7 +934,7 @@ impl Shell {
         self.models.get(self.model_idx).map(|row| row.route.clone())
     }
 
-    fn send_text(&mut self, text: String) {
+    fn send_text(&mut self, text: String, cx: &App) {
         if !matches!(self.engine, Engine::Ready) {
             self.toast("The engine is not ready yet. Your message is still in the box.", Tone::Danger);
             return;
@@ -907,16 +955,19 @@ impl Shell {
         self.pending = Some((line, text.clone()));
         if let Some(name) = command {
             let args = text[name.len()..].trim().to_string();
-            self.send_cmd(Cmd::Command { session: self.session.clone(), root: self.project_root.clone(), name, args });
+            self.send_cmd(Cmd::Command { session: self.session.clone(), root: self.project_root.clone(), name, args, mode: self.prefs.mode.clone() });
             return;
         }
         // Cursor-style context: in Dev, the open file goes with the message unless turned off.
-        let text = if self.tab == Tab::Dev && self.prefs.include_open_file && !self.editor_path.is_empty() {
-            format!("{text}
-
-(Open file in the editor: {})", self.editor_path)
-        } else {
-            text
+        let open = self.editor().map(|editor| editor.read(cx)).filter(|_| self.tab == Tab::Dev && self.prefs.include_open_file);
+        let text = match open {
+            Some(editor) => format!(
+                "{text}\n\n(Open file in the editor: {}, cursor on line {}{})",
+                editor.path,
+                editor.place().0,
+                if editor.dirty() { ", with edits that are not saved to disk" } else { "" }
+            ),
+            None => text,
         };
         self.send_cmd(Cmd::Send {
             session: self.session.clone(),
@@ -924,12 +975,13 @@ impl Shell {
             text,
             model,
             skills: self.pinned.clone(),
+            mode: self.prefs.mode.clone(),
         });
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.term_input.focus_handle(cx).is_focused(window) {
-            self.run_terminal(window, cx);
+        if self.new_file_input.focus_handle(cx).is_focused(window) {
+            self.create_file(window, cx);
             return;
         }
         // Enter in the other single-line fields does that field's own job, never a send.
@@ -938,8 +990,7 @@ impl Shell {
                 self.quick_open = false;
                 self.set_tab(Tab::Dev);
                 self.diff_of = None;
-                self.open_file(path);
-                window.focus(&self.composer.focus_handle(cx), cx);
+                self.open_quick_pick(path, cx);
             }
             cx.notify();
             return;
@@ -979,7 +1030,7 @@ impl Shell {
         if text.is_empty() {
             return;
         }
-        self.send_text(text);
+        self.send_text(text, cx);
         // Shown in the conversation already. A failed send puts it back.
         if self.starting && self.pending.is_some() {
             self.composer.update(cx, |input, cx| {
@@ -1059,13 +1110,6 @@ impl Shell {
                 card.done_at = Some(Instant::now());
             }
             card.col = col;
-        }
-    }
-
-    fn run_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let line = self.term_input.update(cx, |input, cx| input.take_text(window, cx));
-        if !line.trim().is_empty() {
-            self.terminal.write_line(line.trim());
         }
     }
 
@@ -1324,7 +1368,7 @@ impl Render for Shell {
         let t = self.t();
         let body = match self.tab {
             Tab::Chat => self.chat_view(&t, cx),
-            Tab::Dev => self.dev_view(&t, cx),
+            Tab::Dev => self.dev_view(&t, window, cx),
             Tab::Cowork => self.cowork_view(&t, cx),
             Tab::Settings => self.settings_view(&t, cx),
         };
@@ -1379,6 +1423,11 @@ impl Render for Shell {
                     cx.notify();
                     return;
                 }
+                if this.space.ask.take().is_some() || std::mem::take(&mut this.space.naming) || this.close_back() {
+                    this.focus_main(window, cx);
+                    cx.notify();
+                    return;
+                }
                 let had_overlay = this.palette || this.skills_open || this.quick_open || this.model_menu || this.model_open;
                 if !had_overlay {
                     this.diff_of = None;
@@ -1411,10 +1460,50 @@ impl Render for Shell {
                 this.open_quick(window, cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &SaveFile, _, cx| {
+                this.save_active(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CloseFile, _, cx| {
+                if this.tab == Tab::Dev {
+                    this.close_tab(this.space.active, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NextFile, window, cx| this.step_file(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousFile, window, cx| this.step_file(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &AddSelection, window, cx| {
+                this.add_selection(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRail, _, cx| {
+                this.prefs.rail_open = !this.prefs.rail_open;
+                this.save_prefs();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAgent, window, cx| {
+                this.prefs.agent_open = !this.prefs.agent_open;
+                this.save_prefs();
+                this.focus_main(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowActivity, _, cx| this.show_activity(cx)))
+            .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
+                this.toggle_terminal(window, cx);
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.drag_pane(event, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| this.end_drag()))
+            .on_action(cx.listener(|this, _: &Quit, _, cx| {
+                if this.may_quit(cx) {
+                    cx.quit();
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusAgent, window, cx| {
                 if this.tab == Tab::Settings {
                     this.set_tab(Tab::Dev);
                 }
+                this.prefs.agent_open = true;
                 window.focus(&this.composer.focus_handle(cx), cx);
                 cx.notify();
             }))
@@ -1492,6 +1581,8 @@ impl Render for Shell {
             .when(self.skills_open, |el| el.child(self.skills_sheet(&t, cx)))
             .when(self.quick_open, |el| el.child(self.quick_open_sheet(&t, cx)))
             .when(self.model_open, |el| el.child(self.models_sheet(&t, cx)))
+            .when(self.space.ask.is_some(), |el| el.child(self.close_dialog(&t, cx)))
+            .when(self.back_open(), |el| el.child(self.back_dialog(&t, cx)))
             .child(self.toast_stack(&t, cx))
             .when_some(self.wipe, |el, (start, _)| el.child(self.wipe_overlay(start, window)))
     }
@@ -1620,6 +1711,7 @@ impl Shell {
                     .child(div().size(px(7.)).rounded_full().bg(dot))
                     .child(div().font_family(MONO).text_size(px(12.)).text_color(t.muted).truncate().child(status)),
             )
+            .children(self.update_chip(t, cx))
             .child(ghost(t, "theme", self.skin.switch_label()).on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_theme(cx);
                 cx.notify();
@@ -2192,43 +2284,62 @@ fn main() {
             KeyBinding::new("right", input::Right, None),
             KeyBinding::new("shift-left", input::SelectLeft, None),
             KeyBinding::new("shift-right", input::SelectRight, None),
-            KeyBinding::new("ctrl-a", input::SelectAll, None),
-            KeyBinding::new("ctrl-v", input::Paste, None),
-            KeyBinding::new("ctrl-c", input::Copy, None),
-            KeyBinding::new("ctrl-x", input::Cut, None),
+            bind("mod-a", input::SelectAll, None),
+            bind("mod-v", input::Paste, None),
+            bind("mod-c", input::Copy, None),
+            bind("mod-x", input::Cut, None),
             KeyBinding::new("home", input::Home, None),
             KeyBinding::new("end", input::End, None),
-            KeyBinding::new("ctrl-q", Quit, None),
+            bind("mod-q", Quit, None),
             KeyBinding::new("up", input::Up, None),
             KeyBinding::new("down", input::Down, None),
             KeyBinding::new("shift-up", input::SelectUp, None),
             KeyBinding::new("shift-down", input::SelectDown, None),
             KeyBinding::new("shift-enter", input::Newline, Some("TextInput")),
             KeyBinding::new("enter", Submit, Some("TextInput")),
-            KeyBinding::new("ctrl-shift-n", NewSession, None),
-            KeyBinding::new("alt-left", GoBack, None),
-            KeyBinding::new("ctrl-shift-m", ChooseModel, None),
-            KeyBinding::new("ctrl-.", StopTurn, None),
-            KeyBinding::new("ctrl-y", Allow, None),
-            KeyBinding::new("ctrl-n", Deny, None),
+            bind("mod-shift-n", NewSession, None),
+            // Option with an arrow moves by word on a Mac.
+            KeyBinding::new(if cfg!(target_os = "macos") { "cmd-alt-left" } else { "alt-left" }, GoBack, None),
+            bind("mod-shift-m", ChooseModel, None),
+            bind("mod-.", StopTurn, None),
+            bind("mod-y", Allow, None),
+            bind("mod-n", Deny, None),
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrev, None),
             KeyBinding::new("ctrl-space", ToggleVoice, None),
-            KeyBinding::new("ctrl-p", QuickOpen, None),
-            KeyBinding::new("ctrl-l", FocusAgent, None),
-            KeyBinding::new("ctrl-,", ShowSettings, None),
-            KeyBinding::new("ctrl-/", ToggleSkills, None),
-            KeyBinding::new("ctrl-t", ToggleTheme, None),
-            KeyBinding::new("ctrl-1", ShowChat, None),
-            KeyBinding::new("ctrl-2", ShowDev, None),
-            KeyBinding::new("ctrl-3", ShowCowork, None),
-            KeyBinding::new("ctrl-k", ToggleCommands, None),
+            bind("mod-p", QuickOpen, None),
+            bind("mod-l", FocusAgent, None),
+            bind("mod-,", ShowSettings, None),
+            bind("mod-/", ToggleSkills, None),
+            bind("mod-t", ToggleTheme, None),
+            bind("mod-1", ShowChat, None),
+            bind("mod-2", ShowDev, None),
+            bind("mod-3", ShowCowork, None),
+            bind("mod-k", ToggleCommands, None),
             KeyBinding::new("escape", Dismiss, None),
-            KeyBinding::new("ctrl-m", ToggleMotion, None),
-            KeyBinding::new("ctrl-[", PrevModel, None),
-            KeyBinding::new("ctrl-]", NextModel, None),
+            bind("mod-m", ToggleMotion, None),
+            bind("mod-[", PrevModel, None),
+            bind("mod-]", NextModel, None),
+            bind("mod-s", SaveFile, None),
+            bind("mod-w", CloseFile, None),
+            KeyBinding::new("ctrl-tab", NextFile, None),
+            KeyBinding::new("ctrl-shift-tab", PreviousFile, None),
+            bind("mod-shift-l", AddSelection, None),
+            bind("mod-b", ToggleRail, None),
+            bind("mod-alt-b", ToggleAgent, None),
+            bind("mod-j", ToggleTerminal, None),
+            bind("mod-shift-a", ShowActivity, None),
         ]);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys(editor::bindings());
+        // In the terminal these belong to the shell, not to the app.
+        cx.bind_keys(
+            ["enter", "tab", "shift-tab", "escape", "alt-left", "up", "down", "left", "right", "home", "end", "backspace", "delete"]
+                .into_iter()
+                .chain(if cfg!(target_os = "macos") { [].as_slice() } else {
+                    ["ctrl-a", "ctrl-b", "ctrl-c", "ctrl-x", "ctrl-y", "ctrl-n", "ctrl-t", "ctrl-m", "ctrl-[", "ctrl-]", "ctrl-l", "ctrl-p", "ctrl-k", "ctrl-s", "ctrl-w", "ctrl-q", "ctrl-/"].as_slice()
+                }.iter().copied())
+                .map(|key| KeyBinding::new(key, gpui::NoAction, Some("Terminal"))),
+        );
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         let project_root = project_root.clone();
         let prefs = prefs.clone();
@@ -2243,7 +2354,7 @@ fn main() {
             },
             move |window, cx| {
                 let composer = cx.new(|cx| TextInput::multiline("Ask about this folder", 8, cx));
-                let term_input = cx.new(|cx| TextInput::new("Type a command for your terminal", cx));
+                let new_file_input = cx.new(|cx| TextInput::new("New file, e.g. src/app.ts", cx));
                 let skill_query = cx.new(|cx| TextInput::new("Search skills by name or purpose", cx));
                 let check_input = cx.new(|cx| TextInput::new("Check command, e.g. npm test (optional)", cx));
                 let menu_query = cx.new(|cx| TextInput::new("Search actions, sessions and commands", cx));
@@ -2252,9 +2363,10 @@ fn main() {
                 let name_input = cx.new(|cx| TextInput::new("Your name, shown as initials", cx));
                 name_input.update(cx, |input, cx| input.set_text(&prefs.name, cx));
                 window.focus(&composer.focus_handle(cx), cx);
+                window.set_window_title("InfaixCode");
                 let (cmd, rx) = worker::start();
                 let logo = Arc::new(Image::from_bytes(ImageFormat::Png, LOGO_PNG.to_vec()));
-                cx.new(|cx| {
+                let shell = cx.new(|cx| {
                     cx.observe(&composer, |_, _, cx| cx.notify()).detach();
                     cx.observe(&skill_query, |this: &mut Shell, _, cx| {
                         this.skill_page = 0;
@@ -2271,7 +2383,7 @@ fn main() {
                     let cache = Cache::load();
                     // Ctrl+P searches the whole project through the engine as you type.
                     cx.observe(&quick_input, |this: &mut Shell, input, cx| {
-                        let query = input.read(cx).text().trim().to_string();
+                        let query = dev_extra::split_line(input.read(cx).text().trim()).0.to_string();
                         if query != this.quick_sent {
                             this.pick = 0;
                             this.quick_sent = query.clone();
@@ -2307,7 +2419,16 @@ fn main() {
                         tab: Tab::Chat,
                         palette: false,
                         composer,
-                        term_input,
+                        new_file_input,
+                        space: workspace::Workspace::new(cx),
+                        updates: updates::Updates::new(),
+                        crew: flow_view::Crew::new(cx),
+                        activity: activity::Activity::default(),
+                        starter_builder: None,
+                        pointer: (0., 0.),
+                        servers: None,
+                        quitting: false,
+                        context: None,
                         focus: cx.focus_handle(),
                         cmd,
                         rx,
@@ -2344,7 +2465,6 @@ fn main() {
                         model_query,
                         model_free: false,
                         pick: 0,
-                        term_scroll: ScrollHandle::new(),
                         live: false,
                         transcript_scroll: ScrollHandle::new(),
                         sessions: Some(cache.sessions).filter(|rows| !rows.is_empty()),
@@ -2352,13 +2472,8 @@ fn main() {
                         collapsing: HashMap::new(),
                         swipe: None,
                         files: None,
-                        file_dir: String::new(),
                         quick_results: Vec::new(),
                         quick_sent: String::new(),
-                        editor: Rope::new(),
-                        editor_path: String::new(),
-                        editor_scroll: UniformListScrollHandle::new(),
-                        terminal: UserTerminal::start(),
                         model_idx: cache.models.iter().position(|row| row.route == prefs.default_model).unwrap_or(0),
                         models: cache.models,
                         carousel: Tween::new(0.0, 320),
@@ -2403,8 +2518,18 @@ fn main() {
                         shell.toast(warning, Tone::Danger);
                     }
                     shell.apply_skin(cx);
+                    // Coming back from another program: it may have changed the open files.
+                    cx.observe_window_activation(window, |this: &mut Shell, window, cx| {
+                        if window.is_window_active() {
+                            this.check_files(cx);
+                        }
+                    })
+                    .detach();
                     shell
-                })
+                });
+                let guard = shell.downgrade();
+                window.on_window_should_close(cx, move |_, cx| guard.update(cx, |this, cx| this.may_quit(cx)).unwrap_or(true));
+                shell
             },
         )
         .detach_and_log_err(cx);

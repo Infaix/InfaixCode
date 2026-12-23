@@ -1,0 +1,185 @@
+import { afterEach, beforeEach, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { apply, backup, check, finish } from "../apps/updater/src/update.ts";
+import type { Build } from "../apps/updater/src/update.ts";
+import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
+
+let dir = "";
+let mine = "";
+let theirs = "";
+const exe = process.platform === "win32" ? "infaix-desktop.exe" : "infaix-desktop";
+const program = () => path.join(mine, "apps/desktop-gpui/target/release", exe);
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+const put = (repo: string, file: string, text: string) => {
+  fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+  fs.writeFileSync(path.join(repo, file), text);
+};
+const read = (file: string) => fs.readFileSync(path.join(mine, file), "utf8");
+function release(files: Record<string, string>, title: string): void {
+  for (const [file, text] of Object.entries(files)) put(theirs, file, text);
+  git(theirs, "add", "-A");
+  git(theirs, "commit", "-qm", title);
+  git(theirs, "push", "-q", "origin", "main");
+}
+const good: Build = async (repo, manifest) => {
+  if (manifest.includes("desktop")) put(repo, `apps/desktop-gpui/target/release/${exe}`, "new program");
+  return { code: 0, out: "" };
+};
+const quiet = () => {};
+
+describe("updater", () => {
+  const before = process.env.INFAIX_HOME;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "ix-update-"));
+    process.env.INFAIX_HOME = path.join(dir, "home");
+    git(dir, "init", "-q", "--bare", "-b", "main", "origin.git");
+    theirs = path.join(dir, "theirs");
+    mine = path.join(dir, "mine");
+    git(dir, "clone", "-q", "origin.git", "theirs");
+    git(theirs, "checkout", "-qB", "main");
+    release({ "a.txt": "one", "b.txt": "one", ".gitignore": "target/", "apps/desktop-gpui/Cargo.toml": "x" }, "first");
+    git(dir, "clone", "-q", "origin.git", "mine");
+    put(mine, `apps/desktop-gpui/target/release/${exe}`, "old program");
+  });
+  afterEach(() => {
+    if (before === undefined) delete process.env.INFAIX_HOME;
+    else process.env.INFAIX_HOME = before;
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  it("finds new commits, updates and keeps files you edited", async () => {
+    assert.equal((await check(mine)).state, "current");
+    release({ "a.txt": "two" }, "second");
+    put(mine, "b.txt", "my edit");
+    put(mine, "notes.txt", "my file");
+    const found = await check(mine);
+    assert.deepEqual([found.state, found.commits.map((c) => c.title), found.localEdits], ["available", ["second"], 2]);
+    const steps: string[] = [];
+    await apply(mine, (step) => steps.push(step), good);
+    assert.deepEqual([read("a.txt"), read("b.txt"), read("notes.txt")], ["two", "my edit", "my file"]);
+    assert.equal(fs.readFileSync(program(), "utf8"), "new program");
+    assert.equal(steps.at(-1), "ready");
+    assert.equal((await check(mine)).state, "current");
+  });
+
+  it("refuses when the update touches a file you edited or added, or when you have your own commits", async () => {
+    release({ "a.txt": "two", "new.txt": "theirs" }, "second");
+    put(mine, "a.txt", "my edit");
+    let found = await check(mine);
+    assert.equal(found.state, "blocked");
+    assert.match(found.reason!, /a\.txt/);
+    assert.equal((await apply(mine, quiet, good)).state, "blocked");
+    assert.equal(read("a.txt"), "my edit");
+    git(mine, "checkout", "-q", "a.txt");
+    put(mine, "new.txt", "mine");
+    assert.match((await check(mine)).reason!, /new\.txt/);
+    fs.rmSync(path.join(mine, "new.txt"));
+    git(mine, "commit", "-q", "--allow-empty", "-m", "own");
+    found = await check(mine);
+    assert.match(found.reason!, /commits on main that GitHub does not have/);
+  });
+
+  it("puts the old version back when the new one does not build", async () => {
+    const head = git(mine, "rev-parse", "HEAD");
+    release({ "a.txt": "two" }, "broken");
+    put(mine, "b.txt", "my edit");
+    const bad: Build = async (repo) => (put(repo, `apps/desktop-gpui/target/release/${exe}`, "half built"), { code: 101, out: "error: it broke" });
+    await assert.rejects(apply(mine, quiet, bad), /undone.*it broke/);
+    assert.equal(git(mine, "rev-parse", "HEAD"), head);
+    assert.deepEqual([read("a.txt"), read("b.txt")], ["one", "my edit"]);
+    assert.equal(fs.readFileSync(program(), "utf8"), "old program");
+  });
+
+  it("keeps a program that starts even when git cannot go back", async () => {
+    release({ "a.txt": "two" }, "broken");
+    // You save the file the update just brought, while it builds.
+    const bad: Build = async (repo) => (put(repo, "a.txt", "typed meanwhile"), { code: 101, out: "error: it broke" });
+    await assert.rejects(apply(mine, quiet, bad), /it broke.*still works/);
+    assert.equal(fs.readFileSync(program(), "utf8"), "old program");
+    assert.equal(read("a.txt"), "typed meanwhile");
+  });
+
+  it("leaves other programs alone, and does not copy data of an engine too busy to answer", async () => {
+    const home = process.env.INFAIX_HOME!;
+    const other = http.createServer((_, res) => res.end('{"ok":true}')).listen(0, "127.0.0.1");
+    const busy = http.createServer(() => {}).listen(0, "127.0.0.1");
+    await Promise.all([once(other, "listening"), once(busy, "listening")]);
+    const child = spawnNode(fileURLToPath(new URL("./fixtures/idle.mjs", import.meta.url)), { stdio: "ignore" });
+    const port = (server: http.Server) => (server.address() as { port: number }).port;
+    try {
+      put(home, "run/gate.json", JSON.stringify({ port: port(other), pid: child.pid }));
+      await finish("test", quiet);
+      assert.equal(child.exitCode, null, "a program that is not ours was stopped");
+      put(home, "run/engine.json", JSON.stringify({ port: port(busy), pid: child.pid }));
+      await assert.rejects(finish("test", quiet), /busy/);
+      assert.equal(child.exitCode, null);
+    } finally {
+      killTree(child);
+      other.close();
+      busy.closeAllConnections();
+      busy.close();
+    }
+  });
+
+  it("says why it cannot update instead of failing", async () => {
+    const plain = path.join(dir, "plain");
+    fs.mkdirSync(plain);
+    assert.equal((await check(plain)).state, "blocked");
+    git(mine, "checkout", "-qb", "topic");
+    assert.match((await check(mine)).reason!, /not linked/);
+    git(mine, "checkout", "-q", "main");
+    git(mine, "remote", "set-url", "origin", path.join(dir, "gone.git"));
+    assert.match((await check(mine)).reason!, /could not be reached/);
+  });
+
+  it("backs up data without keys, keeps five backups and nothing else is touched", async () => {
+    const home = process.env.INFAIX_HOME!;
+    put(home, "infaix.db", "sessions");
+    put(home, "gate.db", "spend");
+    put(home, "secrets.json", "keys");
+    put(home, "backups/my own folder/x", "keep");
+    const saved = backup("update");
+    assert.deepEqual(fs.readdirSync(saved).sort(), ["gate.db", "infaix.db"]);
+    for (let i = 0; i < 6; i++) (backup("update"), await new Promise((r) => setTimeout(r, 5)));
+    const left = fs.readdirSync(path.join(home, "backups"));
+    assert.ok(left.includes("my own folder"));
+    assert.equal(left.length, 6);
+    assert.equal(fs.readFileSync(path.join(home, "infaix.db"), "utf8"), "sessions");
+  });
+
+  it("stops a running engine and gate, and the data is still there after the next start", async () => {
+    const home = process.env.INFAIX_HOME!;
+    const port = String(46600 + Math.floor(Math.random() * 1500));
+    const start = async (): Promise<{ child: ChildProcess; api: (method: string, url: string, body?: unknown) => Promise<any> }> => {
+      const child = spawnNode(fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url)), { env: { ...process.env, INFAIX_GATE_PORT: port }, stdio: "ignore" });
+      const file = path.join(home, "run", "engine.json");
+      assert.ok(await waitFor(() => fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).pid === child.pid, 30_000, 100));
+      const engine = JSON.parse(fs.readFileSync(file, "utf8"));
+      return { child, api: async (method, url, body) => (await fetch(`http://127.0.0.1:${engine.port}${url}`, { method, headers: { authorization: `Bearer ${engine.token}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined })).json() };
+    };
+    const first = await start();
+    let second: Awaited<ReturnType<typeof start>> | undefined;
+    try {
+      const session = await first.api("POST", "/v1/sessions", { projectRoot: mine, title: "keep me" });
+      const saved = await finish("update", quiet);
+      assert.ok(await waitFor(() => first.child.exitCode !== null, 5000, 50), "the engine is still running");
+      await assert.rejects(fetch(`http://127.0.0.1:${port}/health`), "the gate is still running");
+      assert.ok(fs.existsSync(path.join(saved, "infaix.db")));
+      second = await start();
+      assert.equal((await second.api("GET", `/v1/sessions/${session.id}`)).title, "keep me");
+    } finally {
+      killTree(first.child);
+      await finish("test", quiet).catch(() => {});
+      killTree(second?.child);
+    }
+  });
+});

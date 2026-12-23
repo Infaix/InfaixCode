@@ -82,10 +82,9 @@ fn run_headless_inner(client: &Client, args: &CliArgs) -> Result<i32, String> {
                     }
                     "approval.requested" => {
                         let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-                        let allow = matches!(args.permission_mode.as_deref(), Some("accept-edits") | Some("bypass"))
-                            && payload.get("sessionId").and_then(Value::as_str) == Some(session_id.as_str());
+                        // Nobody is here to ask, so refuse. What a mode allows never reaches this point.
                         if !id.is_empty() {
-                            let _ = client.post(&format!("/v1/approvals/{id}/decide"), json!({ "approved": allow }));
+                            let _ = client.post(&format!("/v1/approvals/{id}/decide"), json!({ "approved": false }));
                         }
                     }
                     "agent.settled" => {

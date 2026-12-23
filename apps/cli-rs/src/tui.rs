@@ -1,4 +1,5 @@
 use crate::args::CliArgs;
+use crate::banner;
 use crate::discovery::{infaix_home, Discovery};
 use crate::headless::open_session;
 use crate::http::{json_str, Client};
@@ -9,6 +10,7 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use crossterm::ExecutableCommand;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::buffer::Buffer;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph};
 use ratatui::Terminal;
@@ -62,6 +64,63 @@ fn palette(light: bool) -> Palette {
     if light { LIGHT } else { DARK }
 }
 
+/// How many colours the terminal shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Depth {
+    Full,
+    /// 256 colours: the Terminal app on older Macs, and anything that does not say it can do more.
+    Table,
+    /// NO_COLOR is set: the terminal's own colours only.
+    Plain,
+}
+
+fn depth(var: impl Fn(&str) -> Option<String>) -> Depth {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    if set("NO_COLOR").is_some() {
+        Depth::Plain
+    } else if set("COLORTERM").is_some_and(|value| value == "truecolor" || value == "24bit") || set("WT_SESSION").is_some() || cfg!(windows) {
+        Depth::Full
+    } else {
+        Depth::Table
+    }
+}
+
+/// Nearest entry of the 256 colour table: the 6x6x6 cube, or the grey ramp when that is closer.
+fn table_color(r: u8, g: u8, b: u8) -> Color {
+    const STEPS: [i32; 6] = [0, 95, 135, 175, 215, 255];
+    let near = |value: u8| (0..6).min_by_key(|&i| (STEPS[i] - value as i32).abs()).unwrap_or(0);
+    let off = |x: i32, y: i32, z: i32| (x - r as i32).pow(2) + (y - g as i32).pow(2) + (z - b as i32).pow(2);
+    let (x, y, z) = (near(r), near(g), near(b));
+    let grey = ((r as i32 + g as i32 + b as i32) / 3 - 3).clamp(0, 239) / 10;
+    let level = 8 + grey * 10;
+    if off(level, level, level) < off(STEPS[x], STEPS[y], STEPS[z]) {
+        Color::Indexed(232 + grey as u8)
+    } else {
+        Color::Indexed((16 + 36 * x + 6 * y + z) as u8)
+    }
+}
+
+/// Fits a finished frame to the terminal, so no drawing code has to think about it.
+fn adapt(buffer: &mut Buffer, depth: Depth, p: Palette) {
+    if depth == Depth::Full {
+        return;
+    }
+    for cell in &mut buffer.content {
+        if depth == Depth::Plain {
+            if cell.bg == p.accent {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+            (cell.fg, cell.bg) = (Color::Reset, Color::Reset);
+            continue;
+        }
+        for color in [&mut cell.fg, &mut cell.bg] {
+            if let Color::Rgb(r, g, b) = *color {
+                *color = table_color(r, g, b);
+            }
+        }
+    }
+}
+
 const WIPE_MS: u64 = 420;
 const COLLAPSE_MS: u64 = 240;
 const TOAST_MS: u64 = 4000;
@@ -78,6 +137,12 @@ const OUTPUT_SEP: char = '\u{1f}';
 const COMPOSER_MAX_ROWS: usize = 8;
 const APPROVAL_MAX_ROWS: usize = 6;
 const PAGE_ROWS: usize = 8;
+/// The side panel appears when the terminal is at least this wide.
+const SIDE_FROM: u16 = 112;
+const SIDE_WIDTH: u16 = 36;
+const MENU_ROWS: usize = 8;
+const REVEAL_MS: u64 = 520;
+const HOME_WIDTH: u16 = 78;
 
 struct Toast {
     text: String,
@@ -205,12 +270,12 @@ fn decode(text: &str, start: Instant, reduced: bool) -> String {
 }
 
 const MODES: [&str; 3] = ["default", "accept-edits", "plan"];
-const SLASH: [(&str, &str); 24] = [
+const SLASH: [(&str, &str); 25] = [
     ("/help", "this list"),
     ("/new", "start a new session"),
-    ("/sessions", "list sessions"),
+    ("/sessions", "pick another session"),
     ("/open", "switch session: /open <id>"),
-    ("/resume", "pick a session"),
+    ("/resume", "same as /sessions"),
     ("/fork", "fork current session"),
     ("/model", "show or set the model route"),
     ("/mode", "default | accept-edits | plan"),
@@ -220,6 +285,7 @@ const SLASH: [(&str, &str); 24] = [
     ("/compact", "compact history"),
     ("/rewind", "rewind: /rewind <n> [code|conversation|both]"),
     ("/abort", "stop the active run"),
+    ("/trace", "what ran, how long it took, who allowed it, what it cost"),
     ("/doctor", "run diagnostics"),
     ("/clear", "clear the transcript"),
     ("/theme", "switch dark and light (Ctrl+T)"),
@@ -254,6 +320,7 @@ enum Job {
     Send { path: String, text: String, body: Value },
     Abort { path: String },
     Decide { path: String, id: String, approved: bool },
+    Changes { session: String },
 }
 
 /// Result of a `Job`, read by the event loop.
@@ -261,6 +328,7 @@ enum Outcome {
     Sent { text: String, result: Result<Value, String> },
     Aborted(Result<Value, String>),
     Decided { id: String, approved: bool, result: Result<Value, String> },
+    Changed { session: String, result: Result<Value, String> },
 }
 
 struct App {
@@ -299,6 +367,16 @@ struct App {
     skills: Vec<String>,
     jobs: Sender<Job>,
     quit: bool,
+    /// The chosen row of the command menu.
+    menu_idx: usize,
+    title: String,
+    /// Files this session changed, with a mark for new and removed ones.
+    changed: Vec<(char, String)>,
+    /// Tool calls still running: call id and the transcript line that announced it.
+    calls: Vec<(String, String)>,
+    run_at: Option<Instant>,
+    opened: Instant,
+    depth: Depth,
     /// Transcript width and height in the last frame, used by key handling.
     view_w: usize,
     view_h: usize,
@@ -364,6 +442,13 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
         skills: Vec::new(),
         jobs,
         quit: false,
+        menu_idx: 0,
+        title: String::new(),
+        changed: Vec::new(),
+        calls: Vec::new(),
+        run_at: None,
+        opened: Instant::now(),
+        depth: depth(|name| std::env::var(name).ok()),
         view_w: 0,
         view_h: 0,
     };
@@ -421,6 +506,7 @@ fn spawn_worker(discovery: Discovery) -> (Sender<Job>, Receiver<Outcome>) {
                     approved,
                     result: client.post(&path, json!({ "approved": approved })),
                 },
+                Job::Changes { session } => Outcome::Changed { result: client.get(&format!("/v1/sessions/{session}/changes")), session },
             };
             if out_tx.send(outcome).is_err() {
                 break;
@@ -499,9 +585,30 @@ fn event_loop(
 
         let status = app.status.clone();
         app.fx.step(&status);
-        terminal.draw(|frame| draw(frame, app)).map_err(|err| err.to_string())?;
+        terminal
+            .draw(|frame| {
+                draw(frame, app);
+                adapt(frame.buffer_mut(), app.depth, palette(app.fx.light));
+            })
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
+}
+
+fn changed_file(row: &Value) -> (char, String) {
+    let was = row["existedBefore"].as_bool().unwrap_or(true);
+    let is = row["existsAfter"].as_bool().unwrap_or(true);
+    (if !was { '+' } else if !is { '-' } else { '~' }, clean(&json_str(row, "path")))
+}
+
+/// Text from outside on one line, without characters that could move the cursor.
+fn clean(text: &str) -> String {
+    text.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect()
+}
+
+/// Nothing said yet: the start screen shows instead of an empty transcript.
+fn at_home(app: &App) -> bool {
+    app.picker.is_none() && app.pending_approval.is_none() && !app.running && app.lines.iter().all(|line| line == EMPTY_HINT)
 }
 
 fn trim_lines(app: &mut App) {
@@ -557,6 +664,12 @@ fn apply_outcome(app: &mut App, outcome: Outcome) {
             app.fx.toast(format!("stop not sent: {err}"), true);
         }
         Outcome::Aborted(Ok(_)) => {}
+        // The list is a help, not the work: when it fails, the last one stays.
+        Outcome::Changed { session, result } => {
+            if let (true, Ok(value)) = (session == app.session_id, result) {
+                app.changed = value["files"].as_array().into_iter().flatten().map(changed_file).collect();
+            }
+        }
         Outcome::Decided { id, approved, result: Ok(_) } => {
             close_approval(app, &id);
             app.lines.push(if approved { "approval: allowed".into() } else { "approval: denied".into() });
@@ -596,13 +709,28 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
     }
     match key.code {
         KeyCode::Esc => {
-            if app.running {
+            if !slash_menu(app).is_empty() {
+                app.input.clear();
+                app.cursor = 0;
+                app.menu_idx = 0;
+            } else if app.running {
                 app.status = "stopping".into();
                 queue(app, Job::Abort { path: format!("/v1/sessions/{}/abort", app.session_id) });
             }
         }
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => insert_char(app, '\n'),
         KeyCode::Enter => {
+            // Enter on a menu row that is not typed out yet takes the row. It runs at once unless it needs more words.
+            if let Some((cmd, help)) = menu_choice(app).filter(|(cmd, _)| *cmd != app.input) {
+                let more = !SLASH.iter().any(|(own, _)| *own == cmd) || help.contains('<');
+                app.input = if more { format!("{cmd} ") } else { cmd };
+                app.cursor = app.input.len();
+                app.menu_idx = 0;
+                if more {
+                    return Ok(false);
+                }
+            }
+            app.menu_idx = 0;
             let text = app.input.trim().to_string();
             app.input.clear();
             app.cursor = 0;
@@ -617,8 +745,7 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
             send_prompt(app, &text);
         }
         KeyCode::Tab => {
-            let first = slash_menu(app).first().map(|(cmd, _)| cmd.to_string());
-            if let Some(cmd) = first {
+            if let Some((cmd, _)) = menu_choice(app) {
                 app.input = cmd;
                 app.cursor = app.input.len();
             }
@@ -644,6 +771,10 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
             app.new_lines = 0;
         }
         KeyCode::End => app.cursor = app.input.len(),
+        KeyCode::Up if app.history_idx.is_none() && !slash_menu(app).is_empty() => app.menu_idx = app.menu_idx.saturating_sub(1),
+        KeyCode::Down if app.history_idx.is_none() && !slash_menu(app).is_empty() => {
+            app.menu_idx = (app.menu_idx + 1).min(slash_menu(app).len() - 1);
+        }
         KeyCode::Up => history_step(app, -1),
         KeyCode::Down => history_step(app, 1),
         KeyCode::PageUp => {
@@ -653,6 +784,20 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
         KeyCode::PageDown => app.scroll = app.scroll.saturating_sub(PAGE_ROWS),
         KeyCode::BackTab => cycle_mode(client, app)?,
         KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => app.fx.start_wipe(),
+        KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            // Opens the command menu, and closes it again. A draft is never thrown away.
+            if app.input == "/" {
+                app.input.clear();
+            } else if app.input.is_empty() {
+                app.input.push('/');
+            } else {
+                app.fx.toast("Send or clear your message first, then Ctrl+P", false);
+            }
+            app.cursor = app.input.len();
+            app.menu_idx = 0;
+            app.history_idx = None;
+        }
+        KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => open_picker(client, app)?,
         KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.expand_tools = !app.expand_tools;
             app.lines.push(if app.expand_tools {
@@ -777,6 +922,7 @@ fn next_boundary(text: &str, cursor: usize) -> usize {
 }
 
 fn insert_char(app: &mut App, ch: char) {
+    app.menu_idx = 0;
     app.input.insert(app.cursor, ch);
     app.cursor += ch.len_utf8();
 }
@@ -884,15 +1030,10 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
             )?;
             load_session(client, app, &json_str(&session, "id"))?;
         }
-        "/sessions" | "/resume" => {
-            let rows = list_sessions(client)?;
-            if rows.is_empty() {
-                app.lines.push("no sessions".into());
-            }
-            for (i, (id, status, title)) in rows.iter().enumerate() {
-                app.lines.push(format!("{}  {id}  {status}  {title}", i + 1));
-            }
-            app.lines.push("type /open <id> to switch".into());
+        "/sessions" | "/resume" => open_picker(client, app)?,
+        "/trace" => {
+            let trace = client.get(&format!("/v1/sessions/{}/trace", app.session_id))?;
+            app.lines.extend(trace_lines(&trace));
         }
         "/open" => {
             if rest.is_empty() {
@@ -1124,6 +1265,7 @@ fn queue_turn(app: &mut App, path: String, text: String, body: Value) {
         return;
     }
     app.running = true;
+    app.run_at = Some(Instant::now());
     app.status = "running".into();
     app.scroll = 0;
     app.new_lines = 0;
@@ -1146,8 +1288,71 @@ fn set_mode(client: &Client, app: &mut App, mode: &str) -> Result<(), String> {
         json!({ "mode": mode }),
     )?;
     app.mode = mode.to_string();
-    app.lines.push(format!("mode {mode}"));
+    app.fx.toast(format!("mode: {mode}"), false);
     Ok(())
+}
+
+fn open_picker(client: &Client, app: &mut App) -> Result<(), String> {
+    let rows = list_sessions(client)?;
+    if rows.is_empty() {
+        app.fx.toast("No sessions yet", false);
+        return Ok(());
+    }
+    app.picker_idx = rows.iter().position(|(id, _, _)| *id == app.session_id).unwrap_or(0);
+    app.picker = Some(rows);
+    Ok(())
+}
+
+fn took(ms: Option<u64>) -> String {
+    match ms {
+        None => String::new(),
+        Some(ms) if ms < 1000 => format!("{ms} ms"),
+        Some(ms) if ms < 60_000 => format!("{:.1} s", ms as f64 / 1000.0),
+        Some(ms) => format!("{} min {} s", ms / 60_000, ms % 60_000 / 1000),
+    }
+}
+
+/// The engine's timeline of this session as transcript lines, with the totals last.
+pub fn trace_lines(trace: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let rows = trace["rows"].as_array().cloned().unwrap_or_default();
+    if rows.is_empty() {
+        return vec!["Nothing has run in this session yet.".into()];
+    }
+    if let Some(dropped) = trace["dropped"].as_u64().filter(|n| *n > 0) {
+        out.push(format!("{dropped} older steps left out"));
+    }
+    for row in &rows {
+        let state = json_str(row, "state");
+        let mark = match state.as_str() {
+            "ok" => "ok  ",
+            "failed" => "fail",
+            "denied" => "deny",
+            "waiting" => "wait",
+            "stopped" => "stop",
+            _ => "    ",
+        };
+        let kind = json_str(row, "kind");
+        let title = if kind == "approval" { format!("asked: {}", json_str(row, "title")) } else { json_str(row, "title") };
+        let mut line = format!("trace  {mark}  {:>9}  {}  {}", took(row["ms"].as_u64()), clean(&title), clean(&json_str(row, "detail")));
+        if kind == "model" {
+            let about = if row["estimated"].as_bool() == Some(true) { "about " } else { "" };
+            line.push_str(&format!("{about}{} in, {} out, ${:.4}", row["inputTokens"], row["outputTokens"], row["costUsd"].as_f64().unwrap_or(0.0)));
+        }
+        out.push(line.trim_end().to_string());
+    }
+    let totals = &trace["totals"];
+    out.push(format!(
+        "trace  {} model calls ({}), {} tool calls ({}), {} failed, {} approvals, ${:.4}",
+        totals["modelCalls"],
+        took(totals["modelMs"].as_u64()),
+        totals["tools"],
+        took(totals["toolMs"].as_u64()),
+        totals["failed"],
+        totals["approvals"],
+        totals["costUsd"].as_f64().unwrap_or(0.0)
+    ));
+    out
 }
 
 fn list_sessions(client: &Client) -> Result<Vec<(String, String, String)>, String> {
@@ -1169,6 +1374,9 @@ fn load_session(client: &Client, app: &mut App, session_id: &str) -> Result<Opti
     let session = client.get(&format!("/v1/sessions/{session_id}"))?;
     let transcript = client.get(&format!("/v1/sessions/{session_id}/transcript"))?;
     app.session_id = json_str(&session, "id");
+    app.title = clean(&json_str(&session, "title"));
+    app.changed.clear();
+    app.calls.clear();
     app.live = false;
     app.lines.clear();
     app.todos.clear();
@@ -1192,6 +1400,8 @@ fn load_session(client: &Client, app: &mut App, session_id: &str) -> Result<Opti
     if app.lines.is_empty() {
         app.lines.push(EMPTY_HINT.into());
     }
+    let session = app.session_id.clone();
+    let _ = app.jobs.send(Job::Changes { session });
     Ok(transcript
         .get("events")
         .and_then(Value::as_array)
@@ -1261,6 +1471,7 @@ fn apply_event(app: &mut App, event: &Value) {
         "message.user" => {
             let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
             app.live = false;
+            app.lines.retain(|line| line != EMPTY_HINT);
             app.lines.push(format!("you  {text}"));
         }
         "message.assistant.delta" => {
@@ -1282,7 +1493,12 @@ fn apply_event(app: &mut App, event: &Value) {
         }
         "tool.requested" => {
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
-            app.lines.push(format!("  {name}"));
+            let args = &payload["arguments"];
+            let about = ["command", "path", "pattern", "query", "url", "description"].iter().find_map(|key| args[*key].as_str()).unwrap_or("");
+            let (about, cut) = text::clip_chars(about, OUTPUT_CLIP);
+            let line = format!("  ...  {name}  {}{}", clean(about), if cut > 0 { "…" } else { "" }).trim_end().to_string();
+            app.calls.push((json_str(&payload, "id"), line.clone()));
+            app.lines.push(line);
         }
         "tool.finished" => {
             // The raw output is kept whole; render clips it, so Ctrl+O also applies to older entries.
@@ -1290,7 +1506,16 @@ fn apply_event(app: &mut App, event: &Value) {
             let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
             let output = payload.get("output").and_then(Value::as_str).unwrap_or("").replace(OUTPUT_SEP, "");
             let tag = if ok { "ok" } else { "fail" };
-            app.lines.push(format!("  {tag}  {name}{OUTPUT_SEP}{output}"));
+            // The result takes the place of the line that announced the call.
+            let id = json_str(&payload, "id");
+            let asked = app.calls.iter().position(|(call, _)| *call == id).map(|at| app.calls.remove(at).1);
+            let at = asked.as_ref().and_then(|asked| app.lines.iter().rposition(|line| line == asked));
+            let head = asked.as_deref().and_then(|line| line.strip_prefix("  ...  ")).unwrap_or(name);
+            let line = format!("  {tag}  {head}{OUTPUT_SEP}{output}");
+            match at {
+                Some(at) => app.lines[at] = line,
+                None => app.lines.push(line),
+            }
         }
         "tool.denied" => {
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
@@ -1382,8 +1607,17 @@ fn apply_event(app: &mut App, event: &Value) {
                 app.mode = mode.to_string();
             }
         }
+        "session.updated" => {
+            if let Some(title) = payload["title"].as_str() {
+                app.title = clean(title);
+            }
+        }
         "agent.settled" => {
             app.running = false;
+            app.run_at = None;
+            app.calls.clear();
+            let session = app.session_id.clone();
+            let _ = app.jobs.send(Job::Changes { session });
             // Whatever that turn was still asking is over.
             app.pending_approval = None;
             app.waiting_approvals.clear();
@@ -1410,9 +1644,9 @@ fn panel(title: &str, focused: bool, p: Palette) -> Block<'_> {
 
 /// Colour of a plain transcript line, by the words it carries.
 fn line_color(line: &str, p: Palette) -> Color {
-    if line.contains("  fail  ") || line.starts_with("  denied") {
+    if line.starts_with("  fail  ") || line.starts_with("  denied") || line.starts_with("trace  fail") || line.starts_with("trace  deny") {
         p.danger
-    } else if line.contains("  ok  ") {
+    } else if line.starts_with("  ok  ") {
         p.ok
     } else {
         p.muted
@@ -1429,60 +1663,62 @@ fn seg_span(piece: Seg, p: Palette) -> Span<'static> {
     Span::styled(piece.text, style)
 }
 
-/// Puts the tag on the first row of a message and indents the rest under it.
-fn tagged_rows(tag: &'static str, tag_style: Style, rows: Vec<Vec<Span<'static>>>) -> Vec<Line<'static>> {
-    rows.into_iter()
-        .enumerate()
-        .map(|(index, spans)| {
-            let lead = if index == 0 { Span::styled(tag, tag_style) } else { Span::raw(" ".repeat(tag.len())) };
-            let mut all = vec![lead];
-            all.extend(spans);
-            Line::from(all)
-        })
-        .collect()
-}
-
 /// Rows for one transcript entry, wrapped to `width` columns.
 fn entry_rows(line: &str, width: usize, expanded: bool, p: Palette) -> Vec<Line<'static>> {
-    let body_width = width.saturating_sub(5).max(1);
+    let body_width = width.saturating_sub(4).max(1);
     if let Some(body) = line.strip_prefix("you  ") {
-        let rows = text::wrap_plain(body, body_width)
-            .into_iter()
-            .map(|row| vec![Span::styled(row, Style::default().fg(p.paper))])
-            .collect();
-        return tagged_rows("you  ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD), rows);
+        // Your words sit on a panel with a bar, so a long transcript can be scanned for them.
+        let bar = |row: String| {
+            let pad = " ".repeat(body_width.saturating_sub(text::display_width(&row)) + 2);
+            Line::from(vec![Span::styled("▌ ", Style::default().fg(p.accent)), Span::styled(row, Style::default().fg(p.paper)), Span::raw(pad)]).style(Style::default().bg(p.panel))
+        };
+        let mut rows: Vec<Line<'static>> = text::wrap_plain(body, body_width).into_iter().map(bar).collect();
+        rows.push(Line::default());
+        return rows;
     }
     if let Some(body) = line.strip_prefix("ai   ") {
         let mut rows = Vec::new();
         for row in text::markdown_rows(body) {
             for wrapped in text::wrap_segments(&row, body_width) {
-                rows.push(wrapped.into_iter().map(|piece| seg_span(piece, p)).collect());
+                let mut spans = vec![Span::raw("  ")];
+                spans.extend(wrapped.into_iter().map(|piece| seg_span(piece, p)));
+                rows.push(Line::from(spans));
             }
         }
-        return tagged_rows("ai   ", Style::default().fg(p.muted).add_modifier(Modifier::BOLD), rows);
-    }
-    if let Some((head, body)) = line.split_once(OUTPUT_SEP) {
-        let (kept, cut) = text::clip_chars(body, if expanded { OUTPUT_CLIP_EXPANDED } else { OUTPUT_CLIP });
-        let shown = if cut > 0 { format!("{kept} +{cut} chars") } else { kept.to_string() };
-        let indent = " ".repeat(text::display_width(head) + 2);
-        let plain = format!("{head}  {}", shown.replace('\n', &format!("\n{indent}")));
-        let color = line_color(head, p);
-        return text::wrap_plain(&plain, width)
-            .into_iter()
-            .map(|row| Line::from(Span::styled(row, Style::default().fg(color))))
-            .collect();
+        rows.push(Line::default());
+        return rows;
     }
     let color = line_color(line, p);
-    text::wrap_plain(line, width)
+    let (head, body) = line.split_once(OUTPUT_SEP).unwrap_or((line, ""));
+    let call = [("  ok  ", "  ✓ "), ("  fail  ", "  × "), ("  ...  ", "  ◌ ")].into_iter().find_map(|(tag, mark)| head.strip_prefix(tag).map(|rest| (mark, rest)));
+    let Some((mark, rest)) = call else {
+        return text::wrap_plain(line, width).into_iter().map(|row| Line::from(Span::styled(row, Style::default().fg(color)))).collect();
+    };
+    let mut rows: Vec<Line<'static>> = text::wrap_plain(rest, body_width)
         .into_iter()
-        .map(|row| Line::from(Span::styled(row, Style::default().fg(color))))
-        .collect()
+        .enumerate()
+        .map(|(index, row)| Line::from(vec![Span::styled(if index == 0 { mark } else { "    " }, Style::default().fg(color)), Span::styled(row, Style::default().fg(p.paper))]))
+        .collect();
+    if !body.trim().is_empty() {
+        let (kept, cut) = text::clip_chars(body, if expanded { OUTPUT_CLIP_EXPANDED } else { OUTPUT_CLIP });
+        let kept = if expanded { kept.to_string() } else { kept.split_whitespace().collect::<Vec<_>>().join(" ") };
+        let shown = if cut > 0 { format!("{kept} +{cut} chars") } else { kept };
+        let faint = Style::default().fg(if mark == "  × " { p.danger } else { p.muted });
+        rows.extend(text::wrap_plain(&shown, body_width).into_iter().map(|row| Line::from(Span::styled(format!("    {row}"), faint))));
+    }
+    rows
 }
 
 fn transcript_rows(app: &App, width: usize, p: Palette) -> Vec<Line<'static>> {
     let mut rows = Vec::new();
     for line in &app.lines {
-        rows.extend(entry_rows(line, width, app.expand_tools, p));
+        let entry = entry_rows(line, width, app.expand_tools, p);
+        // What you said and what it answered get air above them. Steps stay together.
+        let spoken = line.starts_with("you  ") || line.starts_with("ai   ");
+        if spoken && rows.last().is_some_and(|row: &Line| row.width() > 0) {
+            rows.push(Line::default());
+        }
+        rows.extend(entry);
     }
     rows
 }
@@ -1502,15 +1738,20 @@ fn check_frame(progress: f32) -> &'static str {
     }
 }
 
-/// Screen rows of the frame, top to bottom.
+/// Where everything goes in one frame. Empty rectangles are not drawn.
+#[derive(Default)]
 struct Regions {
+    home: bool,
+    banner: Rect,
     header: Rect,
     rule: Rect,
     transcript: Rect,
+    side: Rect,
     picker: Rect,
     slash: Rect,
     todos: Rect,
     composer: Rect,
+    tips: Rect,
     status: Rect,
 }
 
@@ -1520,95 +1761,216 @@ fn slash_menu(app: &App) -> Vec<(&str, &str)> {
     text::slash_matches(&app.input, &all)
 }
 
+fn menu_choice(app: &App) -> Option<(String, String)> {
+    let rows = slash_menu(app);
+    rows.get(app.menu_idx.min(rows.len().saturating_sub(1))).map(|(cmd, help)| (cmd.to_string(), help.to_string()))
+}
+
+const TIPS: [(&str, &str); 4] = [("Ctrl+P", "commands"), ("Ctrl+R", "sessions"), ("Shift+Tab", "mode"), ("Ctrl+T", "theme")];
+
 fn regions(area: Rect, app: &App) -> Regions {
-    let matches = if app.pending_approval.is_some() {
-        0
-    } else {
-        slash_menu(app).len()
-    };
-    let todo_height = if app.todos.is_empty() { 0 } else { (app.todos.len() as u16) + 2 };
-    let slash_height = if matches == 0 { 0 } else { (matches as u16).min(8) + 2 };
-    let picker_height = if app.picker.is_some() { 10 } else { 0 };
+    let matches = if app.pending_approval.is_some() { 0 } else { slash_menu(app).len() };
+    let slash_height = if matches == 0 { 0 } else { matches.min(MENU_ROWS) as u16 + 2 };
+    if at_home(app) {
+        return home_regions(area, app, slash_height);
+    }
+    let side_width = if area.width >= SIDE_FROM { SIDE_WIDTH } else { 0 };
+    let main = area.width - side_width;
+    let todo_height = if app.todos.is_empty() || side_width > 0 { 0 } else { (app.todos.len() as u16) + 2 };
+    let picker_height = if app.picker.is_some() { 12 } else { 0 };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(6), Constraint::Length(1)])
+        .split(area);
+    let column = Rect { width: main, ..rows[2] };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(6),
+            Constraint::Min(3),
             Constraint::Length(picker_height),
             Constraint::Length(slash_height),
             Constraint::Length(todo_height),
-            Constraint::Length(composer_height(app, area.width)),
-            Constraint::Length(1),
+            Constraint::Length(composer_height(app, main)),
         ])
-        .split(area);
+        .split(column);
     Regions {
-        header: chunks[0],
-        rule: chunks[1],
-        transcript: chunks[2],
-        picker: chunks[3],
-        slash: chunks[4],
-        todos: chunks[5],
-        composer: chunks[6],
-        status: chunks[7],
+        header: rows[0],
+        rule: rows[1],
+        transcript: chunks[0],
+        side: Rect { x: area.x + main, width: side_width, ..rows[2] },
+        picker: chunks[1],
+        slash: chunks[2],
+        todos: chunks[3],
+        composer: chunks[4],
+        status: rows[3],
+        ..Regions::default()
+    }
+}
+
+/// The start screen: the wordmark with the message box under it, in the middle of the window.
+fn home_regions(area: Rect, app: &App, slash_height: u16) -> Regions {
+    let box_width = area.width.saturating_sub(4).min(HOME_WIDTH).max(area.width.min(20));
+    let box_height = composer_height(app, box_width);
+    let room = area.height.saturating_sub(box_height + 5);
+    let art = banner::wordmark(area.width.saturating_sub(4) as usize, room as usize, false, 1.0);
+    let art_height = (art.len() as u16).min(room);
+    let used = art_height + 2 + box_height + 2;
+    let top = area.y + area.height.saturating_sub(1).saturating_sub(used) / 2;
+    let x = area.x + (area.width - box_width) / 2;
+    let art_width = art.iter().map(Line::width).max().unwrap_or(0) as u16;
+    let composer = Rect { x, y: top + art_height + 2, width: box_width, height: box_height };
+    let under = composer.y + composer.height;
+    let below = (area.y + area.height).saturating_sub(under + 1);
+    // The menu opens downwards when it fits, else over the wordmark.
+    let slash = if slash_height == 0 {
+        Rect::default()
+    } else if slash_height <= below {
+        Rect { x, y: under, width: box_width, height: slash_height }
+    } else {
+        let height = slash_height.min(composer.y - area.y);
+        Rect { x, y: composer.y - height, width: box_width, height }
+    };
+    Regions {
+        home: true,
+        banner: Rect { x: area.x + area.width.saturating_sub(art_width) / 2, y: top, width: art_width.min(area.width), height: art_height },
+        // Kept for scrolling and toasts, which need a place on every screen.
+        transcript: Rect { height: top.saturating_sub(area.y), ..area },
+        composer,
+        slash,
+        tips: Rect { x, y: under + 1, width: box_width, height: below.min(1) },
+        status: Rect { y: area.y + area.height.saturating_sub(1), height: area.height.min(1), ..area },
+        ..Regions::default()
     }
 }
 
 /// The composer grows with its wrapped text up to COMPOSER_MAX_ROWS; an approval takes its detail rows.
 fn composer_height(app: &App, width: u16) -> u16 {
-    let inner = width.saturating_sub(2) as usize;
     if let Some(approval) = &app.pending_approval {
+        let inner = width.saturating_sub(2) as usize;
         let rows = text::approval_rows(&approval.tool, &approval.command, &approval.path, &approval.url, &approval.change, &approval.reason, inner);
         return rows.len().clamp(1, APPROVAL_MAX_ROWS) as u16 + 2;
     }
-    let layout = text::input_layout(&app.input, app.cursor, inner);
-    layout.rows.len().clamp(1, COMPOSER_MAX_ROWS) as u16 + 2
+    let layout = text::input_layout(&app.input, app.cursor, width.saturating_sub(4) as usize);
+    layout.rows.len().clamp(1, COMPOSER_MAX_ROWS) as u16 + 3
+}
+
+/// Left and right parts of one row. The left one is cut when both do not fit.
+fn split_row(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(spans_width(&right));
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for span in left {
+        let wide = text::display_width(&span.content);
+        if used + wide > room {
+            let cut = text::take_width(&span.content, room.saturating_sub(used));
+            used += text::display_width(&cut);
+            spans.push(Span::styled(cut, span.style));
+            break;
+        }
+        used += wide;
+        spans.push(span);
+    }
+    spans.push(Span::raw(" ".repeat(room.saturating_sub(used))));
+    spans.extend(right);
+    Line::from(spans)
 }
 
 fn header_line(app: &App, p: Palette, width: usize) -> Line<'static> {
-    let mark = " InfaixCode ";
-    let mark_w = text::display_width(mark);
-    let model_full = format!("model {} ", app.model);
-    let model = if mark_w + text::display_width(&model_full) <= width {
-        model_full
-    } else {
-        text::take_width(&model_full, width.saturating_sub(mark_w))
-    };
-    let room = width.saturating_sub(mark_w + text::display_width(&model) + 1);
-    let project = if room >= 4 { format!(" {} ", text::truncate_left(&app.project, room - 2)) } else { String::new() };
-    let used = mark_w + text::display_width(&project) + text::display_width(&model);
-    Line::from(vec![
-        Span::styled(mark, Style::default().fg(p.paper).add_modifier(Modifier::BOLD)),
-        Span::styled(project, Style::default().fg(p.muted)),
-        Span::raw(" ".repeat(width.saturating_sub(used))),
-        Span::styled(model, Style::default().fg(p.accent)),
-    ])
+    let title = if app.title.is_empty() { "New session".to_string() } else { app.title.clone() };
+    let left = vec![
+        Span::styled(" INFAIXCODE  ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+        Span::styled(title, Style::default().fg(p.paper)),
+    ];
+    let folder = text::truncate_left(&app.project, width / 3);
+    split_row(left, vec![Span::styled(format!("  {folder} "), Style::default().fg(p.muted))], width)
 }
 
-/// Mode, context gauge, cost and the decoded status. The cost is left out before the session id is.
-fn status_spans(app: &App, p: Palette, with_cost: bool) -> Vec<Span<'static>> {
-    let mut spans = vec![
-        Span::styled(format!(" {} ", app.mode), Style::default().fg(p.ground).bg(p.accent)),
-        Span::raw("  "),
-    ];
-    if let Some(pct) = app.ctx {
-        let filled = ((pct.min(100) as usize) + 5) / 10;
-        spans.push(Span::styled("ctx ", Style::default().fg(p.muted)));
-        spans.push(Span::styled("▰".repeat(filled), Style::default().fg(if pct > 80 { p.danger } else { p.accent })));
-        spans.push(Span::styled("▱".repeat(10 - filled), Style::default().fg(p.line)));
-        spans.push(Span::styled(format!(" {pct}%  "), Style::default().fg(p.muted)));
-    }
-    if with_cost {
-        spans.push(Span::styled(format!("${:.4}  ", app.fx.cost()), Style::default().fg(p.paper)));
-    }
+fn gauge(pct: u32, p: Palette) -> Vec<Span<'static>> {
+    let filled = ((pct.min(100) as usize) + 5) / 10;
+    vec![
+        Span::styled("▰".repeat(filled), Style::default().fg(if pct > 80 { p.danger } else { p.accent })),
+        Span::styled("▱".repeat(10 - filled), Style::default().fg(p.line)),
+        Span::styled(format!(" {pct}%"), Style::default().fg(p.muted)),
+    ]
+}
+
+/// What is going on, and for how long.
+fn status_spans(app: &App, p: Palette) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::raw(" ")];
     if app.status == "done" {
         if let Some(at) = app.fx.settled_at {
             spans.push(Span::styled(check_frame(app.fx.progress(at, CHECK_MS)), Style::default().fg(p.ok)));
         }
     }
-    let status_color = if app.status == "error" { p.danger } else { p.muted };
-    spans.push(Span::styled(decode(&app.status, app.fx.status_at, app.fx.reduced), Style::default().fg(status_color)));
+    if let Some(at) = app.run_at.filter(|_| app.running) {
+        if !app.fx.reduced {
+            const FRAMES: [&str; 8] = ["⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽", "⣾"];
+            spans.push(Span::styled(FRAMES[(at.elapsed().as_millis() / 110) as usize % FRAMES.len()], Style::default().fg(p.accent)));
+            spans.push(Span::raw(" "));
+        }
+    }
+    let color = if app.status == "error" { p.danger } else { p.muted };
+    spans.push(Span::styled(decode(&app.status, app.fx.status_at, app.fx.reduced), Style::default().fg(color)));
+    if let Some(at) = app.run_at.filter(|_| app.running) {
+        spans.push(Span::styled(format!("  {} s", at.elapsed().as_secs()), Style::default().fg(p.muted)));
+    }
     spans
+}
+
+/// The side panel: what this session is, holds, costs and changed.
+fn side_lines(app: &App, p: Palette, width: usize, height: usize) -> Vec<Line<'static>> {
+    let head = |text: &str| Line::from(Span::styled(text.to_string(), Style::default().fg(p.paper).add_modifier(Modifier::BOLD)));
+    let faint = |text: String| Line::from(Span::styled(text, Style::default().fg(p.muted)));
+    let mut out = vec![head("Context")];
+    match app.ctx {
+        Some(pct) => out.push(Line::from(gauge(pct, p))),
+        None => out.push(faint("Shown after the first answer".into())),
+    }
+    out.push(faint(format!("${:.4} spent", app.fx.cost())));
+    if !app.todos.is_empty() {
+        out.push(Line::default());
+        out.push(head("Plan"));
+        for todo in &app.todos {
+            let (mark, color, text) = todo_parts(todo, p);
+            for (index, row) in text::wrap_plain(text, width.saturating_sub(2)).into_iter().take(2).enumerate() {
+                out.push(Line::from(vec![Span::styled(if index == 0 { mark } else { "  " }, Style::default().fg(color)), Span::styled(row, Style::default().fg(p.paper))]));
+            }
+        }
+    }
+    out.push(Line::default());
+    out.push(head("Changed files"));
+    if app.changed.is_empty() {
+        out.push(faint("None yet".into()));
+    }
+    let room = height.saturating_sub(out.len() + 6).max(3);
+    for (mark, path) in app.changed.iter().take(room) {
+        let color = match mark {
+            '+' => p.ok,
+            '-' => p.danger,
+            _ => p.accent,
+        };
+        out.push(Line::from(vec![Span::styled(format!("{mark} "), Style::default().fg(color)), Span::styled(text::truncate_left(path, width.saturating_sub(2)), Style::default().fg(p.paper))]));
+    }
+    if app.changed.len() > room {
+        out.push(faint(format!("and {} more", app.changed.len() - room)));
+    }
+    if !app.skills.is_empty() {
+        out.push(Line::default());
+        out.push(head("Pinned skills"));
+        out.extend(app.skills.iter().map(|skill| faint(text::take_width(skill, width))));
+    }
+    out.push(Line::default());
+    out.push(faint(format!("Session {}", tail6(&app.session_id))));
+    out
+}
+
+fn todo_parts(todo: &str, p: Palette) -> (&'static str, Color, &str) {
+    let (status, text) = todo.split_once(' ').unwrap_or(("pending", todo));
+    match status {
+        "completed" | "done" => ("✓ ", p.ok, text),
+        "in_progress" | "doing" => ("◐ ", p.accent, text),
+        _ => ("○ ", p.muted, text),
+    }
 }
 
 fn spans_width(spans: &[Span]) -> usize {
@@ -1621,6 +1983,20 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     frame.render_widget(Block::default().style(Style::default().bg(p.ground).fg(p.paper)), area);
     let geo = regions(area, app);
 
+    if geo.home {
+        let reveal = ease_out(app.fx.progress(app.opened, REVEAL_MS));
+        let art = banner::wordmark(area.width.saturating_sub(4) as usize, geo.banner.height as usize, app.fx.light, reveal);
+        frame.render_widget(Paragraph::new(art), geo.banner);
+        let mut tips = Vec::new();
+        for (key, what) in TIPS {
+            tips.push(Span::styled(key, Style::default().fg(p.paper)));
+            tips.push(Span::styled(format!(" {what}   "), Style::default().fg(p.muted)));
+        }
+        if spans_width(&tips) > geo.tips.width as usize {
+            tips.truncate(2);
+        }
+        frame.render_widget(Paragraph::new(Line::from(tips)).alignment(Alignment::Center), geo.tips);
+    }
     frame.render_widget(
         Paragraph::new(header_line(app, p, area.width as usize)).style(Style::default().bg(p.ground)),
         geo.header,
@@ -1629,11 +2005,19 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         Paragraph::new(Span::styled("─".repeat(area.width as usize), Style::default().fg(p.line))),
         geo.rule,
     );
+    if geo.side.width > 0 {
+        let inside = geo.side.width.saturating_sub(4) as usize;
+        frame.render_widget(
+            Paragraph::new(side_lines(app, p, inside, geo.side.height as usize))
+                .block(Block::default().borders(Borders::LEFT).border_style(Style::default().fg(p.line)).padding(Padding::new(2, 1, 0, 0))),
+            geo.side,
+        );
+    }
 
     // Transcript: rows are wrapped first, then the window sits `scroll` rows above the bottom.
     let visible = geo.transcript.height as usize;
     let width = geo.transcript.width.saturating_sub(2) as usize;
-    let rows = transcript_rows(app, width, p);
+    let rows = if geo.home { Vec::new() } else { transcript_rows(app, width, p) };
     let scroll = text::scroll_clamp(app.scroll, rows.len(), visible);
     let end = rows.len() - scroll;
     let start = end.saturating_sub(visible);
@@ -1665,17 +2049,18 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         let items: Vec<ListItem> = rows
             .iter()
             .enumerate()
+            .skip(app.picker_idx.saturating_sub(geo.picker.height.saturating_sub(3) as usize))
             .map(|(i, (id, status, title))| {
                 let chosen = i == app.picker_idx;
                 ListItem::new(Line::from(vec![
                     Span::styled(if chosen { "› " } else { "  " }, Style::default().fg(p.accent)),
                     Span::styled(format!("{}  ", i + 1), Style::default().fg(p.muted)),
                     Span::styled(title.clone(), Style::default().fg(if chosen { p.accent } else { p.paper })),
-                    Span::styled(format!("  {status}  {id}"), Style::default().fg(p.muted)),
+                    Span::styled(format!("  {status}  {}", tail6(id)), Style::default().fg(p.muted)),
                 ]))
             })
             .collect();
-        frame.render_widget(List::new(items).block(panel(" sessions  Enter opens, Esc closes ", true, p)), geo.picker);
+        frame.render_widget(List::new(items).block(panel(" Sessions  Enter opens, Esc closes ", true, p)), geo.picker);
     }
 
     let matches = if app.pending_approval.is_some() {
@@ -1684,41 +2069,46 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         slash_menu(app)
     };
     if !matches.is_empty() {
+        let chosen = app.menu_idx.min(matches.len() - 1);
+        let fits = geo.slash.height.saturating_sub(2) as usize;
+        let name_width = matches.iter().map(|(cmd, _)| cmd.len()).max().unwrap_or(0).min(28) + 2;
         let items: Vec<ListItem> = matches
             .iter()
-            .take(8)
-            .map(|(cmd, help)| {
+            .enumerate()
+            .skip((chosen + 1).saturating_sub(fits))
+            .take(fits)
+            .map(|(index, (cmd, help))| {
+                let on = index == chosen;
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("{cmd:<11} "), Style::default().fg(p.accent)),
-                    Span::styled(help.to_string(), Style::default().fg(p.muted)),
+                    Span::styled(if on { "› " } else { "  " }, Style::default().fg(p.accent)),
+                    Span::styled(format!("{cmd:<name_width$}"), Style::default().fg(if on { p.accent } else { p.paper })),
+                    Span::styled(clean(help), Style::default().fg(p.muted)),
                 ]))
+                .style(Style::default().bg(if on { p.code } else { p.panel }))
             })
             .collect();
-        frame.render_widget(List::new(items).block(panel(" commands  Tab completes ", true, p)), geo.slash);
+        let title = format!(" Commands  {} of {}, Enter picks, Esc closes ", chosen + 1, matches.len());
+        frame.render_widget(Clear, geo.slash);
+        frame.render_widget(List::new(items).block(panel(&title, true, p)), geo.slash);
     }
 
-    if !app.todos.is_empty() {
+    if geo.todos.height > 0 {
         let items: Vec<ListItem> = app
             .todos
             .iter()
             .map(|todo| {
-                let (status, text) = todo.split_once(' ').unwrap_or(("pending", todo.as_str()));
-                let (mark, color) = match status {
-                    "completed" | "done" => ("✓ ", p.ok),
-                    "in_progress" | "doing" => ("◐ ", p.accent),
-                    _ => ("○ ", p.muted),
-                };
+                let (mark, color, text) = todo_parts(todo, p);
                 ListItem::new(Line::from(vec![
                     Span::styled(mark, Style::default().fg(color)),
                     Span::styled(text.to_string(), Style::default().fg(p.paper)),
                 ]))
             })
             .collect();
-        frame.render_widget(List::new(items).block(panel(" todos ", false, p)), geo.todos);
+        frame.render_widget(List::new(items).block(panel(" Plan ", false, p)), geo.todos);
     }
 
-    let inner = geo.composer.width.saturating_sub(2) as usize;
     if let Some(approval) = &app.pending_approval {
+        let inner = geo.composer.width.saturating_sub(2) as usize;
         let rows = text::approval_rows(&approval.tool, &approval.command, &approval.path, &approval.url, &approval.change, &approval.reason, inner);
         let fits = geo.composer.height.saturating_sub(2) as usize;
         let top = approval.scroll.get().min(rows.len().saturating_sub(fits));
@@ -1732,11 +2122,11 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             n => format!("({n} more waiting) "),
         };
         let title = if approval.busy {
-            format!(" approval  sending decision {more}")
+            format!(" Needs your OK  sending your answer {more}")
         } else if below > 0 {
-            format!(" approval  {below} more rows, Down to read, n deny {more}")
+            format!(" Needs your OK  {below} more rows, Down to read, n denies {more}")
         } else {
-            format!(" approval  y allow, n deny {more}")
+            format!(" Needs your OK  y allows, n denies {more}")
         };
         let lines: Vec<Line> = rows
             .into_iter()
@@ -1749,33 +2139,66 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             geo.composer,
         );
     } else {
-        let title = if app.running { " message  Esc stops " } else { " message  Enter sends, Ctrl+T theme " };
-        let shown_rows = geo.composer.height.saturating_sub(2) as usize;
+        // A filled box with a bar on its left. The bar is the state: accent when it takes text, grey while a turn runs.
+        let area = geo.composer;
+        let inner = area.width.saturating_sub(4) as usize;
+        let shown_rows = area.height.saturating_sub(3) as usize;
         let layout = text::input_layout(&app.input, app.cursor, inner);
         let top = text::view_top(layout.row, shown_rows);
-        let lines: Vec<Line> = if app.input.is_empty() {
-            vec![Line::from(Span::styled("Ask about this folder", Style::default().fg(p.muted)))]
+        let mut rows = vec![Line::default()];
+        if app.input.is_empty() {
+            let hint = if app.running { "Working. Esc stops it." } else { "Ask for a change, or type / for commands" };
+            rows.push(Line::from(Span::styled(text::take_width(hint, inner), Style::default().fg(p.muted))));
         } else {
-            layout
-                .rows
-                .iter()
-                .skip(top)
-                .take(shown_rows)
-                .map(|row| Line::from(Span::styled(row.clone(), Style::default().fg(p.paper))))
-                .collect()
-        };
-        frame.render_widget(Paragraph::new(lines).block(panel(title, true, p)), geo.composer);
+            rows.extend(layout.rows.iter().skip(top).take(shown_rows).map(|row| Line::from(Span::styled(row.clone(), Style::default().fg(p.paper)))));
+        }
+        while rows.len() < area.height.saturating_sub(1) as usize {
+            rows.push(Line::default());
+        }
+        let mut right = Vec::new();
+        if geo.side.width == 0 && !geo.home {
+            right.extend(app.ctx.map(|pct| gauge(pct, p)).unwrap_or_default());
+            right.push(Span::styled(format!("  ${:.4}", app.fx.cost()), Style::default().fg(p.muted)));
+        }
+        let left = vec![Span::styled(app.mode.clone(), Style::default().fg(p.accent).add_modifier(Modifier::BOLD)), Span::styled(format!("  {}", app.model), Style::default().fg(p.paper))];
+        if spans_width(&left) + spans_width(&right) + 2 > inner {
+            right.clear();
+        }
+        rows.push(split_row(left, right, inner));
+        let bar: Vec<Line> = (0..area.height).map(|_| Line::from(Span::styled("▌", Style::default().fg(if app.running { p.line } else { p.accent })))).collect();
+        frame.render_widget(Clear, area);
+        frame.render_widget(Block::default().style(Style::default().bg(p.panel)), area);
+        frame.render_widget(Paragraph::new(bar), Rect { width: area.width.min(1), ..area });
+        frame.render_widget(Paragraph::new(rows), Rect { x: area.x + 2.min(area.width), width: inner as u16, ..area });
         if app.picker.is_none() {
             let col = layout.col.min(inner.saturating_sub(1)) as u16;
             let row = (layout.row - top) as u16;
-            frame.set_cursor_position((geo.composer.x + 1 + col, geo.composer.y + 1 + row));
+            frame.set_cursor_position((area.x + 2 + col, area.y + 1 + row));
         }
     }
 
-    frame.render_widget(
-        Paragraph::new(Line::from(status_candidates(app, p, geo.status.width as usize))).style(Style::default().bg(p.ground)),
-        geo.status,
-    );
+    let width = geo.status.width as usize;
+    let hints: &[(&str, &str)] = if app.pending_approval.is_some() {
+        &[("y", "allow"), ("n", "deny")]
+    } else if app.running { &[("Esc", "stop"), ("Ctrl+O", "full output")] } else { &[("Ctrl+P", "commands"), ("Ctrl+O", "full output")] };
+    let mut right = Vec::new();
+    if geo.home {
+        right.push(Span::styled("infaix 0.1.0 ", Style::default().fg(p.muted)));
+    } else {
+        for (key, what) in hints {
+            right.push(Span::styled(key.to_string(), Style::default().fg(p.paper)));
+            right.push(Span::styled(format!(" {what}  "), Style::default().fg(p.muted)));
+        }
+    }
+    let left = if geo.home && app.status == "idle" {
+        vec![Span::styled(format!(" {}", text::truncate_left(&app.project, width.saturating_sub(16))), Style::default().fg(p.muted))]
+    } else {
+        status_spans(app, p)
+    };
+    if spans_width(&left) + spans_width(&right) > width {
+        right.clear();
+    }
+    frame.render_widget(Paragraph::new(split_row(left, right, width)).style(Style::default().bg(p.ground)), geo.status);
 
     // Toast stack, top right: newest on top, slides in, collapses as it leaves.
     let width = 46.min(area.width.saturating_sub(2));
@@ -1784,7 +2207,7 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         let enter = ease_out(app.fx.progress(toast.born, 200));
         let collapse = toast.closing.map(|at| app.fx.progress(at, COLLAPSE_MS)).unwrap_or(0.0);
         let height = (3.0 * (1.0 - collapse)).round() as u16;
-        if height == 0 || y + height > geo.composer.y {
+        if height == 0 || (y + height > geo.composer.y && !geo.home) {
             continue;
         }
         let slide = ((1.0 - enter) * width as f32 / 2.0) as u16;
@@ -1820,28 +2243,6 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             }
         }
     }
-}
-
-/// The status line as spans, with the session id dropped first and then the cost, so it fits `width`.
-fn status_candidates(app: &App, p: Palette, width: usize) -> Vec<Span<'static>> {
-    let id = format!("{} ", app.session_id);
-    let options = [(true, true), (true, false), (false, false)];
-    let mut chosen = None;
-    for (with_cost, with_id) in options {
-        let spans = status_spans(app, p, with_cost);
-        let right = if with_id { text::display_width(&id) } else { 0 };
-        if spans_width(&spans) + right <= width {
-            chosen = Some((spans, with_id));
-            break;
-        }
-    }
-    let (mut spans, with_id) = chosen.unwrap_or_else(|| (status_spans(app, p, false), false));
-    if with_id {
-        let pad = width.saturating_sub(spans_width(&spans) + text::display_width(&id));
-        spans.push(Span::raw(" ".repeat(pad)));
-        spans.push(Span::styled(id, Style::default().fg(p.muted)));
-    }
-    spans
 }
 
 #[cfg(test)]
@@ -1880,9 +2281,87 @@ mod tests {
             skills: Vec::new(),
             jobs,
             quit: false,
+            menu_idx: 0,
+            title: "A test".into(),
+            changed: Vec::new(),
+            calls: Vec::new(),
+            run_at: None,
+            opened: Instant::now(),
+            depth: Depth::Full,
             view_w: 80,
             view_h: 10,
         }
+    }
+
+    fn screen(app: &App, width: u16, height: u16) -> (Vec<String>, Buffer) {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let rows = buffer.content.chunks(width as usize).map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>()).collect();
+        (rows, buffer)
+    }
+
+    #[test]
+    fn every_window_size_draws_without_losing_the_message_box() {
+        for home in [true, false] {
+            for (width, height) in [(20, 8), (40, 12), (80, 24), (112, 30), (200, 60)] {
+                let mut app = test_app();
+                app.fx.reduced = true;
+                app.running = false;
+                app.lines = if home { vec![EMPTY_HINT.into()] } else { vec!["you  hi".into(), "ai   hello".into()] };
+                let (rows, _) = screen(&app, width, height);
+                let text = rows.join("\n");
+                assert!(text.contains("default"), "{width}x{height} home={home}\n{text}");
+                assert_eq!(home && height >= 24, text.contains('█'), "{width}x{height} home={home}\n{text}");
+                assert_eq!(!home && width >= SIDE_FROM, text.contains("Changed files"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_result_replaces_the_line_that_announced_the_call() {
+        let mut app = test_app();
+        for (id, path) in [("1", "a.ts"), ("2", "b.ts")] {
+            apply_event(&mut app, &json!({"type":"tool.requested","payload":{"id":id,"name":"read","arguments":{"path":path}}}));
+        }
+        apply_event(&mut app, &json!({"type":"tool.finished","payload":{"id":"2","name":"read","ok":true,"output":"two"}}));
+        apply_event(&mut app, &json!({"type":"tool.finished","payload":{"id":"1","name":"read","ok":false,"output":"gone"}}));
+        assert_eq!(app.lines, vec![format!("  fail  read  a.ts{OUTPUT_SEP}gone"), format!("  ok  read  b.ts{OUTPUT_SEP}two")]);
+    }
+
+    #[test]
+    fn colours_follow_the_terminal() {
+        let with = |pairs: &'static [(&'static str, &'static str)]| depth(move |name| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string()));
+        assert_eq!(with(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")]), Depth::Plain);
+        assert_eq!(with(&[("COLORTERM", "truecolor")]), Depth::Full);
+        if !cfg!(windows) {
+            assert_eq!(with(&[("TERM_PROGRAM", "Apple_Terminal")]), Depth::Table);
+        }
+        assert_eq!(table_color(255, 255, 255), Color::Indexed(231));
+        assert_eq!(table_color(8, 7, 12), Color::Indexed(232));
+        let mut app = test_app();
+        app.lines = vec!["you  hi".into()];
+        for depth in [Depth::Plain, Depth::Table] {
+            let (_, mut buffer) = screen(&app, 80, 24);
+            adapt(&mut buffer, depth, DARK);
+            assert!(buffer.content.iter().all(|cell| !matches!((cell.fg, cell.bg), (Color::Rgb(..), _) | (_, Color::Rgb(..)))));
+        }
+    }
+
+    #[test]
+    fn the_trace_reads_as_one_line_per_step() {
+        let lines = trace_lines(&json!({
+            "rows": [
+                { "kind": "model", "title": "m", "state": "ok", "ms": 2500, "inputTokens": 10, "outputTokens": 2, "costUsd": 0.01, "estimated": true },
+                { "kind": "tool", "title": "bash", "detail": "npm test", "state": "failed", "ms": 61000 }
+            ],
+            "dropped": 0,
+            "totals": { "tools": 1, "failed": 1, "approvals": 0, "modelCalls": 1, "modelMs": 2500, "toolMs": 61000, "costUsd": 0.01 }
+        }));
+        assert_eq!(lines[0], "trace  ok        2.5 s  m  about 10 in, 2 out, $0.0100");
+        assert_eq!(lines[1], "trace  fail  1 min 1 s  bash  npm test");
+        assert_eq!(lines[2], "trace  1 model calls (2.5 s), 1 tool calls (1 min 1 s), 1 failed, 0 approvals, $0.0100");
+        assert_eq!(trace_lines(&json!({ "rows": [] })).len(), 1);
     }
 
     #[test]

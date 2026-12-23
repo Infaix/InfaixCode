@@ -154,6 +154,9 @@ impl Shell {
     }
 
     pub(crate) fn cowork_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if !self.crew.loop_view {
+            return div().size_full().flex().flex_col().child(self.cowork_switch(t, cx)).child(div().flex_1().min_h_0().child(self.team_view(t, cx))).into_any_element();
+        }
         let mut missions = div().id("missions").flex().flex_col().gap(px(8.)).px(px(14.)).pb(px(10.)).max_h(px(320.)).overflow_y_scroll();
         if self.missions.is_empty() {
             missions = missions.child(div().text_size(px(12.)).text_color(t.muted).child(match self.engine {
@@ -164,7 +167,7 @@ impl Shell {
         for m in self.missions.iter().take(12) {
             missions = missions.child(self.mission_card(t, m, cx));
         }
-        div()
+        let view = div()
             .size_full()
             .flex()
             .child(
@@ -191,7 +194,7 @@ impl Shell {
                                     .gap(px(2.))
                                     .child(div().font_family(DISPLAY).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Mission loop"))
                                     .child(div().text_size(px(12.)).text_color(t.muted).child(
-                                        "It keeps working the goal, round after round, until the check passes. It runs in your folder, not in a sandbox. Approvals stay on.",
+                                        "It keeps working the goal, round after round, until the check passes.",
                                     )),
                             ),
                     )
@@ -222,7 +225,7 @@ impl Shell {
                     .child(div().px(px(14.)).pt(px(6.)).border_t_1().border_color(t.line).child(label(t, "Lead")))
                     .child(self.transcript(t, true, cx))
                     .children(self.approval_bar(t, cx)),
-            )
-            .into_any_element()
+            );
+        div().size_full().flex().flex_col().child(self.cowork_switch(t, cx)).child(div().flex_1().min_h_0().child(view)).into_any_element()
     }
 }

@@ -6,15 +6,16 @@ use widgets::{control, radio, step_button, toggle};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const SECTIONS: [(&str, &str, &str); 8] = [
+const SECTIONS: [(&str, &str, &str); 9] = [
     ("profile", "Profile", "How you appear in the app"),
     ("appearance", "Appearance", "Theme, motion and text size"),
     ("voice", "Voice input", "Offline dictation into the message box"),
     ("missions", "Cowork missions", "Defaults for the mission loop"),
     ("skills", "Skills", "Infaix skills pinned to your messages"),
+    ("tools", "Tools", "Let agents use a browser and other tool servers"),
     ("models", "Models", "The model new messages use"),
     ("spend", "Keys and spend", "Provider keys and today's usage"),
-    ("about", "About", "Version and where things live"),
+    ("about", "Updates and about", "Get the latest version, and where things live"),
 ];
 
 impl Shell {
@@ -112,7 +113,7 @@ impl Shell {
                     .child(self.setting_row(
                         t,
                         "Reduce motion",
-                        "Stops the wipe, carousel, odometer and other animations. Ctrl+M.",
+                        "Stops the wipe, carousel, odometer and other animations.",
                         toggle(t, "reduce-motion", "Reduce motion", self.reduced).on_click(cx.listener(|this, _, _, cx| {
                             this.reduced = !this.reduced;
                             this.prefs.reduced = this.reduced;
@@ -142,6 +143,9 @@ impl Shell {
                     ))
                     .into_any_element()
             }
+            "voice" if !voice::HERE => self
+                .setting_row(t, "Dictation", "Click the message box, then press the dictation key on your keyboard. You set it up in System Settings, under Keyboard.", div())
+                .into_any_element(),
             "voice" => {
                 let mut langs = div().flex().gap(px(4.));
                 for (code, name) in LANGS {
@@ -210,6 +214,7 @@ impl Shell {
                     ))
                     .into_any_element()
             }
+            "tools" => self.servers_setting(t, cx),
             "skills" => {
                 let names: HashMap<&str, &str> = self.skills.iter().flatten().map(|row| (row.id.as_str(), row.name.as_str())).collect();
                 let pinned = if self.pinned.is_empty() {
@@ -343,6 +348,7 @@ impl Shell {
             _ => div()
                 .flex()
                 .flex_col()
+                .child(self.update_setting(t, cx))
                 .child(self.setting_row(t, "InfaixCode desktop", &format!("Version {VERSION}. Built with GPUI on the local engine."), div().child(img(self.logo.clone()).w(px(12.)).h(px(30.)))))
                 .child(self.setting_row(t, "Engine", &if self.port == 0 { "Not connected".to_string() } else { format!("Running on 127.0.0.1:{}", self.port) }, div()))
                 .child(self.setting_row(t, "This folder", &self.project_root, div()))

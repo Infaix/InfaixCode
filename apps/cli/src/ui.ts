@@ -71,6 +71,13 @@ export function formatToolFinished(ok: boolean, name: unknown, output: unknown, 
   return body ? `  ${ok ? "ok" : "fail"}  ${label}  ${body}` : `  ${ok ? "ok" : "fail"}  ${label}`;
 }
 
+/** One waiting request, in full: what it would act on, why it asks, and what it would change. */
+export function formatApproval(request: Record<string, unknown>): string {
+  const target = request.command || request.path || request.url || request.query || "(the tool named no target)";
+  const change = request.change ? `\n${String(request.change).replace(/^/gm, "    ")}` : "";
+  return formatApprovalDetail(request.tool, target, request.reason) + change;
+}
+
 export function formatApprovalDetail(tool: unknown, target: unknown, reason: unknown): string {
   const bits = [String(tool ?? "tool"), String(target ?? "").trim(), String(reason ?? "").trim()].filter(Boolean);
   // Later lines are indented, so a line break in a command cannot pass for a line of ours.
@@ -313,10 +320,8 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
       case "approval.requested": {
         pending.set(String(payload.id), payload);
         const request = (payload.request ?? {}) as Record<string, unknown>;
-        const target = request.command || request.path || request.url || request.query || "(the tool named no target)";
         console.log(amber(`\n! approval needed: ${payload.id}`));
-        console.log(amber(`  ${formatApprovalDetail(request.tool, target, request.reason)}`));
-        if (request.change) console.log(dim(String(request.change).replace(/^/gm, "    ")));
+        console.log(amber(`  ${formatApproval(request)}`));
         console.log(amber(`  type: approve ${payload.id}  (or deny ${payload.id})`));
         break;
       }
@@ -472,7 +477,7 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
         if (approvals.length === 0) console.log(dim("no pending approvals"));
         for (const approval of approvals) {
           const request = (approval.request ?? {}) as Record<string, unknown>;
-          console.log(`${approval.id}  ${request.tool ?? "tool"} ${request.command || request.path || request.url || request.query || ""}`);
+          console.log(`${approval.id}  ${formatApproval(request)}`);
         }
         return true;
       }

@@ -522,15 +522,17 @@ impl Shell {
                                     cx.notify();
                                 })),
                             )
-                            .child(
-                                ghost(t, "mic", if listening { "Stop voice" } else { "Voice" })
-                                    .when(listening, |el| el.border_color(t.danger).text_color(t.danger))
-                                    .tooltip(tip(t, "Dictate offline with Windows speech recognition. Ctrl+Space"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_voice();
-                                        cx.notify();
-                                    })),
-                            )
+                            .when(voice::HERE, |el| {
+                                el.child(
+                                    ghost(t, "mic", if listening { "Stop voice" } else { "Voice" })
+                                        .when(listening, |el| el.border_color(t.danger).text_color(t.danger))
+                                        .tooltip(tip(t, "Dictate offline with Windows speech recognition. Ctrl+Space"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_voice();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(div().flex_1())
                             .when(self.tab == Tab::Chat, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child("Shift+Enter for a new line")))
                             .child(if busy {

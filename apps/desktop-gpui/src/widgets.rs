@@ -7,7 +7,42 @@ use gpui::{
     prelude::*, px,
 };
 
-pub const MONO: &str = "Consolas";
+pub const MONO: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else if cfg!(windows) {
+    "Consolas"
+} else {
+    "DejaVu Sans Mono"
+};
+/// "mod-s" is Ctrl+S, or Cmd+S on a Mac.
+pub fn bind<A: gpui::Action>(keys: &str, action: A, context: Option<&'static str>) -> gpui::KeyBinding {
+    // GPUI keeps the text for good. There is one per shortcut, made once at start.
+    gpui::KeyBinding::new(modded(keys).leak(), action, context)
+}
+
+pub fn modded(keys: &str) -> String {
+    keys.replace("mod-", if cfg!(target_os = "macos") { "cmd-" } else { "ctrl-" })
+}
+
+/// Shortcut names as this system writes them: "Ctrl+K" reads "Cmd+K" on a Mac. Space and Tab keep Ctrl there too,
+/// because the Mac uses Cmd with them itself.
+pub fn shortcut(text: &str) -> String {
+    shortcut_for(text, cfg!(target_os = "macos"))
+}
+
+fn shortcut_for(text: &str, mac: bool) -> String {
+    if !mac {
+        return text.to_string();
+    }
+    let mut out = text.replace("Alt+Left", "Cmd+Option+Left").replace("Ctrl+", "Cmd+").replace("Alt+", "Option+");
+    for key in ["Space", "Tab", "Shift+Tab"] {
+        out = out.replace(&format!("Cmd+{key}"), &format!("Ctrl+{key}"));
+    }
+    out
+}
+
+/// The name of the key shortcuts start with on this system.
+pub const MOD: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
 pub const DISPLAY: &str = "Space Grotesk";
 pub const UI: &str = "Inter";
 
@@ -234,7 +269,20 @@ impl Render for Tip {
 
 /// Tooltip builder for `.tooltip(...)`: one line saying what a control does and its shortcut.
 pub fn tip(t: &Theme, text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let text = text.into();
+    let text: SharedString = shortcut(&text.into()).into();
     let t = *t;
     move |_, cx| cx.new(|_| Tip { text: text.clone(), t }).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shortcut_for;
+
+    #[test]
+    fn shortcuts_use_the_words_of_each_system() {
+        for (text, mac) in [("Find it. Ctrl+Shift+M", "Find it. Cmd+Shift+M"), ("Ctrl+Space", "Ctrl+Space"), ("Alt+Left", "Cmd+Option+Left"), ("Ctrl+Alt+B", "Cmd+Option+B")] {
+            assert_eq!(shortcut_for(text, true), mac);
+            assert_eq!(shortcut_for(text, false), text);
+        }
+    }
 }

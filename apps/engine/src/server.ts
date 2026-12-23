@@ -25,10 +25,13 @@ import {
 import type { Db } from "#store";
 import { redactSecrets } from "#security";
 import { dataPath, ensureKeysFolder, keysFilePath, keysFolder, openPath, pickFolder } from "#platform";
-import { listProjectFiles, mentionProjectFiles, readProjectFile, requireProjectDir } from "./files.ts";
+import { listProjectFiles, mentionProjectFiles, openProjectFile, readProjectFile, requireProjectDir, saveProjectFile } from "./files.ts";
+import { sessionTrace } from "./trace.ts";
 import { abortRun as abortSessionRun, decideToolApproval, getRun, startRun, type RunOutcome, type SupervisorDeps } from "./supervisor.ts";
 import { assertModeAllowed, checkpointForTurn, engineHook, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
 import { listSkills, pinnedSkillText, skillBody } from "./skills.ts";
+import { McpHub } from "./mcp.ts";
+import { Team } from "./team.ts";
 import { MissionRunner } from "./missions.ts";
 import { IdempotencyKeys } from "./idempotency.ts";
 
@@ -44,6 +47,43 @@ const STATIC_FILES: Record<string, { file: string; type: string }> = {
   "/fonts/SpaceGrotesk.ttf": { file: "fonts/SpaceGrotesk.ttf", type: "font/ttf" },
 };
 
+const hubs = new WeakMap<EngineState, McpHub>();
+export function mcpFor(state: EngineState): McpHub {
+  let hub = hubs.get(state);
+  if (!hub) hubs.set(state, (hub = new McpHub(state.broadcast)));
+  return hub;
+}
+
+const teams = new WeakMap<EngineState, Team>();
+export function teamFor(state: EngineState): Team {
+  let team = teams.get(state);
+  if (!team) {
+    team = new Team({
+      startTurn: (sessionId, input, onSettled) => startTurn(state, sessionId, { ...input, onSettled }),
+      openSession: (root, title) => openSession(state, root, title).id,
+      sessionExists: (id) => Boolean(getSession(state.db, id)),
+      abort: (sessionId) => void abortSessionRun(depsFor(state), sessionId),
+      trusted: isTrusted,
+      requireRoot: requireProjectDir,
+      broadcast: state.broadcast,
+    });
+    teams.set(state, team);
+  }
+  return team;
+}
+
+/** A new session in the project at `rootPath`, which is registered when it is new. */
+function openSession(state: EngineState, rootPath: string, title: string, profile?: string) {
+  let project = findProjectByRoot(state.db, rootPath);
+  if (!project) {
+    const real = requireProjectDir(rootPath);
+    project = findProjectByRoot(state.db, real) ?? createProject(state.db, { name: path.basename(real) || real, rootPath: real });
+  }
+  const session = createSession(state.db, { projectId: project.id, title, profile });
+  state.broadcast(createEvent("session.created", session, { sessionId: session.id, projectId: project.id }));
+  return session;
+}
+
 export interface EngineState {
   db: Db;
   token: string;
@@ -54,6 +94,7 @@ export interface EngineState {
   gateAdminToken: string;
   listeners: Set<(event: InfaixEvent) => void>;
   broadcast: (event: InfaixEvent) => void;
+  shutdown?: () => void;
 }
 
 function safeEqual(left: string, right: string): boolean {
@@ -211,6 +252,7 @@ function depsFor(state: EngineState): SupervisorDeps {
         message: "InfaixCode needs your approval",
         approval,
       }).catch(() => undefined),
+    callTool: (server, tool, args) => mcpFor(state).call(server, tool, args),
     runTask: subagentRunner(() => depsFor(state), state.db, (...route) => createRoute(state, ...route)),
   };
 }
@@ -308,6 +350,7 @@ async function prepareAndStartTurn(
     void engineHook(state.broadcast, "Stop", prepared.hooks, sessionId, projectRoot).catch(() => undefined);
     input.onSettled?.(result);
   };
+  const servers = allowedTools || mode === "plan" ? { tools: [], allow: [] } : await mcpFor(state).tools();
   await startWithRoute(state, sessionId, model, (routeToken) => ({
     type: "run",
     sessionId,
@@ -321,7 +364,8 @@ async function prepareAndStartTurn(
     gateUrl: state.gateUrl,
     routeToken,
     instructions: [prepared.instructions, ...extraContext].filter(Boolean).join("\n\n"),
-    policy: prepared.policy,
+    policy: { ...prepared.policy, allow: [...(prepared.policy.allow ?? []), ...servers.allow] },
+    mcpTools: servers.tools,
     hooks: prepared.hooks,
     checkpoint: checkpointForTurn(state.db, sessionId, userEvent.id),
     subagents: prepared.subagents,
@@ -348,6 +392,50 @@ async function startWithRoute(
     if (!started) await depsFor(state).revokeRoute(routeToken).catch(() => undefined);
   }
   if (!started) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+}
+
+async function handleTeamRoute(req: IncomingMessage, res: ServerResponse, pathname: string, team: Team, mcp: McpHub): Promise<boolean> {
+  const [, , area, rawId, action] = pathname.split("/");
+  const id = rawId === undefined ? undefined : decodeURIComponent(rawId);
+  const route = `${req.method} ${area}${id === undefined ? "" : "/:id"}${action ? `/${action}` : ""}`;
+  const send = (status: number, value: unknown) => (sendJson(res, status, value), true);
+  switch (route) {
+    case "GET team":
+      return send(200, team.view());
+    case "POST teammates":
+      return send(201, team.saveTeammate(undefined, await readBody(req)));
+    case "PUT teammates/:id":
+      return send(200, team.saveTeammate(id!, await readBody(req)));
+    case "DELETE teammates/:id":
+      team.removeTeammate(id!);
+      return send(200, { ok: true });
+    case "POST teammates/:id/ask":
+      return send(202, await team.ask(id!, await readBody(req)));
+    case "POST flows":
+      return send(201, team.saveFlow(undefined, await readBody(req)));
+    case "PUT flows/:id":
+      return send(200, team.saveFlow(id!, await readBody(req)));
+    case "DELETE flows/:id":
+      team.removeFlow(id!);
+      return send(200, { ok: true });
+    case "POST flows/:id/run":
+      return send(201, team.run(id!, (await readBody(req)).input));
+    case "POST flow-runs/:id/stop":
+      return send(200, team.stop(id!));
+    case "POST flow-runs/:id/answer":
+      return send(200, team.answer(id!, await readBody(req)));
+    case "POST flow-runs/:id/retry":
+      return send(200, team.retry(id!));
+    case "GET mcp":
+      return send(200, { servers: mcp.list() });
+    case "PUT mcp/:id":
+      return send(200, mcp.save(id!, await readBody(req)));
+    case "DELETE mcp/:id":
+      mcp.remove(id!);
+      return send(200, { ok: true });
+    default:
+      return false;
+  }
 }
 
 export function createHandler(state: EngineState) {
@@ -383,6 +471,13 @@ export function createHandler(state: EngineState) {
           gate: (await gateUp(state)) ? "up" : "down",
           home: dataPath(),
         });
+        return;
+      }
+
+      // For the updater: stops cleanly, so missions resume with the next start.
+      if (pathname === "/v1/shutdown" && req.method === "POST") {
+        res.on("finish", () => setImmediate(() => state.shutdown?.()));
+        sendJson(res, 200, { ok: true });
         return;
       }
 
@@ -451,7 +546,12 @@ export function createHandler(state: EngineState) {
       if (pathname === "/v1/file" && req.method === "GET") {
         const root = url.searchParams.get("root") ?? "";
         const relative = url.searchParams.get("path") ?? "";
-        sendJson(res, 200, readProjectFile(root, relative));
+        sendJson(res, 200, url.searchParams.get("edit") === "1" ? openProjectFile(root, relative) : readProjectFile(root, relative));
+        return;
+      }
+      if (pathname === "/v1/file" && req.method === "PUT") {
+        const body = await readBody(req);
+        sendJson(res, 200, saveProjectFile(String(body.root ?? ""), body.path, body.text, body.version));
         return;
       }
       if (pathname === "/v1/mentions" && req.method === "GET") {
@@ -569,7 +669,7 @@ export function createHandler(state: EngineState) {
       };
       if (await handleHarnessRoute(harnessCtx, req, res, url)) return;
 
-      const sessionMatch = /^\/v1\/sessions\/([^/]+)(?:\/(messages|abort|transcript))?$/.exec(pathname);
+      const sessionMatch = /^\/v1\/sessions\/([^/]+)(?:\/(messages|abort|transcript|trace))?$/.exec(pathname);
       if (sessionMatch) {
         const sessionId = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2] ?? "";
@@ -584,6 +684,10 @@ export function createHandler(state: EngineState) {
           const cursor = url.searchParams.get("cursor") ?? undefined;
           const events = listEvents(state.db, { sessionId, since: cursor, limit: 2000 });
           sendJson(res, 200, { session, events });
+          return;
+        }
+        if (action === "trace" && req.method === "GET") {
+          sendJson(res, 200, sessionTrace(state.db, sessionId, getRun(sessionId) !== undefined));
           return;
         }
         if (action === "abort" && req.method === "POST") {
@@ -652,6 +756,8 @@ export function createHandler(state: EngineState) {
           return;
         }
       }
+
+      if (await handleTeamRoute(req, res, pathname, teamFor(state), mcpFor(state))) return;
 
       if (pathname === "/v1/approvals" && req.method === "GET") {
         const status = url.searchParams.get("status") as "pending" | "approved" | "denied" | "expired" | null;

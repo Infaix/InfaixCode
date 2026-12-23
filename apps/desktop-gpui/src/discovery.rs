@@ -72,7 +72,18 @@ pub fn health_ok(port: u16) -> bool {
     buf.starts_with("HTTP/1.1 200") || buf.starts_with("HTTP/1.0 200")
 }
 
-fn find_repo_root() -> Option<PathBuf> {
+/// Node by its name, or where Mac and Linux installers put it: an app opened from the Dock has no shell PATH.
+pub fn node() -> PathBuf {
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    let on_path = env::var_os("PATH").is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(name).is_file()));
+    let places = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
+    match places.iter().map(PathBuf::from).find(|path| !on_path && path.is_file()) {
+        Some(found) => found,
+        None => PathBuf::from("node"),
+    }
+}
+
+pub fn find_repo_root() -> Option<PathBuf> {
     let mut starts = Vec::new();
     if let Ok(exe) = env::current_exe() {
         starts.push(exe);
@@ -109,7 +120,7 @@ fn engine_command(repo_root: &Path, breakaway: bool) -> Result<Command, String> 
     let stderr = stdout
         .try_clone()
         .map_err(|err| format!("could not clone engine log: {err}"))?;
-    let mut command = Command::new("node");
+    let mut command = Command::new(node());
     command
         .arg("apps/engine/src/main.ts")
         .current_dir(repo_root)

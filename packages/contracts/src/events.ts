@@ -20,9 +20,12 @@ export interface EventContext {
   projectId?: string;
 }
 
+/** These repeat a whole state that has its own file, so storing each one would only grow the database. */
+const STATE_EVENTS = new Set(["flow.updated", "team.updated", "mcp.updated"]);
+
 /** Deltas and tool output are live-only (Doc 03 §3.2). */
 export function isLiveOnly(type: string): boolean {
-  return type.endsWith(".delta") || type === "tool.output" || type === "context.usage";
+  return type.endsWith(".delta") || type === "tool.output" || type === "context.usage" || STATE_EVENTS.has(type);
 }
 
 export function createEvent<P>(type: string, payload: P, ctx: EventContext = {}): InfaixEvent<P> {

@@ -35,8 +35,11 @@ export function changePreview(tool: string, args: Record<string, unknown>, prope
     body = args.edits.map((edit: Record<string, unknown> | null) => swap(edit?.old_string, edit?.new_string, edit?.replace_all)).join("\n\n");
     covered = ["edits"];
   }
-  const options = Object.keys(properties)
-    .filter((key) => !TARGETS.has(key) && !covered.includes(key) && args[key] !== undefined)
+  // A tool server gets everything the model wrote, declared or not, so everything is shown.
+  const outside = tool.startsWith("mcp__");
+  const hasField = (key: string) => TARGETS.has(key) && (!outside || (Object.hasOwn(properties, key) && typeof args[key] === "string"));
+  const options = Object.keys(outside ? args : properties)
+    .filter((key) => !hasField(key) && !covered.includes(key) && args[key] !== undefined)
     .map((key) => `${key}: ${typeof args[key] === "string" ? args[key] : JSON.stringify(args[key])}`);
   const all = [...options, ...(body ? [body] : [])].join("\n");
   if (all.length <= MAX_CHANGE) return all;

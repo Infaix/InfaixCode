@@ -84,8 +84,76 @@ fn run_command_inner(client: &Client, command: &str, args: &[String]) -> Result<
             }
             Ok(())
         }
+        "mcp" => mcp(client, args),
+        "flows" => flows(client, args),
+        "trace" => {
+            let id = args.first().ok_or("usage: infaix trace <session id>. See infaix sessions")?;
+            for line in crate::tui::trace_lines(&client.get(&format!("/v1/sessions/{}/trace", encode(id)))?) {
+                println!("{}", line.strip_prefix("trace  ").unwrap_or(&line));
+            }
+            Ok(())
+        }
         other => Err(format!("unknown command: {other}")),
     }
+}
+
+fn mcp(client: &Client, args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: infaix mcp [on <name>|off <name>|add <name> <command> [args]|rm <name>]";
+    let name = || args.get(1).ok_or(USAGE);
+    let path = |name: &str| format!("/v1/mcp/{}", encode(name));
+    match args.first().map(String::as_str).unwrap_or("ls") {
+        "ls" => {
+            let list = client.get("/v1/mcp")?;
+            for row in list["servers"].as_array().into_iter().flatten() {
+                let text = |key: &str| row[key].as_str().unwrap_or("");
+                let tools = row["tools"].as_array().map_or(0, Vec::len);
+                println!("{:<14} {:<10} {tools} tools  {}", text("name"), text("state"), if text("error").is_empty() { text("preset") } else { text("error") });
+            }
+        }
+        state @ ("on" | "off") => {
+            let name = name()?;
+            let known = client.get("/v1/mcp")?;
+            if !known["servers"].as_array().is_some_and(|rows| rows.iter().any(|row| row["name"].as_str() == Some(name))) {
+                return Err(format!("no tool server called {name}: see infaix mcp"));
+            }
+            client.put(&path(name), json!({ "enabled": state == "on" }))?;
+            println!("{name} is {state}{}", if state == "on" { ". Agents ask before they use it" } else { "" });
+        }
+        "add" => {
+            let command = args.get(2).ok_or(USAGE)?;
+            client.put(&path(name()?), json!({ "command": command, "args": args[3..], "enabled": true }))?;
+            println!("added {}. Agents ask before they use it", name()?);
+        }
+        "rm" => {
+            client.delete(&path(name()?))?;
+            println!("removed {}", name()?);
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+fn flows(client: &Client, args: &[String]) -> Result<(), String> {
+    let team = client.get("/v1/team")?;
+    let flows = team["flows"].as_array().cloned().unwrap_or_default();
+    match args.first().map(String::as_str).unwrap_or("ls") {
+        "ls" if flows.is_empty() => println!("No flows yet. Make one in the desktop app, under Cowork"),
+        "ls" => {
+            for flow in &flows {
+                let last = team["runs"].as_array().into_iter().flatten().find(|run| run["flowId"] == flow["id"]);
+                let status = last.and_then(|run| run["status"].as_str()).unwrap_or("not run yet");
+                println!("{:<28} {} steps  {status}", flow["name"].as_str().unwrap_or(""), flow["steps"].as_array().map_or(0, Vec::len));
+            }
+        }
+        "run" => {
+            let name = args.get(1).ok_or("usage: infaix flows run <name> [task]")?;
+            let flow = flows.iter().find(|flow| flow["name"].as_str().is_some_and(|own| own.eq_ignore_ascii_case(name))).ok_or_else(|| format!("no flow called {name}: see infaix flows"))?;
+            client.post(&format!("/v1/flows/{}/run", encode(flow["id"].as_str().unwrap_or(""))), json!({ "input": args[2..].join(" ") }))?;
+            println!("started. It waits in the desktop app, under Cowork, when it needs you");
+        }
+        _ => return Err("usage: infaix flows [run <name> [task]]".into()),
+    }
+    Ok(())
 }
 
 fn providers(client: &Client, args: &[String]) -> Result<(), String> {

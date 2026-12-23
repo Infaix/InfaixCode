@@ -1,0 +1,36 @@
+# Builds and tests InfaixCode on Windows and on a Mac.
+# It only runs when you start it (Actions, Build, Run workflow): Mac minutes cost extra on private repositories.
+name: Build
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      # Tests must never find or change a real InfaixCode home.
+      INFAIX_HOME: ${{ github.workspace }}/.ci-home
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Build the command line app
+        run: cargo build --locked --manifest-path apps/cli-rs/Cargo.toml
+      - name: Test the engine and command line app
+        run: npm test
+      - name: Test the command line app itself
+        run: cargo test --locked --manifest-path apps/cli-rs/Cargo.toml
+      - name: Test the desktop app
+        run: cargo test --release --locked --manifest-path apps/desktop-gpui/Cargo.toml
+      - name: Build the desktop app
+        run: cargo build --release --locked --manifest-path apps/desktop-gpui/Cargo.toml

@@ -1,5 +1,6 @@
 mod acp;
 mod args;
+mod banner;
 mod commands;
 mod discovery;
 mod headless;
@@ -7,6 +8,7 @@ mod http;
 mod sse;
 mod text;
 mod tui;
+mod update;
 
 use acp::run_acp;
 
@@ -48,6 +50,11 @@ fn main() {
     if parsed.headless && parsed.prompt.as_deref().unwrap_or("").trim().is_empty() {
         eprintln!("infaix: headless mode needs a prompt");
         std::process::exit(2);
+    }
+
+    // Needs no engine: it stops the one that runs.
+    if parsed.command.as_deref() == Some("update") {
+        std::process::exit(update::run_update(&parsed.command_args));
     }
 
     let discovery = match ensure_engine() {

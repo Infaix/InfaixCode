@@ -66,6 +66,7 @@ impl Shell {
         self.sheet_closing = false;
         self.sheet_grab = None;
         self.aim_wait = None;
+        self.close_back();
     }
 
     pub(crate) fn sheet_opened(&mut self) {
@@ -225,9 +226,11 @@ impl Shell {
         }
         if tab == Tab::Cowork && matches!(self.engine, Engine::Ready) {
             self.send_cmd(Cmd::Missions);
+            self.load_team();
         }
         if tab == Tab::Settings && matches!(self.engine, Engine::Ready) {
             self.send_cmd(Cmd::EngineSettings { ecc: None });
+            self.reload("tools");
         }
     }
 

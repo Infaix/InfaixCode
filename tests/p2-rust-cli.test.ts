@@ -129,6 +129,23 @@ describe("rust cli", { timeout: 180_000 }, () => {
     assert.match(commands.stdout, /\/help/);
   });
 
+  it("headless refuses what needs approval, even with accept-edits, and still edits files", () => {
+    const run = (tool: string, args: Record<string, unknown>) => {
+      const out = spawnSync(
+        BIN,
+        ["-p", `tool ${tool} ${JSON.stringify(args)}`, "--permission-mode", "accept-edits", "--output-format", "json", "--model", "echo/echo", "--project", repo],
+        { env: { ...process.env, INFAIX_HOME: home }, encoding: "utf8", timeout: 60_000 },
+      );
+      assert.ok(out.stdout.trim(), out.stderr);
+    };
+    run("write", { path: "plain.txt", content: "ok" });
+    assert.equal(fs.readFileSync(path.join(repo, "plain.txt"), "utf8"), "ok");
+    run("bash", { command: "echo ran > ran.txt" });
+    assert.equal(fs.existsSync(path.join(repo, "ran.txt")), false, "a shell command ran without anyone approving it");
+    run("write", { path: ".infaix/settings.json", content: "{}" });
+    assert.equal(fs.existsSync(path.join(repo, ".infaix", "settings.json")), false, "the agent changed its own permissions");
+  });
+
   it("speaks ACP over stdio for an echo turn", async () => {
     const child = spawn(BIN, ["acp"], {
       env: { ...process.env, INFAIX_HOME: home },

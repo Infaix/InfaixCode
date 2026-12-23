@@ -1,11 +1,14 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ApiError, ErrorCodes } from "#contracts";
-import { keysFolder, toPosix } from "#platform";
+import { keysFolder, toPosix, writeFileAtomic } from "#platform";
 import { resolveWithin } from "#security";
 
 const SKIP_DIRS = new Set([".git", "node_modules"]);
 const MAX_READ = 200_000;
+/** What the editor opens and saves. */
+const MAX_EDIT = 2_000_000;
 const MAX_LIST = 400;
 const MAX_MENTIONS = 20;
 
@@ -22,7 +25,7 @@ function requireRoot(root: string): string {
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
     throw new ApiError(ErrorCodes.BAD_REQUEST, `folder not found: ${root}`);
   }
-  const real = fs.realpathSync(root);
+  const real = fs.realpathSync.native(root);
   assertNotKeysFolder(real);
   return real;
 }
@@ -30,8 +33,9 @@ function requireRoot(root: string): string {
 function assertNotKeysFolder(target: string): void {
   const folder = keysFolder();
   if (!fs.existsSync(folder)) return;
-  const keys = fs.realpathSync(folder);
-  const relative = path.relative(keys, target);
+  // The native call also expands short Windows names such as CEWET~1.
+  const keys = fs.realpathSync.native(folder);
+  const relative = path.relative(keys, fs.existsSync(target) ? fs.realpathSync.native(target) : target);
   const inside = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
   if (inside) {
     throw new ApiError(ErrorCodes.BAD_REQUEST, "the keys folder is not a project workspace");
@@ -45,6 +49,7 @@ export function requireProjectDir(root: string): string {
 export function listProjectFiles(root: string, relative = ""): { root: string; path: string; entries: FileEntry[] } {
   const realRoot = requireRoot(root);
   const target = resolveWithin(realRoot, relative || ".");
+  assertNotKeysFolder(target);
   if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
     throw new ApiError(ErrorCodes.BAD_REQUEST, "path is not a folder");
   }
@@ -74,6 +79,7 @@ export function readProjectFile(root: string, relative: string): { root: string;
   if (!relative) throw new ApiError(ErrorCodes.BAD_REQUEST, "path is required");
   const realRoot = requireRoot(root);
   const target = resolveWithin(realRoot, relative);
+  assertNotKeysFolder(target);
   if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
     throw new ApiError(ErrorCodes.BAD_REQUEST, "path is not a file");
   }
@@ -93,6 +99,58 @@ export function readProjectFile(root: string, relative: string): { root: string;
   } finally {
     fs.closeSync(fd);
   }
+}
+
+export interface EditableFile {
+  path: string;
+  text: string;
+  /** Identifies the bytes on disk. A save must name the version it started from. */
+  version: string;
+  /** Why the editor must not save this file. */
+  readOnly?: string;
+}
+
+const versionOf = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+
+/** The whole file for the editor, or a clear reason why it can only be looked at. */
+export function openProjectFile(root: string, relative: string): EditableFile {
+  const preview = readProjectFile(root, relative);
+  const target = path.join(preview.root, preview.path);
+  if (fs.statSync(target).size > MAX_EDIT) {
+    return { path: preview.path, text: preview.text, version: "", readOnly: "This file is over 2 MB, so only its start is shown." };
+  }
+  const data = fs.readFileSync(target);
+  if (data.includes(0)) throw new ApiError(ErrorCodes.BAD_REQUEST, "binary files are not previewed");
+  const text = data.toString("utf8");
+  // Saving text that did not decode cleanly would damage it.
+  const readOnly = Buffer.from(text, "utf8").equals(data) ? undefined : "This file is not UTF-8 text, so it cannot be saved here.";
+  return { path: preview.path, text, version: versionOf(data), readOnly };
+}
+
+/**
+ * Saves what you typed. `version` is the one the file was opened with, or null for a new file. A file that changed in
+ * the meantime is refused with 409, so nobody's edit is lost without being asked.
+ */
+export function saveProjectFile(root: string, relative: unknown, text: unknown, version: unknown): { path: string; version: string } {
+  if (typeof relative !== "string" || !relative.trim()) throw new ApiError(ErrorCodes.BAD_REQUEST, "path is required");
+  if (typeof text !== "string") throw new ApiError(ErrorCodes.BAD_REQUEST, "text is required");
+  if (version !== null && typeof version !== "string") throw new ApiError(ErrorCodes.BAD_REQUEST, "version is required");
+  const data = Buffer.from(text, "utf8");
+  if (data.length > MAX_EDIT) throw new ApiError(ErrorCodes.BAD_REQUEST, "files over 2 MB cannot be saved here");
+  const realRoot = requireRoot(root);
+  const target = resolveWithin(realRoot, relative);
+  assertNotKeysFolder(target);
+  const stat = fs.existsSync(target) ? fs.statSync(target) : undefined;
+  if (stat && !stat.isFile()) throw new ApiError(ErrorCodes.BAD_REQUEST, "path is not a file");
+  if (version === null) {
+    if (stat) throw new ApiError(ErrorCodes.CONFLICT, "a file with that name already exists", 409);
+  } else if (!stat) {
+    throw new ApiError(ErrorCodes.CONFLICT, "the file was deleted or moved since you opened it", 409);
+  } else if (versionOf(fs.readFileSync(target)) !== version) {
+    throw new ApiError(ErrorCodes.CONFLICT, "the file changed on disk since you opened it", 409);
+  }
+  writeFileAtomic(target, text, { mode: stat ? stat.mode & 0o777 : 0o644 });
+  return { path: toPosix(path.relative(realRoot, target)), version: versionOf(data) };
 }
 
 export function mentionProjectFiles(root: string, query: string, limit = MAX_MENTIONS): string[] {

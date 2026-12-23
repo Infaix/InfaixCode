@@ -123,6 +123,18 @@ async function start(req: RunRequest): Promise<void> {
     });
   }
 
+  for (const tool of req.mcpTools ?? []) {
+    extraTools.push({
+      spec: { type: "function", function: { name: tool.name, description: tool.description, parameters: tool.schema } },
+      run: (args) =>
+        new Promise((resolve) => {
+          const id = ulid();
+          pendingTasks.set(id, resolve);
+          send({ type: "mcp.request", id, name: tool.name, arguments: args });
+        }),
+    });
+  }
+
   const options: AgentRunOptions = {
     projectRoot: req.projectRoot,
     sessionId: req.sessionId,

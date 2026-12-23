@@ -40,6 +40,11 @@ pub struct Theme {
     pub ok: Rgba,
     pub danger: Rgba,
     pub code: Rgba,
+    // Syntax colours that no other token covers. Each reaches 4.5:1 on `code`.
+    pub syn_number: Rgba,
+    pub syn_function: Rgba,
+    pub syn_type: Rgba,
+    pub syn_property: Rgba,
     /// Logo tile. The official mark sits on near-black and is never recolored.
     pub logo_tile: Rgba,
 }
@@ -61,6 +66,10 @@ pub fn theme(skin: Skin) -> Theme {
             ok: rgb(0x7ee2b0),      // --success
             danger: rgb(0xe09999),  // --error
             code: rgb(0x0b0a10),
+            syn_number: rgb(0xe3b56b),
+            syn_function: rgb(0x8fb4ff),
+            syn_type: rgb(0xdca8f0),
+            syn_property: rgb(0x9cc4cf),
             logo_tile: rgb(0x080707),
         },
         // Light counterpart for the wipe: same purple family on a pale violet ground.
@@ -78,6 +87,10 @@ pub fn theme(skin: Skin) -> Theme {
             ok: rgb(0x1b7a45),
             danger: rgb(0xb42318),
             code: rgb(0xfbfaff),
+            syn_number: rgb(0x8a5300),
+            syn_function: rgb(0x2257c4),
+            syn_type: rgb(0x9a3aa8),
+            syn_property: rgb(0x2b6675),
             logo_tile: rgb(0x080707),
         },
     }
@@ -86,4 +99,35 @@ pub fn theme(skin: Skin) -> Theme {
 /// Same hue, scaled alpha. Used for fades instead of whole-element opacity.
 pub fn alpha(color: Rgba, factor: f32) -> Rgba {
     Rgba { a: color.a * factor.clamp(0.0, 1.0), ..color }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Skin, theme};
+    use gpui::Rgba;
+
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
+        let light = |c: Rgba| {
+            let part = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b)
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_is_readable_in_both_themes() {
+        for skin in [Skin::Hermes, Skin::Sky] {
+            let t = theme(skin);
+            for (name, front) in [
+                ("text", t.text), ("muted", t.muted), ("accent", t.accent), ("ok", t.ok), ("danger", t.danger),
+                ("number", t.syn_number), ("function", t.syn_function), ("type", t.syn_type), ("property", t.syn_property),
+            ] {
+                for (ground, back) in [("code", t.code), ("bg", t.bg), ("bg_soft", t.bg_soft), ("panel", t.panel)] {
+                    assert!(contrast(front, back) >= 4.5, "{name} on {ground} in {skin:?}: {:.2}", contrast(front, back));
+                }
+            }
+            assert!(contrast(t.on_fill, t.fill) >= 4.5, "button in {skin:?}: {:.2}", contrast(t.on_fill, t.fill));
+        }
+    }
 }

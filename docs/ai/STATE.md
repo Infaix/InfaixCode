@@ -1,6 +1,6 @@
 # STATE — read first, update last
 
-Last updated: 2026-12-21 · by: Grok (web IDE, token tracker, themes)
+Last updated: 2026-12-23 · by: Claude (editor, team flows, tool servers, updater, CLI)
 
 ## Snapshot
 
@@ -40,6 +40,18 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
+### 2026-12-23 — editor, team flows, tool servers, updater, CLI redesign, Activity (Claude)
+- Desktop Dev tab: real editor (`buffer.rs`, `editor.rs`, `syntax.rs`, `workspace.rs`), agent bar with a tab per agent, terminal emulator (`term.rs`), Activity pane (`activity.rs`) with go back to a message. `PUT /v1/file` refuses with 409 when the file changed on disk.
+- Cowork: team flows (`team.ts`, `flow_view.rs`) next to the goal loop. A command that was running when the engine stopped is not run again by itself.
+- Tool servers: `mcp.ts`, Playwright preset pinned at 0.0.88. Approvals show every argument sent to a server.
+- `GET /v1/sessions/:id/trace` (`trace.ts`) is derived from stored events; used by the desktop, `/trace` and `infaix trace`.
+- Updater: `apps/updater`, button in the desktop app, `infaix update`. `POST /v1/shutdown`.
+- CLI: start screen with the wordmark, side panel, command menu, 256 colour and NO_COLOR support, `infaix mcp|flows|trace|update`. Rust headless refuses every approval.
+- Mac: `font-kit` and `runtime_shaders` turned on, Cmd shortcuts, system dictation instead of Windows speech, `.github/workflows/build.yml` (started by hand). **Never built or run on a Mac.**
+- Two haiku reviews; confirmed findings fixed with tests (undo after a failed build, busy engine during a backup, reads inside the keys folder, hidden tool arguments, endless tool lists, damaged team files, interrupted commands, trace totals). Those fixes have had no second review. Not changed: `bypass` would skip the per-server question, but bypass is disabled (OD-21).
+- New open decisions: OD-29, OD-30, OD-31.
+- `tests/e2e-harness.test.ts` "stopping a run stops its subagent" timed out once while two builds ran beside it; it passed on its own three times.
+
 ### 2026-12-22 — free-model run and headless approval fix (Claude)
 - First tool-using turn on a real model: openrouter nemotron-3.5-lightning:free, isolated home, $0 (read, edit, approved bash, answer).
 - Fixed: Node headless left approvals unanswered under accept-edits/bypass (each waited 5 min). It now always denies. Test: `tests/p2-headless-approval.test.ts` (2 of 4 failed before).
@@ -52,7 +64,7 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 - New worker line `approval.expired`. Requests expire after 5 minutes, when their run ends and at engine start. A second or late answer gets 409.
 - Clients ignore a yes in the first 600 ms, and close only the request that was answered. The Rust TUI wants the whole request read first. ECC commands keep their `allowed-tools`.
 - A subagent's requests are broadcast in the session that started it. The Rust TUI and the desktop queue several requests.
-- Open: the Rust CLI headless mode approves every request of its own session under `accept-edits`.
+- Both headless CLIs refuse every request (Cedric's decision, 2026-12-22). Scripts that need the shell add `bash` to the allow list.
 
 ### 2026-12-22 — automatic model sync, ECC built in, UI round (Claude)
 - Gate: `autosync.ts` refreshes model lists older than 6 h at start and every 30 min, with backoff. A DeepSeek key is only sent to DeepSeek for model lists too. `settleUnfinished` books crashed requests on today's date, leaves another live gate's requests alone (`reservations.pid`), and repeats every 30 min.

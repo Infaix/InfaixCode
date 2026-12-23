@@ -47,7 +47,19 @@ activity | files / sessions / changes / tools | editor + before/after | agent ch
 
 ## CLI
 
-Same job as a local coding agent in a terminal: header with the folder, transcript, message composer, status line (model, mode, ctx). Brand ground, brand-ink focus, one primary action. Product name is InfaixCode. `infaix keys` prints the editable keys file.
+Cedric asked for an OpenCode-like layout with a massive INFAIXCODE in the logo's colours.
+
+- **Start screen:** the wordmark (`banner.rs`) in the middle, the message box under it, four shortcuts below. It takes the biggest size that fits: 3x, 2x, 2x on two lines, 1x, then plain text. The colours are sampled from `infaix-logo.png` (blue `#8da4dd`, violet, pink `#e7b9f6`, blue-grey `#9dadd7`) and run diagonally, so every size shows all of them. The light theme uses the same hues, darker.
+- **Session:** title and folder on top, transcript, message box, status line. From 112 columns a side panel shows context, cost, plan and changed files; below that they move into the main column.
+- **Bar left of the message box:** it is the state, not decoration. Accent when it takes text, grey while a turn runs. Your own messages have the same bar, so they can be found in a long transcript.
+- **Colour support:** full colour, the 256 colour table (the Terminal app on older Macs), or none with `NO_COLOR`. Marks (✓ × ◌) and words carry every meaning, so nothing depends on colour.
+- `infaix keys` prints the editable keys file.
+
+## Dev, Cowork and Activity (desktop)
+
+- **Dev** is files, an editor with tabs, the agent bar on the right with one tab per agent, and a bottom pane with Terminal and Activity. Panes can be dragged and hidden. In a narrow window the file list gives way first.
+- **Cowork, Team flows:** teammates on the left, steps and lines on a canvas, the run or the chosen step on the right. Green lines are taken when a step passes, red ones when it fails or you send it back; the ports sit apart, so colour is not the only difference. A line never runs behind the steps it joins.
+- **Activity** lists every step newest first with state in words, time, tokens and cost. Your own messages carry "Go back to here".
 
 ## Logo
 
@@ -126,4 +138,6 @@ Not used in the desktop app: one-time code autofill (nothing asks for a code) an
 - One primary fill per screen: Send in Chat and Dev, Start mission in Cowork, Allow only while an approval waits.
 - Purple on near-black: it is the Infaix brand ground and accent, used once per screen as a fill and as the focus ring, never as a gradient or glow.
 - Settings as an accordion with a section list: eight sections are too many to show open at once, and the list lets you jump without scrolling.
+- Flow canvas without a dot or line grid: the steps and lines are the content, a pattern behind them would only add noise.
+- Activity shares the terminal's pane: both are for looking things up, and the editor and the agent keep their room.
 - Tags only for real states (mission status, skill source) and progress bars only for real counts (mission rounds).

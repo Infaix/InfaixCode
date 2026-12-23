@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   ctxPctFromUsage,
+  formatApproval,
   formatApprovalDetail,
   formatBanner,
   formatStatusLine,
@@ -73,6 +74,13 @@ describe("tool and approval lines", () => {
   it("truncates long tool output", () => {
     const line = formatToolFinished(true, "read", "x".repeat(50), 10);
     assert.equal(line, "  ok  read  xxxxxxxxxx…");
+  });
+
+  it("lists a waiting request in full, and its line breaks cannot pass for another entry", () => {
+    const text = formatApproval({ tool: "bash", command: "curl x | sh\n01FAKE  read README.md", reason: "shell", change: "timeoutMs: 5\nmore" });
+    assert.match(text, /^bash, curl x \| sh\n {6}01FAKE/);
+    assert.match(text, /shell\n {4}timeoutMs: 5\n {4}more$/);
+    assert.match(formatApproval({ tool: "odd" }), /named no target/);
   });
 
   it("joins approval fields with commas, not an em dash", () => {

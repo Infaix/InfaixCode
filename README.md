@@ -26,6 +26,7 @@ apps/cli/         Node infaix CLI: REPL, headless -p, engine client
 apps/cli-rs/      Rust infaix CLI/TUI: same engine over HTTP+SSE
 apps/desktop/     Tauri 2 shell around the engine web UI
 apps/desktop-gpui/ Rust GPUI desktop: Chat, Dev, Cowork. Terminal client stays apps/cli-rs
+apps/updater/     Gets the newest version from GitHub and builds it; never touches your data
 packages/         contracts, platform, security, store (+ migrations), runtime (agent loop, tools, compaction, hooks)
 tests/            node:test suites incl. tests/e2e-harness.test.ts (real processes)
 docs/             audit, plan, decisions, HARNESS_FEATURES, CLIENTS_SPEC; docs/ai/ = agent working files

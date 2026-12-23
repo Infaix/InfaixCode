@@ -2,6 +2,7 @@
 //! in the middle with a breadcrumb, the agent beside it with the open file as context, the user's
 //! terminal below. Ctrl+P opens a file by name, Ctrl+L jumps to the agent box.
 use super::*;
+use crate::workspace::Pane;
 use diff::{Op, diff_lines};
 use widgets::{control, toggle};
 
@@ -36,7 +37,7 @@ impl Shell {
     /// Empty box: files in the folder on screen. Typed: the engine's search of the whole project,
     /// narrowed locally by the in-order letter match so the list never lags a keystroke.
     fn quick_matches(&self, cx: &App) -> Vec<(String, String)> {
-        let query = self.quick_input.read(cx).text().trim().to_string();
+        let query = split_line(self.quick_input.read(cx).text().trim()).0.to_string();
         let name = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
         let mut rows: Vec<(String, String)> = if query.is_empty() {
             self.files.iter().flatten().filter(|(_, _, dir)| !dir).map(|(path, n, _)| (path.clone(), n.clone())).collect()
@@ -71,16 +72,6 @@ impl Shell {
         self.quick_matches(cx).len()
     }
 
-    pub(crate) fn open_file(&mut self, path: String) {
-        self.diff_of = None;
-        self.picture = None;
-        if image_view::is_picture(&path) {
-            self.send_cmd(Cmd::Image { root: self.project_root.clone(), path });
-            return;
-        }
-        self.send_cmd(Cmd::File { root: self.project_root.clone(), path });
-    }
-
     pub(crate) fn quick_open_sheet(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.quick_matches(cx);
         let mut list = div().flex().flex_col();
@@ -102,11 +93,10 @@ impl Shell {
                     .hover(move |style| style.bg(hover))
                     .child(div().child(name))
                     .child(div().flex_1().truncate().font_family(MONO).text_size(px(12.)).text_color(t.muted).child(path))
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.quick_open = false;
                         this.set_tab(Tab::Dev);
-                        this.open_file(open.clone());
-                        window.focus(&this.composer.focus_handle(cx), cx);
+                        this.open_quick_pick(open.clone(), cx);
                         cx.notify();
                     })),
             );
@@ -134,7 +124,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child("Searches the whole project. Up and Down to move, Enter opens, Esc closes.")
+                            .child("Searches the whole project. Add :42 to open at a line. Enter opens, Esc closes.")
                             .child(ghost(t, "quick-close", "Close").on_click(cx.listener(|this, _, window, cx| {
                                 this.quick_open = false;
                                 window.focus(&this.composer.focus_handle(cx), cx);
@@ -144,44 +134,19 @@ impl Shell {
         self.backdrop(t, sheet, cx)
     }
 
-    fn breadcrumb(&self, t: &Theme) -> AnyElement {
-        let mut row = div().flex().items_center().gap(px(6.)).font_family(MONO).text_size(px(12.)).text_color(t.muted);
-        let (path, what) = match &self.diff_of {
-            Some(path) => (path.clone(), Some("review")),
-            None => (self.picture.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| self.editor_path.clone()), None),
-        };
-        if path.is_empty() {
-            return row.child("No file open. Ctrl+P finds one by name.").into_any_element();
-        }
-        let root_name = std::path::Path::new(&self.project_root)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
-        row = row.child(div().child(root_name));
-        for (i, part) in parts.iter().enumerate() {
-            let last = i + 1 == parts.len();
-            row = row.child(div().child("/")).child(div().when(last, |el| el.text_color(t.text)).child(part.to_string()));
-        }
-        if let Some(what) = what {
-            row = row.child(tag(t, what, t.accent));
-        }
-        row.into_any_element()
-    }
-
     fn changes_list(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut col = div().flex().flex_col();
         match (&self.session, &self.changes) {
             (None, _) => return col.child(div().px(px(14.)).text_size(px(12.)).text_color(t.muted).child("No session yet.")).into_any_element(),
             (Some(_), None) => return col.child(div().px(px(14.)).child(self.load_state(t, "changes", "Loading changes.", cx))).into_any_element(),
-            (Some(_), Some(rows)) if rows.is_empty() => {
+            (Some(_), Some(_)) if self.open_changes().is_empty() => {
                 return col
                     .child(div().px(px(14.)).text_size(px(12.)).text_color(t.muted).child("The agent has not changed any files in this session."))
                     .into_any_element();
             }
             _ => {}
         }
-        for row in self.changes.iter().flatten() {
+        for row in self.open_changes() {
             let counts = row.counts;
             let name = std::path::Path::new(&row.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(row.path.clone());
             let path = row.path.clone();
@@ -234,7 +199,8 @@ impl Shell {
                 })))
                 .into_any_element();
         };
-        let _ = row;
+        let can_undo = row.before.is_some() && row.after.is_some();
+        let (keep, undo) = (path.clone(), path.clone());
         let mut list = div().id("diff").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().font_family(MONO).text_size(px(13.));
         let cached = self.diff_ops.as_ref().filter(|(p, _)| p == path).and_then(|(_, ops)| ops.as_ref());
         match cached {
@@ -274,9 +240,19 @@ impl Shell {
                     .gap(px(8.))
                     .px(px(14.))
                     .py(px(6.))
-                    .child(div().flex_1().text_size(px(12.)).text_color(t.muted).child("Changes since the session started. Rewind from the CLI with /rewind."))
+                    .child(div().flex_1().text_size(px(12.)).text_color(t.muted).child(if can_undo { "Everything the agent changed in this file in this session." } else { "The agent created or deleted this file. /rewind in the message box undoes that." }))
+                    .child(primary(t, "diff-keep", "Keep", true).on_click(cx.listener(move |this, _, _, cx| {
+                        this.keep_change(&keep);
+                        cx.notify();
+                    })))
+                    .when(can_undo, |el| {
+                        el.child(ghost(t, "diff-undo", "Undo in this file").text_color(t.danger).tooltip(tip(t, "Puts the old text back, if nobody changed the file since")).on_click(cx.listener(move |this, _, _, cx| {
+                            this.undo_change(&undo);
+                            cx.notify();
+                        })))
+                    })
                     .child(ghost(t, "diff-open", "Open file").on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_file(open.clone());
+                        this.open_file(open.clone(), cx);
                         cx.notify();
                     })))
                     .child(ghost(t, "diff-close", "Close review").on_click(cx.listener(|this, _, _, cx| {
@@ -288,243 +264,767 @@ impl Shell {
             .into_any_element()
     }
 
-    pub(crate) fn dev_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let files: AnyElement = match &self.files {
-            None => div().px(px(14.)).child(self.load_state(t, "files", "Loading files.", cx)).into_any_element(),
-            Some(rows) => {
-                let mut list = div().flex().flex_col();
-                if !self.file_dir.is_empty() {
-                    let up = self.file_dir.rsplit_once('/').map(|(parent, _)| parent.to_string()).unwrap_or_default();
-                    let hover = t.panel;
-                    list = list.child(
-                        control(t, "file-up", "Up one folder")
-                            .px(px(14.))
-                            .py(px(4.))
-                            .text_size(px(13.))
-                            .text_color(t.accent)
-                            .hover(move |style| style.bg(hover))
-                            .child(format!("..  {}", self.file_dir))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send_cmd(Cmd::Files { root: this.project_root.clone(), dir: up.clone() });
-                                cx.notify();
-                            })),
-                    );
-                }
-                if rows.is_empty() {
-                    list = list.child(div().px(px(14.)).text_color(t.muted).child("This folder is empty."));
-                }
-                for (path, name, is_dir) in rows {
-                    let open = path.clone();
-                    let is_dir = *is_dir;
-                    let active = self.editor_path == *path && self.diff_of.is_none();
-                    let hover = t.panel;
-                    list = list.child(
-                        control(t, SharedString::from(format!("file-{path}")), format!("{} {path}", if is_dir { "Open folder" } else { "Open" }))
-                            .px(px(14.))
-                            .py(px(4.))
-                            .flex()
-                            .gap(px(6.))
-                            .text_size(px(13.))
-                            .text_color(if active || is_dir { t.text } else { t.muted })
-                            .when(active, |el| el.bg(t.panel))
-                            .hover(move |style| style.bg(hover))
-                            .child(div().flex_1().truncate().child(name.clone()))
-                            .when(is_dir, |el| el.child(div().text_color(t.muted).child("/")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_dir {
-                                    this.send_cmd(Cmd::Files { root: this.project_root.clone(), dir: open.clone() });
-                                } else {
-                                    this.open_file(open.clone());
-                                }
-                                cx.notify();
-                            })),
-                    );
-                }
-                list.into_any_element()
-            }
-        };
-        let line_count = self.editor.len_lines();
-        let editor: AnyElement = if self.diff_of.is_some() {
-            self.diff_pane(t, cx)
-        } else if let Some(picture) = &self.picture {
-            self.picture_pane(t, picture)
-        } else if self.editor_path.is_empty() {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .text_color(t.muted)
-                .child("Open a file from the list, or press Ctrl+P.")
-                .child(div().text_size(px(12.)).child("The agent sees the open file when you send from this tab."))
-                .into_any_element()
-        } else {
-            let gutter = t.muted;
-            uniform_list(
-                "editor",
-                line_count,
-                cx.processor(move |this, range: std::ops::Range<usize>, _, _| {
-                    range
-                        .map(|ix| {
-                            let text = this.editor.line(ix).to_string();
-                            div()
-                                .id(ix)
-                                .flex()
-                                .font_family(MONO)
-                                .text_size(px(13.))
-                                .child(div().w(px(52.)).pr(px(12.)).flex().justify_end().text_color(gutter).child(format!("{}", ix + 1)))
-                                .child(div().child(text.trim_end_matches(['\n', '\r']).to_string()))
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(&self.editor_scroll)
-            .flex_1()
-            .into_any_element()
-        };
-        let change_count = self.changes.as_ref().map(Vec::len).unwrap_or(0);
-        let term_lines = self.terminal.snapshot();
-        let tail: Vec<String> = term_lines.iter().rev().take(300).rev().cloned().collect();
-        // Follow new output unless the reader scrolled up.
-        if self.term_scroll.max_offset().y + self.term_scroll.offset().y <= px(4.) {
-            self.term_scroll.scroll_to_bottom();
+    /// Opens what was picked by name. "name:42" also goes to that line.
+    pub(crate) fn open_quick_pick(&mut self, path: String, cx: &mut Context<Self>) {
+        let line = split_line(self.quick_input.read(cx).text().trim()).1;
+        self.open_file_at(path, line, cx);
+    }
+
+    pub(crate) fn step_file(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.space.tabs.len();
+        if count > 0 {
+            self.space.active = (self.space.active as isize + by).rem_euclid(count as isize) as usize;
+            self.diff_of = None;
+            self.picture = None;
+            self.set_tab(Tab::Dev);
+            self.focus_main(window, cx);
         }
-        let include = self.prefs.include_open_file;
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(
-                        div()
-                            .id("dev-rail")
-                            .w(px(250.))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .bg(t.bg_soft)
-                            .border_r_1()
-                            .border_color(t.line)
-                            .overflow_y_scroll()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(14.))
-                                    .py(px(10.))
-                                    .child(label(t, "Changes"))
-                                    .child(div().font_family(MONO).text_size(px(12.)).text_color(t.muted).child(format!("{change_count}"))),
-                            )
-                            .child(self.changes_list(t, cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px(px(14.))
-                                    .pt(px(16.))
-                                    .pb(px(8.))
-                                    .child(label(t, "Files"))
-                                    .child(ghost(t, "quick", "Find file").tooltip(tip(t, "Open a file by name. Ctrl+P")).on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_quick(window, cx);
-                                        cx.notify();
-                                    }))),
-                            )
-                            .child(files),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .bg(t.code)
-                            .child(div().px(px(14.)).py(px(10.)).border_b_1().border_color(t.line).child(self.breadcrumb(t)))
-                            .child(div().flex_1().min_h_0().flex().flex_col().py(px(8.)).child(editor)),
-                    )
-                    .child(
-                        div()
-                            .w(px(380.))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .border_l_1()
-                            .border_color(t.line)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .px(px(14.))
-                                    .py(px(10.))
-                                    .border_b_1()
-                                    .border_color(t.line)
-                                    .child(div().flex_1().child(label(t, "Agent")))
-                                    .child(div().text_size(px(12.)).text_color(t.muted).child("Send open file"))
-                                    .child(toggle(t, "include-file", "Send the open file with each message", include).on_click(cx.listener(|this, _, _, cx| {
-                                        this.prefs.include_open_file = !this.prefs.include_open_file;
-                                        this.save_prefs();
-                                        cx.notify();
-                                    }))),
-                            )
-                            .child(self.transcript(t, true, cx))
-                            .children(self.approval_bar(t, cx))
-                            .child(self.composer_row(t, cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .h(px(200.))
+        cx.notify();
+    }
+
+    /// Keyboard to the editor when one is open, otherwise to the message box.
+    pub(crate) fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.editor().filter(|_| self.tab == Tab::Dev && self.diff_of.is_none()) {
+            Some(editor) => window.focus(&editor.focus_handle(cx), cx),
+            None => window.focus(&self.composer.focus_handle(cx), cx),
+        }
+    }
+
+    pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let show = self.tab != Tab::Dev || !self.prefs.term_open || self.activity.shown;
+        self.set_tab(Tab::Dev);
+        self.activity.shown = false;
+        self.prefs.term_open = show;
+        self.save_prefs();
+        if show {
+            window.focus(&self.space.term_focus.clone(), cx);
+        } else {
+            self.focus_main(window, cx);
+        }
+    }
+
+    // ---------- files ----------
+
+    fn tree_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if self.files.is_none() {
+            return div().px(px(14.)).child(self.load_state(t, "files", "Loading files.", cx)).into_any_element();
+        }
+        let rows = self.tree_rows();
+        if rows.is_empty() {
+            return div().px(px(14.)).text_size(px(12.)).text_color(t.muted).child("This folder is empty. Press New file to add one.").into_any_element();
+        }
+        let current = if self.diff_of.is_none() { self.editor_path(cx) } else { String::new() };
+        let mut list = div().flex().flex_col().pb(px(12.));
+        for (depth, path, name, is_dir) in rows {
+            let open = is_dir && self.space.open_dirs.contains(&path);
+            let active = path == current;
+            let hover = t.panel;
+            let label = match (is_dir, open) {
+                (true, true) => format!("Close folder {path}"),
+                (true, false) => format!("Open folder {path}"),
+                _ => format!("Open {path}"),
+            };
+            list = list.child(
+                control(t, SharedString::from(format!("file-{path}")), label)
+                    .pl(px(12. + depth as f32 * 12.))
+                    .pr(px(10.))
+                    .h(px(24.))
                     .flex_none()
                     .flex()
-                    .flex_col()
-                    .bg(t.code)
-                    .border_t_1()
+                    .items_center()
+                    .gap(px(4.))
+                    .border_1()
+                    .border_color(alpha(t.accent, 0.))
+                    .text_size(px(13.))
+                    .text_color(if active || is_dir { t.text } else { t.muted })
+                    .when(active, |el| el.bg(t.panel_2))
+                    .hover(move |style| style.bg(hover))
+                    .child(div().w(px(12.)).flex_none().when(is_dir, |el| el.child(chevron(t, open))))
+                    .child(div().flex_1().truncate().child(name))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_dir {
+                            this.toggle_dir(path.clone());
+                        } else {
+                            this.open_file(path.clone(), cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        list.into_any_element()
+    }
+
+    fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let root = std::path::Path::new(&self.project_root).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "Files".into());
+        let small = |id: &'static str, text: &'static str| ghost(t, id, text).px(px(6.)).py(px(2.)).text_size(px(12.));
+        div()
+            .w(px(self.prefs.rail_w))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(t.bg_soft)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .py(px(8.))
+                    .child(div().flex_1().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(root))
+                    .child(small("new-file", "New file").on_click(cx.listener(|this, _, window, cx| {
+                        this.space.naming = !this.space.naming;
+                        let to = if this.space.naming { this.new_file_input.focus_handle(cx) } else { this.composer.focus_handle(cx) };
+                        window.focus(&to, cx);
+                        cx.notify();
+                    })))
+                    .child(small("reload-files", "Reload").tooltip(tip(t, "Read the folder again")).on_click(cx.listener(|this, _, _, cx| {
+                        this.reload_tree();
+                        cx.notify();
+                    }))),
+            )
+            .when(self.space.naming, |el| {
+                el.child(
+                    div()
+                        .px(px(12.))
+                        .pb(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().rounded(px(3.)).border_1().border_color(t.accent).overflow_hidden().child(self.new_file_input.clone()))
+                        .child(div().text_size(px(11.)).text_color(t.muted).child("Enter creates it. Folders in the path are made too.")),
+                )
+            })
+            .child(div().id("tree").flex_1().min_h_0().overflow_y_scroll().child(self.tree_view(t, cx)))
+            .into_any_element()
+    }
+
+    // ---------- editor ----------
+
+    fn tab_strip(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut strip = div().id("tabs").role(gpui::Role::TabList).flex_1().min_w_0().h_full().flex().overflow_x_scroll();
+        for (at, tab) in self.space.tabs.iter().enumerate() {
+            let tab = tab.read(cx);
+            let (id, path, dirty) = (tab.id, tab.path.clone(), tab.dirty());
+            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+            let twin = self.space.tabs.iter().filter(|other| other.read(cx).path.rsplit('/').next() == Some(name.as_str())).count() > 1;
+            let folder = path.rsplit('/').nth(1).unwrap_or("").to_string();
+            let active = at == self.space.active && self.diff_of.is_none() && self.picture.is_none();
+            let hover = t.panel;
+            strip = strip.child(
+                control(t, SharedString::from(format!("tab-{id}")), format!("{path}{}", if dirty { ", not saved" } else { "" }))
+                    .role(gpui::Role::Tab)
+                    .aria_selected(active)
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(12.))
+                    .pr(px(6.))
+                    .border_r_1()
                     .border_color(t.line)
+                    .text_size(px(13.))
+                    .text_color(if active { t.text } else { t.muted })
+                    .when(active, |el| el.bg(t.code).border_t_2().border_color(t.accent))
+                    .hover(move |style| style.bg(hover))
+                    .tooltip(tip(t, &path))
+                    .child(name)
+                    .when(twin, |el| el.child(div().text_size(px(11.)).text_color(t.muted).child(folder)))
                     .child(
-                        div()
+                        control(t, SharedString::from(format!("tab-close-{id}")), format!("Close {path}"))
+                            .size(px(18.))
+                            .rounded(px(3.))
                             .flex()
                             .items_center()
-                            .gap(px(10.))
-                            .px(px(14.))
-                            .py(px(8.))
-                            .child(label(t, "Terminal"))
-                            .child(div().text_size(px(12.)).text_color(t.muted).child("Yours. The agent never types here.")),
-                    )
-                    .child(
-                        div()
-                            .id("terminal")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.term_scroll)
-                            .px(px(14.))
-                            .font_family(MONO)
-                            .text_size(px(12.))
-                            .children(tail.into_iter().map(|line| div().child(line))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.))
-                            .px(px(14.))
-                            .py(px(8.))
-                            .child(div().flex_1().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(self.term_input.clone()))
-                            .child(ghost(t, "term-run", "Run").on_click(cx.listener(|this, _, window, cx| {
-                                this.run_terminal(window, cx);
+                            .justify_center()
+                            .hover(move |style| style.bg(hover))
+                            // A dot instead of the cross says there are edits to save.
+                            .child(if dirty { div().size(px(7.)).rounded_full().bg(t.accent).into_any_element() } else { div().text_color(t.muted).child("×").into_any_element() })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(at, cx);
                                 cx.notify();
-                            }))),
-                    ),
+                            })),
+                    )
+                    .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, _, cx| {
+                        this.close_tab(at, cx);
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.space.active = at;
+                        this.diff_of = None;
+                        this.picture = None;
+                        this.focus_main(window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        let other = self.diff_of.as_ref().map(|path| (path.clone(), "review")).or(self.picture.as_ref().map(|picture| (picture.path.clone(), "picture")));
+        if let Some((path, what)) = other {
+            strip = strip.child(
+                div()
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .bg(t.code)
+                    .border_t_2()
+                    .border_color(t.accent)
+                    .text_size(px(13.))
+                    .child(path.rsplit(['/', '\\']).next().unwrap_or("").to_string())
+                    .child(tag(t, what, t.accent)),
+            );
+        }
+        let toggle = |id: &'static str, name: &'static str, on: bool, hint: &'static str| {
+            ghost(t, id, name).px(px(8.)).py(px(3.)).text_size(px(12.)).text_color(if on { t.text } else { t.muted }).aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False }).tooltip(tip(t, hint))
+        };
+        div()
+            .h(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .bg(t.bg_soft)
+            .border_b_1()
+            .border_color(t.line)
+            .child(strip)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(4.))
+                    .px(px(8.))
+                    .child(toggle("show-files", "Files", self.prefs.rail_open, "Show or hide the files. Ctrl+B").on_click(cx.listener(|this, _, _, cx| {
+                        this.prefs.rail_open = !this.prefs.rail_open;
+                        this.save_prefs();
+                        cx.notify();
+                    })))
+                    .child(toggle("show-term", "Terminal", self.prefs.term_open, "Show or hide the terminal. Ctrl+J").on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_terminal(window, cx);
+                        cx.notify();
+                    })))
+                    .child(toggle("show-agent", "Agent", self.prefs.agent_open, "Show or hide the agent. Ctrl+Alt+B").on_click(cx.listener(|this, _, _, cx| {
+                        this.prefs.agent_open = !this.prefs.agent_open;
+                        this.save_prefs();
+                        cx.notify();
+                    }))),
             )
             .into_any_element()
     }
+
+    fn banner(&self, _: &Theme, text: String, color: gpui::Rgba) -> gpui::Div {
+        div().flex().flex_wrap().items_center().gap(px(8.)).px(px(14.)).py(px(7.)).bg(alpha(color, 0.12)).border_b_1().border_color(alpha(color, 0.5)).text_size(px(13.)).child(div().flex_1().min_w(px(180.)).child(text))
+    }
+
+    fn editor_area(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let area = div().flex_1().min_h_0().flex().flex_col().bg(t.code);
+        if self.diff_of.is_some() {
+            return area.child(self.diff_pane(t, cx)).into_any_element();
+        }
+        if let Some(picture) = &self.picture {
+            return area.child(self.picture_pane(t, picture)).into_any_element();
+        }
+        let Some(editor) = self.editor() else {
+            let key = |keys: &'static str, what: &'static str| {
+                div().flex().gap(px(14.)).child(div().w(px(110.)).flex().justify_end().font_family(MONO).text_color(t.text).child(widgets::shortcut(keys))).child(div().w(px(190.)).child(what))
+            };
+            return area
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .text_size(px(13.))
+                .text_color(t.muted)
+                .child(img(self.logo.clone()).w(px(28.)).h(px(70.)).mb(px(12.)))
+                .child(key("Ctrl+P", "Open a file by name"))
+                .child(key("Ctrl+L", "Ask the agent"))
+                .child(key("Ctrl+J", "Terminal"))
+                .child(key("Ctrl+K", "All actions"))
+                .into_any_element();
+        };
+        let state = editor.read(cx);
+        let (line, col) = state.place();
+        let picked = state.buffer.selection().len();
+        let crumbs: Vec<String> = state.path.split('/').map(str::to_string).collect();
+        let last = crumbs.len();
+        let saved = if state.saving.is_some() {
+            "Saving"
+        } else if state.dirty() {
+            "Not saved"
+        } else {
+            "Saved"
+        };
+        let facts = [Some(format!("Line {line}, column {col}")), (picked > 0).then(|| format!("{picked} selected")), Some(state.lang.name.to_string()), Some(saved.to_string())];
+        area.child(
+            div().px(px(14.)).h(px(26.)).flex_none().flex().items_center().gap(px(6.)).font_family(MONO).text_size(px(12.)).text_color(t.muted).overflow_hidden().children(
+                crumbs.into_iter().enumerate().map(|(at, part)| {
+                    div().flex_none().flex().gap(px(6.)).when(at > 0, |el| el.child("/")).child(div().when(at + 1 == last, |el| el.text_color(t.text)).child(part))
+                }),
+            ),
+        )
+        .when_some(state.read_only.clone(), |el, why| el.child(self.banner(t, why, t.muted)))
+        .when(state.newer.is_some(), |el| {
+            el.child(
+                self.banner(t, "This file changed on disk, and you have edits here that are not saved.".into(), t.danger)
+                    .child(ghost(t, "take-disk", "Use the file on disk").tooltip(tip(t, "Drops your unsaved edits")).on_click(cx.listener(|this, _, _, cx| {
+                        this.settle_newer(true, cx);
+                        cx.notify();
+                    })))
+                    .child(ghost(t, "keep-mine", "Save mine over it").on_click(cx.listener(|this, _, _, cx| {
+                        this.settle_newer(false, cx);
+                        cx.notify();
+                    }))),
+            )
+        })
+        .child(div().flex_1().min_h_0().child(editor.clone()))
+        .child(
+            div()
+                .h(px(26.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .px(px(14.))
+                .border_t_1()
+                .border_color(t.line)
+                .bg(t.bg_soft)
+                .text_size(px(12.))
+                .text_color(t.muted)
+                .children(facts.into_iter().flatten().map(|fact| div().flex_none().child(fact)))
+                .child(div().flex_1())
+                .when(picked > 0, |el| {
+                    el.child(control(t, "ask-selection", "Add the selection to the message").text_color(t.accent).child("Add to message").tooltip(tip(t, "Puts the selected code into the message box. Ctrl+Shift+L")).on_click(cx.listener(|this, _, window, cx| {
+                        this.add_selection(window, cx);
+                        cx.notify();
+                    })))
+                }),
+        )
+        .into_any_element()
+    }
+
+    // ---------- agent bar ----------
+
+    /// One tab per agent: the one on screen, those still working, then the latest ones.
+    fn agent_tabs(&self) -> Vec<(String, String)> {
+        let mut rows: Vec<&(String, String)> = self.sessions.iter().flatten().filter(|(id, _)| !self.hidden.contains(id)).collect();
+        rows.sort_by_key(|(id, _)| (!self.running.contains(id), self.session.as_ref() != Some(id)));
+        let mut rows: Vec<(String, String)> = rows.into_iter().take(4).cloned().collect();
+        if let Some(id) = self.session.clone().filter(|id| !rows.iter().any(|(row, _)| row == id)) {
+            let title = self.sessions.iter().flatten().find(|(row, _)| *row == id).map(|(_, title)| title.clone()).unwrap_or_else(|| "This agent".into());
+            rows.insert(0, (id, title));
+            rows.truncate(4);
+        }
+        rows
+    }
+
+    fn agent_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut tabs = div().flex_1().min_w_0().flex().gap(px(2.));
+        for (id, title) in self.agent_tabs() {
+            let active = self.session.as_ref() == Some(&id);
+            let working = self.running.contains(&id);
+            let title = if title.trim().is_empty() { "New agent".to_string() } else { title };
+            let hover = t.panel;
+            tabs = tabs.child(
+                control(t, SharedString::from(format!("agent-{id}")), format!("Agent: {title}{}", if working { ", working" } else { "" }))
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(150.))
+                    .px(px(8.))
+                    .h(px(35.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .border_b_2()
+                    .border_color(alpha(t.accent, if active { 1. } else { 0. }))
+                    .text_size(px(12.))
+                    .text_color(if active { t.text } else { t.muted })
+                    .hover(move |style| style.bg(hover))
+                    .when(working, |el| el.child(div().size(px(6.)).flex_none().rounded_full().bg(t.accent)))
+                    .child(div().truncate().child(title.clone()))
+                    .tooltip(tip(t, &title))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_session(id.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut modes = div().flex().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden();
+        for (mode, name, what) in prefs::MODES {
+            let on = self.prefs.mode == mode;
+            let hover = t.panel;
+            modes = modes.child(
+                control(t, mode, format!("{name}: {what}"))
+                    .role(gpui::Role::RadioButton)
+                    .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+                    .px(px(8.))
+                    .py(px(3.))
+                    .border_1()
+                    .border_color(alpha(t.accent, 0.))
+                    .text_size(px(12.))
+                    .text_color(if on { t.text } else { t.muted })
+                    .when(on, |el| el.bg(t.panel_2).font_weight(FontWeight::SEMIBOLD))
+                    .hover(move |style| style.bg(hover))
+                    .tooltip(tip(t, what))
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.prefs.mode = mode.into();
+                        this.save_prefs();
+                        cx.notify();
+                    })),
+            );
+        }
+        let include = self.prefs.include_open_file;
+        let waiting = self.open_changes().len();
+        div()
+            .w(px(self.prefs.agent_w))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(t.bg)
+            .child(
+                div().h(px(36.)).flex_none().flex().items_center().pr(px(8.)).bg(t.bg_soft).border_b_1().border_color(t.line).child(tabs).child(
+                    ghost(t, "new-agent", "New agent").px(px(8.)).py(px(3.)).text_size(px(12.)).tooltip(tip(t, "Start another agent. The others keep working. Ctrl+Shift+N")).on_click(cx.listener(|this, _, window, cx| {
+                        this.new_session(window, cx);
+                        cx.notify();
+                    })),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(7.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(modes)
+                    .child(div().flex_1())
+                    .when_some(self.context, |el, (used, limit)| {
+                        let part = (used / limit.max(1.)).clamp(0., 1.) as f32;
+                        let color = if part > 0.85 { t.danger } else { t.accent };
+                        el.child(
+                            div()
+                                .id("context")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(t.muted)
+                                .tooltip(tip(t, &format!("This conversation uses {used:.0} of {limit:.0} tokens. Older parts are summarised before it fills up.")))
+                                .child(div().w(px(46.)).child(widgets::progress_bar(t, part, color)))
+                                .child(format!("{:.0}%", part * 100.)),
+                        )
+                    }),
+            )
+            .child(self.transcript(t, true, cx))
+            .children(self.approval_bar(t, cx))
+            .when(waiting > 0 && self.session.is_some(), |el| {
+                el.child(
+                    div()
+                        .mx(px(10.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(t.line)
+                        .bg(t.bg_soft)
+                        .py(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .px(px(14.))
+                                .pb(px(2.))
+                                .text_size(px(12.))
+                                .text_color(t.muted)
+                                .child(div().flex_1().child(format!("{waiting} {} changed", if waiting == 1 { "file" } else { "files" })))
+                                .child(control(t, "keep-all", "Keep all changes").text_color(t.accent).child("Keep all").on_click(cx.listener(|this, _, _, cx| {
+                                    for path in this.open_changes().into_iter().map(|row| row.path.clone()).collect::<Vec<_>>() {
+                                        this.keep_change(&path);
+                                    }
+                                    cx.notify();
+                                }))),
+                        )
+                        .child(div().id("changes").max_h(px(150.)).overflow_y_scroll().child(self.changes_list(t, cx))),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.))
+                    .pt(px(6.))
+                    .text_size(px(12.))
+                    .text_color(t.muted)
+                    .child("Tell the agent which file is open")
+                    .child(toggle(t, "include-file", "Tell the agent which file is open", include).on_click(cx.listener(|this, _, _, cx| {
+                        this.prefs.include_open_file = !this.prefs.include_open_file;
+                        this.save_prefs();
+                        cx.notify();
+                    }))),
+            )
+            .child(self.composer_row(t, cx))
+            .into_any_element()
+    }
+
+    // ---------- terminal ----------
+
+    fn terminal_pane(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let focus = self.space.term_focus.clone();
+        let focused = focus.is_focused(window);
+        let ended = self.space.terminal.as_ref().is_some_and(UserTerminal::ended);
+        let error = self.space.terminal.as_ref().and_then(|term| term.error.clone());
+        let rows = self.space.terminal.as_ref().map(|term| term.rows(t, focused)).unwrap_or_default();
+        let this = cx.entity();
+        let small = |id: &'static str, text: &'static str| ghost(t, id, text).px(px(8.)).py(px(2.)).text_size(px(12.));
+        div()
+            .h(px(self.prefs.term_h))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(t.code)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .py(px(5.))
+                    .child(self.bottom_tabs(t, cx))
+                    .child(div().flex_1().text_size(px(12.)).text_color(t.muted).truncate().child(format!("Yours. The agent never types here. {}+J leaves it.", widgets::MOD)))
+                    .child(small("term-copy", "Copy output").on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(term) = &this.space.terminal {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(term.text()));
+                            this.toast("Copied", Tone::Ok);
+                        }
+                        cx.notify();
+                    })))
+                    .child(small("term-restart", "New terminal").on_click(cx.listener(|this, _, window, cx| {
+                        this.space.terminal = Some(UserTerminal::start(&this.project_root));
+                        window.focus(&this.space.term_focus.clone(), cx);
+                        cx.notify();
+                    }))),
+            )
+            .when_some(error, |el, err| el.child(self.banner(t, format!("The terminal did not start: {err}"), t.danger)))
+            .when(ended, |el| el.child(self.banner(t, "This terminal has ended. Press New terminal to start another.".into(), t.muted)))
+            .child(
+                div()
+                    .id("terminal")
+                    .key_context("Terminal")
+                    .track_focus(&focus)
+                    .role(gpui::Role::Terminal)
+                    .aria_label("Your terminal")
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .overflow_hidden()
+                    .mx(px(14.))
+                    .mb(px(6.))
+                    .cursor_text()
+                    .font_family(MONO)
+                    .text_size(px(13.))
+                    .line_height(px(17.))
+                    .whitespace_nowrap()
+                    .child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                let style = window.text_style();
+                                let font = window.text_system().resolve_font(&style.font());
+                                let wide = window.text_system().ch_advance(font, px(13.)).unwrap_or(px(7.2));
+                                let (rows, cols) = ((bounds.size.height / px(17.)) as u16, (bounds.size.width / wide) as u16);
+                                this.update(cx, |this, _| {
+                                    if let Some(term) = &mut this.space.terminal {
+                                        term.resize(rows, cols);
+                                    }
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .children(rows.into_iter().map(|(text, marks)| div().h(px(17.)).child(gpui::StyledText::new(text).with_highlights(marks))))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.space.term_focus.clone(), cx)))
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                        let rows = (f32::from(event.delta.pixel_delta(px(17.)).y) / 17.).round() as i32;
+                        if let Some(term) = &this.space.terminal {
+                            term.scroll(rows);
+                        }
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        let key = &event.keystroke;
+                        let paste = key.key == "v" && (key.modifiers.control || key.modifiers.platform) && !key.modifiers.alt;
+                        let Some(term) = &this.space.terminal else { return };
+                        if paste {
+                            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                                term.paste(&text);
+                            }
+                            cx.stop_propagation();
+                        } else if term.key(key) {
+                            cx.stop_propagation();
+                        }
+                    })),
+            )
+            .into_any_element()
+    }
+
+    // ---------- layout ----------
+
+    /// The line between two panes. Dragging it changes the size, a double click puts the usual size back.
+    fn divider(&self, t: &Theme, pane: Pane, cx: &mut Context<Self>) -> AnyElement {
+        let upright = pane != Pane::Terminal;
+        let hover = t.accent;
+        let active = self.space.resizing.is_some_and(|(held, _, _)| held == pane);
+        div()
+            .id(match pane {
+                Pane::Rail => "size-files",
+                Pane::Agent => "size-agent",
+                Pane::Terminal => "size-terminal",
+            })
+            .relative()
+            .flex_none()
+            .bg(if active { t.accent } else { t.line })
+            .when(upright, |el| el.w(px(1.)).h_full())
+            .when(!upright, |el| el.h(px(1.)).w_full())
+            .child(
+                // Wider than it looks, so it is easy to catch.
+                div()
+                    .id("grip")
+                    .absolute()
+                    .occlude()
+                    .when(upright, |el| el.left(px(-3.)).w(px(7.)).h_full().cursor_col_resize())
+                    .when(!upright, |el| el.top(px(-3.)).h(px(7.)).w_full().cursor_row_resize())
+                    .hover(move |style| style.bg(alpha(hover, 0.35)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        let usual = Prefs::default();
+                        if event.click_count == 2 {
+                            match pane {
+                                Pane::Rail => this.prefs.rail_w = usual.rail_w,
+                                Pane::Agent => this.prefs.agent_w = usual.agent_w,
+                                Pane::Terminal => this.prefs.term_h = usual.term_h,
+                            }
+                            this.save_prefs();
+                        } else {
+                            let (at, size) = match pane {
+                                Pane::Rail => (event.position.x, this.prefs.rail_w),
+                                Pane::Agent => (event.position.x, this.prefs.agent_w),
+                                Pane::Terminal => (event.position.y, this.prefs.term_h),
+                            };
+                            this.space.resizing = Some((pane, f32::from(at), size));
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn dev_view(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.prefs.term_open && self.activity.shown {
+            self.refresh_activity();
+        }
+        if self.prefs.term_open && !self.activity.shown && self.space.terminal.is_none() {
+            self.space.terminal = Some(UserTerminal::start(&self.project_root));
+        }
+        // In a narrow window the file list gives way first, so the editor keeps a usable width.
+        let room = f32::from(window.viewport_size().width) - if self.prefs.agent_open { self.prefs.agent_w } else { 0. };
+        let rail = self.prefs.rail_open && room - self.prefs.rail_w > 360.;
+        div()
+            .size_full()
+            .flex()
+            .when(rail, |el| el.child(self.rail(t, cx)).child(self.divider(t, Pane::Rail, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.tab_strip(t, cx))
+                    .child(self.editor_area(t, cx))
+                    .when(self.prefs.term_open, |el| {
+                        let pane = if self.activity.shown { self.activity_pane(t, cx) } else { self.terminal_pane(t, window, cx) };
+                        el.child(self.divider(t, Pane::Terminal, cx)).child(pane)
+                    }),
+            )
+            .when(self.prefs.agent_open, |el| el.child(self.divider(t, Pane::Agent, cx)).child(self.agent_bar(t, cx)))
+            .into_any_element()
+    }
+
+    pub(crate) fn close_dialog(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ask) = &self.space.ask else { return div().into_any_element() };
+        let names: Vec<String> = self.space.tabs.iter().map(|tab| tab.read(cx)).filter(|tab| ask.ids.contains(&tab.id)).map(|tab| tab.path.clone()).collect();
+        let title = match names.as_slice() {
+            [one] => format!("Save your edits to {}?", one.rsplit('/').next().unwrap_or(one)),
+            many => format!("Save your edits to {} files?", many.len()),
+        };
+        let quit = ask.quit;
+        let sheet = div()
+            .id("close-dialog")
+            .role(gpui::Role::AlertDialog)
+            .aria_label(title.clone())
+            .w(px(440.))
+            .p(px(18.))
+            .gap(px(12.))
+            .child(div().font_family(DISPLAY).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(div().flex().flex_col().font_family(MONO).text_size(px(12.)).text_color(t.muted).children(names.iter().take(8).cloned().map(|name| div().truncate().child(name))))
+            .child(div().text_size(px(13.)).text_color(t.muted).child("Without saving, these edits are gone."))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(ghost(t, "close-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| {
+                        this.space.ask = None;
+                        this.focus_main(window, cx);
+                        cx.notify();
+                    })))
+                    .child(ghost(t, "close-drop", "Do not save").text_color(t.danger).on_click(cx.listener(|this, _, _, cx| {
+                        this.answer_close(false, cx);
+                        cx.notify();
+                    })))
+                    .child(primary(t, "close-save", if quit { "Save and quit" } else { "Save" }, true).on_click(cx.listener(|this, _, _, cx| {
+                        this.answer_close(true, cx);
+                        cx.notify();
+                    }))),
+            );
+        self.backdrop(t, sheet, cx)
+    }
+}
+
+/// "main.rs:42" is a name and a line.
+pub(crate) fn split_line(query: &str) -> (&str, Option<usize>) {
+    match query.rsplit_once(':') {
+        Some((name, line)) if !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()) => (name, line.parse().ok()),
+        _ => (query.trim_end_matches(':'), None),
+    }
+}
+
+/// Points right when closed, down when open.
+fn chevron(t: &Theme, open: bool) -> AnyElement {
+    let color = t.muted;
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let (c, r) = (bounds.center(), px(3.));
+            let mut path = PathBuilder::stroke(px(1.4));
+            if open {
+                path.move_to(point(c.x - r, c.y - r * 0.5));
+                path.line_to(point(c.x, c.y + r * 0.6));
+                path.line_to(point(c.x + r, c.y - r * 0.5));
+            } else {
+                path.move_to(point(c.x - r * 0.5, c.y - r));
+                path.line_to(point(c.x + r * 0.6, c.y));
+                path.line_to(point(c.x - r * 0.5, c.y + r));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(12.))
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -537,5 +1037,12 @@ mod tests {
         assert!(fuzzy("README.md", "readme"));
         assert!(!fuzzy("main.rs", "nim"));
         assert!(fuzzy("anything", ""));
+    }
+
+    #[test]
+    fn a_line_number_follows_the_name() {
+        assert_eq!(super::split_line("main.rs:42"), ("main.rs", Some(42)));
+        assert_eq!(super::split_line("main.rs:"), ("main.rs", None));
+        assert_eq!(super::split_line("a:b"), ("a:b", None));
     }
 }

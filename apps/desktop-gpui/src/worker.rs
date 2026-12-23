@@ -13,7 +13,14 @@ pub enum Cmd {
     Files { root: String, dir: String },
     Mentions { root: String, query: String },
     File { root: String, path: String },
-    Send { session: Option<String>, root: String, text: String, model: String, skills: Vec<String> },
+    /// `at` names the text this was, so edits typed while it runs stay marked as unsaved.
+    Save { root: String, editor: u64, at: u64, path: String, text: String, version: Option<String> },
+    Create { root: String, path: String },
+    /// Which of these (path, version) files are different on disk now?
+    CheckFiles { root: String, files: Vec<(String, String)> },
+    /// Puts back the text a file had before the agent's change, if nobody changed it since.
+    Revert { root: String, path: String, before: String, after: String },
+    Send { session: Option<String>, root: String, text: String, model: String, skills: Vec<String>, mode: String },
     Skills { root: String },
     Missions,
     MissionStart { session: Option<String>, root: String, goal: String, check: String, rounds: u8, skills: Vec<String>, model: String },
@@ -30,11 +37,13 @@ pub enum Cmd {
     Decide { id: String, approved: bool },
     Stop { session: String },
     /// Runs one of the engine's commands, such as /ecc:plan.
-    Command { session: Option<String>, root: String, name: String, args: String },
+    Command { session: Option<String>, root: String, name: String, args: String, mode: String },
     Commands { root: String },
     /// Reads the engine settings, or changes the built-in ECC switch when given.
     EngineSettings { ecc: Option<bool> },
     Image { root: String, path: String },
+    /// A plain request whose answer goes back as it is. `what` says what was asked for.
+    Api { method: &'static str, path: String, body: Value, what: &'static str },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -91,7 +100,12 @@ pub enum Msg {
     /// Folder listing: (path, name, is_dir) rows for `dir` ("" is the project root).
     Files { dir: String, rows: Vec<(String, String, bool)> },
     Mentions { query: String, paths: Vec<String> },
-    File { path: String, text: String },
+    File(crate::editor::Opened),
+    Saved { editor: u64, at: u64, version: String },
+    SaveFailed { editor: u64, err: String },
+    Created { path: String },
+    FilesChanged(Vec<crate::editor::Opened>),
+    Reverted { path: String },
     /// The session exists and the message is about to be posted, so its first events can be shown.
     SessionReady { session: String },
     Sent,
@@ -105,6 +119,7 @@ pub enum Msg {
     EngineSettings { ecc: bool },
     Image(crate::image_view::Picture),
     Nothing,
+    Api { what: &'static str, body: Value },
     Models(Vec<ModelRow>),
     Usage { today: Spend },
     Decided { id: String, approved: bool },
@@ -153,6 +168,16 @@ pub fn start() -> (Sender<Cmd>, Receiver<Msg>) {
     (cmd_tx, msg_rx)
 }
 
+fn open_file(client: &Client, root: &str, path: &str) -> Result<crate::editor::Opened, String> {
+    let body = client.get(&format!("/v1/file?edit=1&root={}&path={}", encode(root), encode(path)))?;
+    Ok(crate::editor::Opened {
+        path: json_str(&body, "path"),
+        text: json_str(&body, "text"),
+        version: json_str(&body, "version"),
+        read_only: body.get("readOnly").and_then(Value::as_str).map(str::to_string),
+    })
+}
+
 fn run(client: &Client, cmd: Cmd, early: &Sender<Msg>) -> Msg {
     let failed = |what: &'static str, err: String| Msg::LoadFailed { what, err: format!("Could not load the {what}: {err}") };
     match cmd {
@@ -192,27 +217,47 @@ fn run(client: &Client, cmd: Cmd, early: &Sender<Msg>) -> Msg {
             Err(err) => Msg::Error(format!("File search failed: {err}")),
         },
         Cmd::File { root, path } => {
-            match client.get(&format!("/v1/file?root={}&path={}", encode(&root), encode(&path))) {
-                Ok(body) => Msg::File {
-                    text: body
-                        .get("text")
-                        .or_else(|| body.get("content"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    path,
-                },
+            match open_file(client, &root, &path) {
+                Ok(file) => Msg::File(file),
                 Err(err) => Msg::Error(format!("{path} did not open: {err}")),
             }
         }
-        Cmd::Send { session, root, text, model, skills } => {
+        Cmd::Save { root, editor, at, path, text, version } => {
+            match client.put("/v1/file", json!({ "root": root, "path": path, "text": text, "version": version })) {
+                Ok(body) => Msg::Saved { editor, at, version: json_str(&body, "version") },
+                Err(err) => Msg::SaveFailed { editor, err },
+            }
+        }
+        Cmd::Create { root, path } => match client.put("/v1/file", json!({ "root": root, "path": path, "text": "", "version": Value::Null })) {
+            Ok(body) => Msg::Created { path: json_str(&body, "path") },
+            Err(err) => Msg::Error(format!("{path} was not created: {err}")),
+        },
+        Cmd::CheckFiles { root, files } => Msg::FilesChanged(
+            files
+                .into_iter()
+                .filter_map(|(path, version)| open_file(client, &root, &path).ok().filter(|file| file.version != version))
+                .collect(),
+        ),
+        Cmd::Revert { root, path, before, after } => {
+            let done = open_file(client, &root, &path).and_then(|file| {
+                if file.text != after {
+                    return Err("the file changed since the agent edited it".into());
+                }
+                client.put("/v1/file", json!({ "root": root, "path": path, "text": before, "version": file.version }))
+            });
+            match done {
+                Ok(_) => Msg::Reverted { path },
+                Err(err) => Msg::Error(format!("{path} was not undone: {err}")),
+            }
+        }
+        Cmd::Send { session, root, text, model, skills, mode } => {
             let title: String = text.lines().next().unwrap_or("").chars().take(60).collect();
             let session = match open_session(client, session, &root, &title) {
                 Ok(id) => id,
                 Err(err) => return Msg::SendFailed { session: None, err },
             };
             let _ = early.send(Msg::SessionReady { session: session.clone() });
-            match client.post_once(&format!("/v1/sessions/{session}/messages"), json!({ "text": text, "model": model, "skills": skills })) {
+            match client.post_once(&format!("/v1/sessions/{session}/messages"), json!({ "text": text, "model": model, "skills": skills, "mode": mode })) {
                 Ok(_) => Msg::Sent,
                 Err(err) => Msg::SendFailed { session: Some(session), err },
             }
@@ -328,13 +373,13 @@ fn run(client: &Client, cmd: Cmd, early: &Sender<Msg>) -> Msg {
             ),
             _ => Msg::Nothing,
         },
-        Cmd::Command { session, root, name, args } => {
+        Cmd::Command { session, root, name, args, mode } => {
             let session = match open_session(client, session, &root, format!("{name} {args}").trim()) {
                 Ok(id) => id,
                 Err(err) => return Msg::SendFailed { session: None, err },
             };
             let _ = early.send(Msg::SessionReady { session: session.clone() });
-            match client.post_once(&format!("/v1/sessions/{session}/command"), json!({ "name": name, "args": args })) {
+            match client.post_once(&format!("/v1/sessions/{session}/command"), json!({ "name": name, "args": args, "mode": mode })) {
                 Ok(_) => Msg::Sent,
                 Err(err) => Msg::SendFailed { session: Some(session), err },
             }
@@ -349,6 +394,11 @@ fn run(client: &Client, cmd: Cmd, early: &Sender<Msg>) -> Msg {
                 Err(err) => Msg::Error(format!("The setting was not changed: {err}")),
             }
         }
+        Cmd::Api { method, path, body, what } => match client.request(method, &path, (!body.is_null()).then_some(body)) {
+            Ok(body) => Msg::Api { what, body },
+            Err(err) if matches!(what, "team" | "tools" | "trace") => failed(what, err),
+            Err(err) => Msg::Error(err),
+        },
         Cmd::Image { root, path } => {
             // Decoding a large picture takes a while, so it does not hold up other requests.
             let done = early.clone();

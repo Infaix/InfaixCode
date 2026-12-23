@@ -11,6 +11,7 @@ pub(crate) enum Act {
     NewSession,
     Theme,
     Motion,
+    Activity,
     Voice,
     Skills,
     FindFile,
@@ -42,7 +43,7 @@ pub(crate) fn key_hint(t: &Theme, keys: &'static str) -> gpui::Div {
         .font_family(MONO)
         .text_size(px(11.))
         .text_color(t.muted)
-        .child(keys)
+        .child(widgets::shortcut(keys))
 }
 
 impl Shell {
@@ -70,11 +71,14 @@ impl Shell {
             action("Go to Chat", "Ctrl+1", Act::Show(Tab::Chat)),
             action("Go to Dev", "Ctrl+2", Act::Show(Tab::Dev)),
             action("Go to Cowork", "Ctrl+3", Act::Show(Tab::Cowork)),
+            action("Show activity", "Ctrl+Shift+A", Act::Activity),
             action("Open settings", "Ctrl+,", Act::Show(Tab::Settings)),
-            action(if self.voice.listening() { "Stop voice input" } else { "Start voice input" }, "Ctrl+Space", Act::Voice),
             action(self.skin.switch_label(), "Ctrl+T", Act::Theme),
             action(if self.reduced { "Turn motion on" } else { "Reduce motion" }, "Ctrl+M", Act::Motion),
         ];
+        if voice::HERE {
+            all.push(action(if self.voice.listening() { "Stop voice input" } else { "Start voice input" }, "Ctrl+Space", Act::Voice));
+        }
         if self.busy() {
             all.insert(0, action("Stop this turn", "Ctrl+.", Act::Stop));
         }
@@ -103,6 +107,7 @@ impl Shell {
             Act::Show(tab) => self.set_tab(tab),
             Act::NewSession => self.new_session(window, cx),
             Act::Theme => self.toggle_theme(cx),
+            Act::Activity => self.show_activity(cx),
             Act::Motion => self.reduced = !self.reduced,
             Act::Voice => self.toggle_voice(),
             Act::Skills => self.open_skills(window, cx),

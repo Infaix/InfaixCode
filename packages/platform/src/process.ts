@@ -57,6 +57,26 @@ export function killTree(child: ChildProcess | undefined): void {
   }
 }
 
+/** Ends a process and waits until it is gone, so its files can be copied. */
+export async function stopProcess(pid: number | undefined): Promise<void> {
+  if (!pid || pid === process.pid) return;
+  const gone = () => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  if (await waitFor(gone, 3000, 100)) return;
+  try {
+    process.kill(pid, isWindows() ? "SIGKILL" : "SIGTERM");
+  } catch {
+    return;
+  }
+  if (!(await waitFor(gone, 5000, 100))) throw new Error(`process ${pid} did not stop`);
+}
+
 export async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 10_000, intervalMs = 100): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {

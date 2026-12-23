@@ -18,7 +18,32 @@ ropey = "=1.6.1"
 # Same version and codecs GPUI already builds; used for the blurred placeholder.
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 portable-pty = "=0.9.0"
+# Syntax colours in the editor. All MIT.
+tree-sitter = "=0.27.3"
+tree-sitter-highlight = "=0.27.3"
+tree-sitter-bash = "=0.25.1"
+tree-sitter-c = "=0.24.2"
+tree-sitter-css = "=0.25.0"
+tree-sitter-go = "=0.25.0"
+tree-sitter-html = "=0.23.2"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-json = "=0.24.8"
+tree-sitter-md = "=0.5.4"
+tree-sitter-python = "=0.25.0"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-toml-ng = "=0.7.0"
+tree-sitter-typescript = "=0.23.2"
+tree-sitter-yaml = "=0.7.2"
+vt100 = "=0.18.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# font-kit draws text on a Mac. runtime_shaders builds the graphics code at start, so Xcode's command line tools are enough.
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
 
 [[bin]]
 name = "infaix-desktop"
 path = "src/main.rs"
+
+[dev-dependencies]
+# Simulated windows and keystrokes for the editor tests.
+gpui = { version = "=0.3.0", features = ["test-support"] }

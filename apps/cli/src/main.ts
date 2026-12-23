@@ -2,7 +2,7 @@
 import process from "node:process";
 import readline from "node:readline";
 import { ensureEngine, EngineClient } from "./client.ts";
-import { runRepl } from "./ui.ts";
+import { formatApproval, runRepl } from "./ui.ts";
 import { runHeadless } from "./headless.ts";
 import { parseSessionArgs, parseHeadlessArgs } from "./args.ts";
 
@@ -263,7 +263,7 @@ Headless options:
         const approvals = await client.api<Array<Record<string, unknown>>>("/v1/approvals?status=pending");
         for (const a of approvals) {
           const req = (a.request ?? {}) as Record<string, unknown>;
-          console.log(`${a.id}  ${req.tool ?? "tool"} ${req.command || req.path || req.url || req.query || ""}`);
+          console.log(`${a.id}  ${formatApproval(req)}`);
         }
         return 0;
       }
