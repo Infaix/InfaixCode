@@ -49,7 +49,7 @@ function runner(replies: Array<TurnOutcome | "busy">, opts: { trusted?: boolean 
 }
 
 async function settle(r: MissionRunner, id: string) {
-  for (let i = 0; i < 200; i++) {
+  for (const end = Date.now() + 20_000; Date.now() < end; ) {
     const m = r.get(id)!;
     if (!["running", "waiting"].includes(m.status)) return m;
     await new Promise((res) => setTimeout(res, 5));

@@ -246,11 +246,11 @@ process.exit(0);`,
   test("timeout recorded and fast", async () => {
     const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "hook-test-"));
     try {
-      // Script that sleeps 5 seconds
+      // Sleeps far longer than the limit below, so only a real stop can pass, also on a busy computer
       const script = path.join(tmpdir, "hook.js");
       fs.writeFileSync(
         script,
-        `await new Promise(r => setTimeout(r, 5000));
+        `await new Promise(r => setTimeout(r, 60000));
 process.exit(0);`,
       );
 
@@ -267,7 +267,7 @@ process.exit(0);`,
 
       assert.strictEqual(result.ran.length, 1);
       assert.strictEqual(result.ran[0].timedOut, true);
-      assert.ok(elapsed < 2000, `should timeout fast but took ${elapsed}ms`);
+      assert.ok(elapsed < 15000, `should timeout fast but took ${elapsed}ms`);
     } finally {
       fs.rmSync(tmpdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }

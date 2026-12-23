@@ -155,9 +155,7 @@ impl UserTerminal {
 
     pub fn paste(&self, text: &str) {
         let bracketed = self.screen.lock().is_ok_and(|parser| parser.screen().bracketed_paste());
-        // The end marker inside the text would let the rest of it run as if typed.
-        let text = text.replace("\x1b[201~", "").replace("\r\n", "\r").replace('\n', "\r");
-        self.send(if bracketed { format!("\x1b[200~{text}\x1b[201~") } else { text }.as_bytes());
+        self.send(paste_bytes(text, bracketed).as_bytes());
     }
 
     pub fn text(&self) -> String {
@@ -293,9 +291,16 @@ fn key_bytes(key: &Keystroke, app: bool) -> Option<Vec<u8>> {
     Some(text.into_bytes())
 }
 
+/// Pasted text without control characters: an escape sequence in it could end the paste early
+/// and let the rest run as if it was typed.
+fn paste_bytes(text: &str, bracketed: bool) -> String {
+    let text: String = text.replace("\r\n", "\r").replace('\n', "\r").chars().filter(|c| !c.is_control() || matches!(c, '\t' | '\r')).collect();
+    if bracketed { format!("\x1b[200~{text}\x1b[201~") } else { text }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{UserTerminal, key_bytes};
+    use super::{UserTerminal, key_bytes, paste_bytes};
     use crate::theme::{Skin, theme};
     use gpui::Keystroke;
     use std::time::{Duration, Instant};
@@ -312,6 +317,13 @@ mod tests {
         assert_eq!(bytes("ctrl-right"), "\x1b[1;5C");
         assert_eq!(bytes("shift-tab"), "\x1b[Z");
         assert_eq!(bytes("ctrl-l"), "\x0c");
+    }
+
+    #[test]
+    fn a_paste_cannot_end_itself_early() {
+        let sent = paste_bytes("a\tb\r\nc\x1b[20\x1b[201~1~\u{9b}201~\x03 rm\n", true);
+        assert_eq!(sent, "\x1b[200~a\tb\rc[20[201~1~201~ rm\r\x1b[201~");
+        assert!(!paste_bytes("\x1b]0;x\x07", false).chars().any(char::is_control));
     }
 
     #[test]

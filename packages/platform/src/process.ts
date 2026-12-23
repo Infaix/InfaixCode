@@ -57,22 +57,25 @@ export function killTree(child: ChildProcess | undefined): void {
   }
 }
 
+/** A process we may not signal is still there. */
+export function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 /** Ends a process and waits until it is gone, so its files can be copied. */
 export async function stopProcess(pid: number | undefined): Promise<void> {
   if (!pid || pid === process.pid) return;
-  const gone = () => {
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch {
-      return true;
-    }
-  };
+  const gone = () => !isAlive(pid);
   if (await waitFor(gone, 3000, 100)) return;
   try {
     process.kill(pid, isWindows() ? "SIGKILL" : "SIGTERM");
   } catch {
-    return;
+    // gone already, or not ours to stop: the wait below tells which
   }
   if (!(await waitFor(gone, 5000, 100))) throw new Error(`process ${pid} did not stop`);
 }

@@ -1,5 +1,6 @@
 // Tool servers (Model Context Protocol over stdio). They run next to the engine, so a browser stays open between turns.
-// Only you can add one, in the app: a server list inside a project would let that project start programs here.
+// You add them, in the app: a server list inside a project would let that project start programs here.
+// (A command you approved for an agent runs as you, so it could add one too. See OD-30.)
 // Everything a server says (tool names, descriptions, results) is outside text. It never decides what may run:
 // each call goes through the same approval rules as every other tool.
 import { spawn } from "node:child_process";
@@ -8,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ApiError, ErrorCodes, createEvent } from "#contracts";
 import type { InfaixEvent, McpTool } from "#contracts";
-import { dataPath, isWindows, killTree, readJsonOrSetAside, shellCommand, writeJson } from "#platform";
+import { dataPath, isWindows, killTree, keepWhole, readJsonOrSetAside, shellCommand, writeJson } from "#platform";
 import { redactSecrets } from "#security";
 import { cleanEnv } from "./supervisor.ts";
 
@@ -87,7 +88,10 @@ class Connection {
     this.child.stderr!.setEncoding("utf8").on("data", (chunk: string) => (this.log = (this.log + chunk).slice(-2000)));
     this.child.stdin!.on("error", () => {});
     this.child.on("error", (err) => this.end(err.message));
-    this.child.on("close", (code) => this.end(redactSecrets(this.log.trim().split(/\r?\n/).slice(-3).join(" ")) || `it stopped with code ${code}`));
+    const stopped = (code: number | null) => this.end(redactSecrets(this.log.trim().split(/\r?\n/).slice(-3).join(" ")) || `it stopped with code ${code}`);
+    this.child.on("close", stopped);
+    // Something it started may hold its output open, and then "close" never comes. The last lines get a moment to arrive.
+    this.child.on("exit", (code) => setTimeout(stopped, 500, code).unref());
   }
 
   private read(chunk: string): void {
@@ -124,7 +128,10 @@ class Connection {
   }
 
   private write(message: unknown): void {
-    if (!this.closed) this.child.stdin!.write(`${JSON.stringify(message)}\n`);
+    if (this.closed) return;
+    // A server that asks and asks without reading the answers would fill our memory.
+    if (this.child.stdin!.writableLength > MAX_LINE) return this.close("it stopped reading");
+    this.child.stdin!.write(`${JSON.stringify(message)}\n`);
   }
 
   request(method: string, params: unknown, timeoutMs: number): Promise<Record<string, unknown>> {
@@ -184,7 +191,8 @@ export class McpHub {
   constructor(broadcast: (event: InfaixEvent) => void, file = dataPath("mcp.json")) {
     this.broadcast = broadcast;
     this.file = file;
-    this.configs = (readJsonOrSetAside<{ servers: ServerConfig[] }>(file)?.servers ?? []).filter((server) => NAME.test(server?.name ?? "") && Array.isArray(server.args));
+    const saved = readJsonOrSetAside<{ servers: ServerConfig[] }>(file);
+    this.configs = keepWhole(file, saved, [saved?.servers], (server: ServerConfig) => NAME.test(server.name ?? "") && typeof server.command === "string" && Array.isArray(server.args) && server.args.every((arg) => typeof arg === "string"))[0];
   }
 
   list(): ServerView[] {
@@ -210,14 +218,16 @@ export class McpHub {
     const command = preset?.command ?? (typeof input.command === "string" ? input.command.trim() : (old?.command ?? ""));
     if (!command) throw new ApiError(ErrorCodes.BAD_REQUEST, "'command' is required");
     const args = preset?.args() ?? (Array.isArray(input.args) ? input.args.filter((arg): arg is string => typeof arg === "string").slice(0, 40) : (old?.args ?? []));
+    const changed = !old || old.command !== command.slice(0, 500) || old.args.join("\0") !== args.map((arg) => arg.slice(0, 1000)).join("\0");
     const config: ServerConfig = {
       name,
       command: command.slice(0, 500),
       args: args.map((arg) => arg.slice(0, 1000)),
       enabled: typeof input.enabled === "boolean" ? input.enabled : (old?.enabled ?? false),
-      askFirst: typeof input.askFirst === "boolean" ? input.askFirst : (old?.askFirst ?? true),
+      // "Don't ask" was said about one program. Another program under the same name asks again.
+      askFirst: typeof input.askFirst === "boolean" ? input.askFirst : changed || old.askFirst,
     };
-    const restart = !old || old.command !== config.command || old.args.join("\0") !== config.args.join("\0") || !config.enabled;
+    const restart = changed || !config.enabled;
     this.configs = [...this.configs.filter((other) => other !== old), config];
     this.write();
     if (restart) this.halt(name);

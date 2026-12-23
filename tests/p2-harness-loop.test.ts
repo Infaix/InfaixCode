@@ -296,10 +296,11 @@ describe("gate replies", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ix-gate-"));
     let hang = false;
     let cancelled = false;
+    let reached = false;
     const provider = createServer((req, res) => {
       if (req.url === "/api/tags") return res.end(JSON.stringify({ models: [{ name: "m" }] }));
       req.resume();
-      if (hang) return void res.on("close", () => (cancelled = true));
+      if (hang) return void (res.on("close", () => (cancelled = true)), (reached = true));
       res.end(JSON.stringify(say("cut", "length")));
     });
     await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
@@ -325,7 +326,8 @@ describe("gate replies", () => {
       hang = true;
       const stop = new AbortController();
       const pending = post("/v1/chat/completions", token, chat, stop.signal).catch(() => undefined);
-      setTimeout(() => stop.abort(), 200);
+      assert.ok(await waitFor(() => reached, 15_000, 20), "the request never reached the provider");
+      stop.abort();
       await pending;
       assert.ok(await waitFor(() => cancelled, 5_000, 50), "provider request kept running after the client stopped");
       const usage = async () => (await (await fetch(`http://127.0.0.1:${port}/admin/usage?sessionId=s1`, { headers: { authorization: `Bearer ${admin}` } })).json()) as any[];

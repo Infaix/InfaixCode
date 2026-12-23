@@ -41,6 +41,9 @@ interface RunState {
 
 const runs = new Map<string, RunState>();
 
+/** Is an agent working right now, in any session? */
+export const anyRun = () => runs.size > 0;
+
 export function cleanEnv(): Record<string, string | undefined> {
   const allowed = [
     "PATH",

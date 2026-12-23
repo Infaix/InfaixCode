@@ -22,6 +22,7 @@ import {
 } from "#platform";
 import { acquireLock, releaseLock, removeDiscovery, writeDiscovery } from "./discovery.ts";
 import { createHandler, mcpFor, missionsFor, teamFor, type EngineState } from "./server.ts";
+import { stopChecks } from "./missions.ts";
 import { shutdownRuns } from "./supervisor.ts";
 
 const VERSION = "0.1.0";
@@ -136,6 +137,7 @@ async function main(): Promise<void> {
     teamFor(state).close();
     mcpFor(state).close();
     shutdownRuns(deps);
+    stopChecks();
     server.close();
     removeDiscovery();
     releaseLock();

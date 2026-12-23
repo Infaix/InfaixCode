@@ -3,10 +3,11 @@
 // repeated failure stops it), open-cowork's loop guard (identical results in a row mean stuck),
 // DS-Bot's bounded transient retry with the retry time stored on the record so it survives restart.
 import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import { ApiError, ErrorCodes, createEvent, ulid } from "#contracts";
 import type { InfaixEvent } from "#contracts";
-import { dataPath, killTree, readJson, shellCommand, writeJson } from "#platform";
+import { dataPath, killTree, readJson, shellCommand, writeJson, isWindows } from "#platform";
 import { redactSecrets } from "#security";
 import { cleanEnv } from "./supervisor.ts";
 
@@ -133,6 +134,9 @@ export class MissionRunner {
     return mission;
   }
 
+  /** Stops the check command a mission is waiting for. */
+  private commands = new Map<string, AbortController>();
+
   stop(id: string): Mission {
     const m = this.missions.get(id);
     if (!m) throw new ApiError(ErrorCodes.NOT_FOUND, "mission not found", 404);
@@ -142,6 +146,7 @@ export class MissionRunner {
       this.set(m, { status: "stopped", reason: "stopped by you", retryAt: undefined });
       // Stopping the loop also stops the turn it is running, so nothing keeps spending.
       if (wasActive) this.deps.abort(m.sessionId);
+      this.commands.get(id)?.abort();
     }
     return m;
   }
@@ -290,15 +295,37 @@ export class MissionRunner {
     }
     const root = this.deps.projectRootOf(m.sessionId);
     if (!root || !this.deps.trusted(root)) return { passed: false, output: "check skipped: the project is no longer trusted" };
-    return runCheck(m.check, root);
+    const command = new AbortController();
+    this.commands.set(m.id, command);
+    try {
+      return await runCheck(m.check, root, command.signal);
+    } finally {
+      this.commands.delete(m.id);
+    }
   }
 }
 
-export function runCheck(command: string, cwd: string, timeoutMs = CHECK_TIMEOUT_MS): Promise<{ passed: boolean; output: string }> {
+const checks = new Set<ChildProcess>();
+export const checksRunning = () => checks.size > 0;
+/** The engine is closing: a command must not go on without it. */
+export function stopChecks(): void {
+  for (const child of checks) killTree(child);
+}
+
+export function runCheck(command: string, cwd: string, signal?: AbortSignal, timeoutMs = CHECK_TIMEOUT_MS): Promise<{ passed: boolean; output: string }> {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve({ passed: false, output: "stopped" });
     const sh = shellCommand(command);
     // Same trimmed environment as the agent worker: no engine tokens or provider keys reach the check.
-    const child = spawn(sh.file, sh.args, { cwd, env: cleanEnv(), windowsHide: true, windowsVerbatimArguments: sh.windowsVerbatimArguments, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(sh.file, sh.args, { cwd, env: cleanEnv(), windowsHide: true, windowsVerbatimArguments: sh.windowsVerbatimArguments, stdio: ["ignore", "pipe", "pipe"], detached: !isWindows() });
+    checks.add(child);
+    const stop = () => killTree(child);
+    signal?.addEventListener("abort", stop, { once: true });
+    const over = () => {
+      clearTimeout(timer);
+      checks.delete(child);
+      signal?.removeEventListener("abort", stop);
+    };
     let out = "";
     const add = (b: Buffer) => {
       out += b.toString("utf8");
@@ -311,11 +338,11 @@ export function runCheck(command: string, cwd: string, timeoutMs = CHECK_TIMEOUT
       out += `\n[check timed out after ${Math.round(timeoutMs / 1000)}s]`;
     }, timeoutMs);
     child.on("error", (err) => {
-      clearTimeout(timer);
+      over();
       resolve({ passed: false, output: redactSecrets(`check could not start: ${err.message}`) });
     });
     child.on("close", (code) => {
-      clearTimeout(timer);
+      over();
       resolve({ passed: code === 0, output: redactSecrets(`exit ${code}\n${out.trim()}`) });
     });
   });

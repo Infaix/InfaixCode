@@ -7,6 +7,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { apply, backup, check, finish } from "../apps/updater/src/update.ts";
 import type { Build } from "../apps/updater/src/update.ts";
@@ -106,6 +107,83 @@ describe("updater", () => {
     await assert.rejects(apply(mine, quiet, bad), /it broke.*still works/);
     assert.equal(fs.readFileSync(program(), "utf8"), "old program");
     assert.equal(read("a.txt"), "typed meanwhile");
+  });
+
+  it("cleans up after an update that was cut off, and then updates", async () => {
+    const head = git(mine, "rev-parse", "HEAD");
+    release({ "a.txt": "two" }, "second");
+    put(mine, "b.txt", "my edit");
+    // The state left by a power cut while the new version was being built.
+    git(mine, "fetch", "-q");
+    git(mine, "merge", "-q", "--ff-only", "origin/main");
+    fs.renameSync(program(), `${program()}.old`);
+    const journal = { pid: 0, startedAt: Date.now(), before: head, to: git(mine, "rev-parse", "HEAD"), moved: [[program(), `${program()}.old`]] };
+    put(mine, ".git/infaix-update.json", JSON.stringify(journal));
+    const both = await Promise.all([check(mine), check(mine)]);
+    assert.ok(both.some((found) => found.state === "available"));
+    assert.equal((await check(mine)).state, "available");
+    assert.deepEqual([git(mine, "rev-parse", "HEAD"), read("a.txt"), read("b.txt"), fs.readFileSync(program(), "utf8")], [head, "one", "my edit", "old program"]);
+    await apply(mine, quiet, good);
+    assert.deepEqual([read("a.txt"), fs.readFileSync(program(), "utf8")], ["two", "new program"]);
+    assert.ok(!fs.existsSync(path.join(mine, ".git/infaix-update.json")));
+  });
+
+  it("installs one update at a time, with a working program in place all along", async () => {
+    release({ "a.txt": "two" }, "second");
+    const slow: Build = async (repo, manifest, line) => {
+      assert.equal(fs.readFileSync(program(), "utf8"), "old program");
+      assert.match((await check(repo)).reason!, /already being installed/);
+      assert.equal((await apply(repo, quiet, good)).state, "blocked");
+      assert.equal(read("a.txt"), "two", "the second one undid the first");
+      return good(repo, manifest, line);
+    };
+    assert.equal((await apply(mine, quiet, slow)).state, "current");
+    assert.equal(fs.readFileSync(program(), "utf8"), "new program");
+  });
+
+  it("refuses when a rename or an ignored file of yours would be lost", async () => {
+    git(theirs, "mv", "b.txt", "c.txt");
+    release({ "local.cfg": "theirs" }, "rename");
+    put(mine, ".git/info/exclude", "local.cfg");
+    put(mine, "local.cfg", "mine");
+    put(mine, "b.txt", "my edit");
+    const found = await check(mine);
+    assert.equal(found.state, "blocked");
+    assert.match(found.reason!, /b\.txt/);
+    assert.match(found.reason!, /local\.cfg/);
+  });
+
+  it("does not stop an engine while an agent works", async () => {
+    let answer = 409;
+    const engine = http.createServer((req, res) => res.writeHead(req.url === "/v1/shutdown" ? answer : 200).end('{"service":"infaix-engine"}')).listen(0, "127.0.0.1");
+    await once(engine, "listening");
+    const child = spawnNode(fileURLToPath(new URL("./fixtures/idle.mjs", import.meta.url)), { stdio: "ignore" });
+    try {
+      put(process.env.INFAIX_HOME!, "run/engine.json", JSON.stringify({ port: (engine.address() as { port: number }).port, pid: child.pid }));
+      await assert.rejects(finish("test", quiet), /still working/);
+      answer = 500;
+      await assert.rejects(finish("test", quiet), /did not agree/);
+      assert.equal(child.exitCode, null);
+    } finally {
+      killTree(child);
+      engine.closeAllConnections();
+      engine.close();
+    }
+  });
+
+  it("backs up a database that is still in use as one whole file", () => {
+    fs.mkdirSync(process.env.INFAIX_HOME!, { recursive: true });
+    const live = new DatabaseSync(path.join(process.env.INFAIX_HOME!, "infaix.db"));
+    try {
+      live.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (7);");
+      const saved = backup("live");
+      assert.deepEqual(fs.readdirSync(saved), ["infaix.db"]);
+      const copy = new DatabaseSync(path.join(saved, "infaix.db"));
+      assert.equal(copy.prepare("SELECT x FROM t").get()!.x, 7);
+      copy.close();
+    } finally {
+      live.close();
+    }
   });
 
   it("leaves other programs alone, and does not copy data of an engine too busy to answer", async () => {

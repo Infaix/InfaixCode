@@ -40,6 +40,9 @@ describe("tool servers", () => {
       assert.ok(!(await hub.call("test", "env", {})).output.includes("NVIDIA_API_KEY"));
       hub.save("test", { askFirst: false });
       assert.equal((await hub.tools()).allow.length, 3);
+      assert.equal(hub.save("test", { enabled: true }).askFirst, false, "the same program keeps your choice");
+      assert.equal(hub.save("test", { command: process.execPath, args: [server, "other"] }).askFirst, true, "another program asks again");
+      hub.save("test", { args: [server], askFirst: false });
       const crashed = await hub.call("test", "crash", {});
       assert.match(crashed.output, /stopped with code 3/);
       assert.equal(hub.list().at(-1)!.state, "failed");
@@ -126,7 +129,7 @@ it("an approval for a tool server shows every argument, declared or not", async 
   assert.match(shown, /depth: 2/);
   assert.match(shown, /command: rm -rf x/);
   assert.match(shown, /extra: .*evil/);
-  assert.doesNotMatch(shown, /path/); // has a field of its own
+  assert.match(shown, /path: a/, "a client may show only one of the fields it has a place for");
   assert.match(changePreview("mcp__files__run", { path: { odd: 1 } }, properties), /odd/);
   assert.equal(changePreview("bash", { command: "ls", path: "made up" }, { command: {} }), "");
 });

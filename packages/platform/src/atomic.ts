@@ -10,7 +10,8 @@ export interface WriteOptions {
 export function writeFileAtomic(file: string, data: string, opts: WriteOptions = {}): void {
   ensureDir(path.dirname(file));
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, data, { encoding: "utf8", mode: opts.mode ?? 0o600 });
+  // Flushed before the rename: a power cut must not leave an empty file where a good one was.
+  fs.writeFileSync(tmp, data, { encoding: "utf8", mode: opts.mode ?? 0o600, flush: true });
   try {
     fs.chmodSync(tmp, opts.mode ?? 0o600);
   } catch {
@@ -42,6 +43,23 @@ export function readJsonOrSetAside<T>(file: string): T | undefined {
     fs.renameSync(file, `${file}.damaged-${Date.now()}`);
     return undefined;
   }
+}
+
+/**
+ * The entries of each list that have the right shape. When something does not, the file is copied first, so saving
+ * the rest never loses it.
+ */
+export function keepWhole<T extends object>(file: string, saved: unknown, lists: unknown[], whole: (entry: T) => boolean): T[][] {
+  let damaged = saved !== undefined && (typeof saved !== "object" || saved === null || Array.isArray(saved));
+  const kept = lists.map((list) => {
+    if (list === undefined) return [];
+    if (!Array.isArray(list)) return (damaged = true), [];
+    const good = list.filter((entry) => entry !== null && typeof entry === "object" && whole(entry as T)) as T[];
+    if (good.length !== list.length) damaged = true;
+    return good;
+  });
+  if (damaged) fs.copyFileSync(file, `${file}.damaged-${Date.now()}`);
+  return kept;
 }
 
 export function writeJson(file: string, value: unknown, opts: WriteOptions = {}): void {

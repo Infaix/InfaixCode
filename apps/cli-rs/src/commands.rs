@@ -121,7 +121,7 @@ fn mcp(client: &Client, args: &[String]) -> Result<(), String> {
         }
         "add" => {
             let command = args.get(2).ok_or(USAGE)?;
-            client.put(&path(name()?), json!({ "command": command, "args": args[3..], "enabled": true }))?;
+            client.put(&path(name()?), json!({ "command": command, "args": args[3..], "enabled": true, "askFirst": true }))?;
             println!("added {}. Agents ask before they use it", name()?);
         }
         "rm" => {

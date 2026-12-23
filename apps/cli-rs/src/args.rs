@@ -130,7 +130,7 @@ Usage:
   infaix attach <id>           Attach to an existing session
   infaix doctor                Diagnostics
   infaix acp                   Agent Client Protocol on stdio (editor bridge)
-  infaix update [--check]      Get the newest version. Your data stays
+  infaix update [--check|--finish]  Get the newest version. Your data stays
   infaix trace <session id>    What ran, how long it took, what it cost
   infaix flows                 List team flows
   infaix flows run <name> [task]

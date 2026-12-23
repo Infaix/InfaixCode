@@ -50,6 +50,11 @@ describe("editor files", () => {
       fs.writeFileSync(file("keys/mine.txt"), "made up");
       assert.throws(() => openProjectFile(root(), "keys/mine.txt"), /keys folder/);
       assert.throws(() => listProjectFiles(root(), "keys"), /keys folder/);
+      fs.mkdirSync(file("run"));
+      fs.writeFileSync(file("run/gate-admin.token"), "made up");
+      fs.writeFileSync(file("secrets.json"), "{}");
+      assert.throws(() => openProjectFile(root(), "run/gate-admin.token"), /access tokens/);
+      assert.throws(() => openProjectFile(root(), "secrets.json"), /access tokens/);
     } finally {
       if (home === undefined) delete process.env.INFAIX_HOME;
       else process.env.INFAIX_HOME = home;

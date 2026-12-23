@@ -50,12 +50,13 @@ On a Mac, read Cmd for Ctrl (except Ctrl+Space and Ctrl+Tab).
 The Update button appears in the title bar when GitHub has something new. Settings, Updates and about, checks by hand; `infaix update` does the same in a terminal. It needs git and Rust, because it builds the new version on your computer.
 
 - It only moves forward to what GitHub has. It stops and says why when you edited a file the update changes, or have commits GitHub does not.
-- A version that does not build is undone, and the old program is put back.
+- A version that does not build is undone, and the old program is put back. An update that was cut off (a crash, a power cut) is cleaned up the next time the app looks for updates.
+- One update runs at a time, and the engine is not stopped while an agent works.
 - Before the new version opens your data, sessions, settings and the spend record are copied to `~/.infaix/backups` (the last five are kept). Keys are never copied.
 
 ## Team flows
 
-Add teammates with a job, then steps: an agent step, a check (a command; needs Trust folder), or your OK. Drag from a dot under a step to join it to another. A step can repeat six times, so a loop back always ends. Results move along the lines. Flows can also run on a schedule while the app or engine is running. Everything is in `~/.infaix/team.json`.
+Add teammates with a job, then steps: an agent step, a check (a command; needs Trust folder), or your OK. Drag from a dot under a step to join it to another. A step can repeat six times, so a loop back always ends. Results move along the lines. At most three steps work in one folder at once, and six over all flows; the rest wait. Flows can also run on a schedule while the app or engine is running. Everything is in `~/.infaix/team.json`.
 
 ## Tool servers
 

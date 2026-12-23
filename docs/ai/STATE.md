@@ -40,6 +40,14 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
+### 2026-12-23 — review fixes for 2eb8be5 (Claude)
+- Two haiku reviews plus the automatic one on `2eb8be5`; every finding was checked in the code first. A third reviewer checked the fixes and found four small gaps, fixed with tests; only those last four have had no review.
+- Updater: journal and lock in `.git/infaix-update.json`, clean up of a cut-off update on the next check, old program stays in place while building, ignored files and renames count as clashes, backup with `VACUUM INTO`, `POST /v1/shutdown` answers 409 while an agent or check works. `infaix update --finish`.
+- Flows: limits over all runs (3 per folder, 6 in total), Stop ends commands, random tag around results, memory only from the closing lines, entries with a wrong shape are set aside.
+- Tool servers: a changed program asks again; approvals list every argument. Editor: `run/` and `secrets.json` are closed too. Terminal: control characters removed from a paste. Rust apps no longer look for the engine in the current folder.
+- Known, not changed: teammate memory is shared across projects; scheduled flows open a new session per run and nothing deletes old ones; a restart sends unfinished agent steps again; hard links are not detected by the editor guard; on Mac and Linux a hook that times out may leave its own child processes running.
+- `hf-07` "timeout recorded and fast" missed its 2 s limit when the whole suite ran on a busy computer (0.8 s alone, same with and without the new flush). The hook now sleeps 60 s and must be stopped within 15 s. The mission test in `p2-skills-missions` gave up after 3 s for the same reason; it now waits up to 20 s. "cancels the provider request" in `p2-harness-loop` stopped after a fixed 200 ms, sometimes before the gate had called the provider; it now stops once the provider has the request.
+
 ### 2026-12-23 — editor, team flows, tool servers, updater, CLI redesign, Activity (Claude)
 - Desktop Dev tab: real editor (`buffer.rs`, `editor.rs`, `syntax.rs`, `workspace.rs`), agent bar with a tab per agent, terminal emulator (`term.rs`), Activity pane (`activity.rs`) with go back to a message. `PUT /v1/file` refuses with 409 when the file changed on disk.
 - Cowork: team flows (`team.ts`, `flow_view.rs`) next to the goal loop. A command that was running when the engine stopped is not run again by itself.

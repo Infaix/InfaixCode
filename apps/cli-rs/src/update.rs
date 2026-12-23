@@ -32,7 +32,8 @@ fn run(command: &str) -> Result<Value, String> {
 }
 
 pub fn run_update(args: &[String]) -> i32 {
-    match update(args.iter().any(|arg| arg == "--check")) {
+    let has = |name: &str| args.iter().any(|arg| arg == name);
+    match if has("--finish") { finish() } else { update(has("--check")) } {
         Ok(text) => {
             println!("{text}");
             0
@@ -42,6 +43,11 @@ pub fn run_update(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+fn finish() -> Result<String, String> {
+    let saved = run("finish")?;
+    Ok(format!("Updated. Your data was backed up to {}.", saved.get("backup").and_then(Value::as_str).unwrap_or("the backups folder")))
 }
 
 fn update(only_check: bool) -> Result<String, String> {
@@ -54,9 +60,6 @@ fn update(only_check: bool) -> Result<String, String> {
         Some("blocked") => Err(found.get("reason").and_then(Value::as_str).unwrap_or("this copy cannot be updated").to_string()),
         Some("available") => Ok("A new version is there. Run infaix update to get it. Your data is kept.".into()),
         _ if commits.is_empty() => Ok("You have the latest version.".into()),
-        _ => {
-            let saved = run("finish")?;
-            Ok(format!("Updated. Your data was backed up to {}.", saved.get("backup").and_then(Value::as_str).unwrap_or("the backups folder")))
-        }
+        _ => finish().map_err(|err| format!("{err}\nOr run infaix update --finish when it is done.")),
     }
 }

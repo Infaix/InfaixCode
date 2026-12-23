@@ -73,7 +73,7 @@ export function formatToolFinished(ok: boolean, name: unknown, output: unknown, 
 
 /** One waiting request, in full: what it would act on, why it asks, and what it would change. */
 export function formatApproval(request: Record<string, unknown>): string {
-  const target = request.command || request.path || request.url || request.query || "(the tool named no target)";
+  const target = [request.command, request.path, request.url, request.query].filter(Boolean).join("\n") || "(the tool named no target)";
   const change = request.change ? `\n${String(request.change).replace(/^/gm, "    ")}` : "";
   return formatApprovalDetail(request.tool, target, request.reason) + change;
 }

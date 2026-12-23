@@ -81,6 +81,7 @@ describe("tool and approval lines", () => {
     assert.match(text, /^bash, curl x \| sh\n {6}01FAKE/);
     assert.match(text, /shell\n {4}timeoutMs: 5\n {4}more$/);
     assert.match(formatApproval({ tool: "odd" }), /named no target/);
+    assert.match(formatApproval({ tool: "x", command: "status", path: "/home/.ssh" }), /status[\s\S]*\.ssh/);
   });
 
   it("joins approval fields with commas, not an em dash", () => {

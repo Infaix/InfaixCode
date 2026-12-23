@@ -27,12 +27,12 @@ import { redactSecrets } from "#security";
 import { dataPath, ensureKeysFolder, keysFilePath, keysFolder, openPath, pickFolder } from "#platform";
 import { listProjectFiles, mentionProjectFiles, openProjectFile, readProjectFile, requireProjectDir, saveProjectFile } from "./files.ts";
 import { sessionTrace } from "./trace.ts";
-import { abortRun as abortSessionRun, decideToolApproval, getRun, startRun, type RunOutcome, type SupervisorDeps } from "./supervisor.ts";
+import { abortRun as abortSessionRun, anyRun, decideToolApproval, getRun, startRun, type RunOutcome, type SupervisorDeps } from "./supervisor.ts";
 import { assertModeAllowed, checkpointForTurn, engineHook, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
 import { listSkills, pinnedSkillText, skillBody } from "./skills.ts";
 import { McpHub } from "./mcp.ts";
 import { Team } from "./team.ts";
-import { MissionRunner } from "./missions.ts";
+import { MissionRunner, checksRunning } from "./missions.ts";
 import { IdempotencyKeys } from "./idempotency.ts";
 
 const VERSION = "0.1.0";
@@ -476,6 +476,7 @@ export function createHandler(state: EngineState) {
 
       // For the updater: stops cleanly, so missions resume with the next start.
       if (pathname === "/v1/shutdown" && req.method === "POST") {
+        if (anyRun() || checksRunning()) throw new ApiError(ErrorCodes.CONFLICT, "an agent is still working", 409);
         res.on("finish", () => setImmediate(() => state.shutdown?.()));
         sendJson(res, 200, { ok: true });
         return;

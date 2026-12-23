@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ApiError, ErrorCodes } from "#contracts";
-import { keysFolder, toPosix, writeFileAtomic } from "#platform";
+import { dataPath, keysFolder, toPosix, writeFileAtomic } from "#platform";
 import { resolveWithin } from "#security";
 
 const SKIP_DIRS = new Set([".git", "node_modules"]);
@@ -30,16 +30,21 @@ function requireRoot(root: string): string {
   return real;
 }
 
+/** Keys and access tokens stay out of the editor, also when the project is your whole home folder. */
 function assertNotKeysFolder(target: string): void {
-  const folder = keysFolder();
-  if (!fs.existsSync(folder)) return;
-  // The native call also expands short Windows names such as CEWET~1.
-  const keys = fs.realpathSync.native(folder);
-  const relative = path.relative(keys, fs.existsSync(target) ? fs.realpathSync.native(target) : target);
-  const inside = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-  if (inside) {
-    throw new ApiError(ErrorCodes.BAD_REQUEST, "the keys folder is not a project workspace");
+  const real = realPath(target);
+  for (const secret of [keysFolder(), dataPath("run"), dataPath("secrets.json")]) {
+    const relative = path.relative(realPath(secret), real);
+    if (relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))) {
+      throw new ApiError(ErrorCodes.BAD_REQUEST, "the keys folder and access tokens cannot be opened here");
+    }
   }
+}
+
+/** The native call also expands short Windows names such as CEWET~1. For a new file, its folder is what counts. */
+function realPath(target: string): string {
+  const parent = path.dirname(target);
+  return fs.existsSync(target) || parent === target ? fs.realpathSync.native(target) : path.join(realPath(parent), path.basename(target));
 }
 
 export function requireProjectDir(root: string): string {

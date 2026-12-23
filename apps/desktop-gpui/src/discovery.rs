@@ -83,15 +83,13 @@ pub fn node() -> PathBuf {
     }
 }
 
+/// Only where this program was built or put. Never the current folder: a project there could bring its own engine.
 pub fn find_repo_root() -> Option<PathBuf> {
     let mut starts = Vec::new();
     if let Ok(exe) = env::current_exe() {
         starts.push(exe);
     }
     starts.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    if let Ok(cwd) = env::current_dir() {
-        starts.push(cwd);
-    }
     for start in starts {
         let mut dir = if start.is_file() {
             start.parent()?.to_path_buf()

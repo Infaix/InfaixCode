@@ -1536,7 +1536,7 @@ fn apply_event(app: &mut App, event: &Value) {
                 tool: tool.clone(),
                 command: field("command"),
                 path: field("path"),
-                url: if field("url").is_empty() { field("query") } else { field("url") },
+                url: [field("url"), field("query")].into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n"),
                 change: field("change"),
                 reason: field("reason"),
                 scroll: Default::default(),
