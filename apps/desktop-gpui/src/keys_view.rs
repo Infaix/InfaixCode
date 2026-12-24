@@ -1,7 +1,7 @@
 //! API keys: paste one, it is saved on this computer by the gate, and the models it opens show up. The app never
 //! gets a saved key back, only whether there is one.
 use super::*;
-use widgets::control;
+use widgets::{control, toggle};
 
 #[derive(Clone, Default)]
 pub(crate) struct Provider {
@@ -30,13 +30,15 @@ pub(crate) struct Keys {
     pub reading: bool,
     /// What the check of the setup found: name, fine or not, details. Empty while it runs.
     pub checks: Option<Vec<(String, bool, String)>>,
+    /// Providers that a plan or free access can cover: their id by kind, and whether the user said so.
+    pub plans: HashMap<String, (String, bool)>,
 }
 
 impl Keys {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         let field = cx.new(|cx| TextInput::secret("Paste the key here", cx));
         cx.observe(&field, |_, _, cx| cx.notify()).detach();
-        Self { list: None, file: String::new(), open: None, field, busy: HashSet::new(), said: HashMap::new(), reading: false, checks: None }
+        Self { list: None, file: String::new(), open: None, field, busy: HashSet::new(), said: HashMap::new(), reading: false, checks: None, plans: HashMap::new() }
     }
 }
 
@@ -77,6 +79,7 @@ impl Shell {
     pub(crate) fn load_keys(&mut self) {
         self.send_cmd(Cmd::Side { method: "GET", path: "/v1/providers/catalog".into(), body: Value::Null, what: "keys-list".into() });
         self.send_cmd(Cmd::Side { method: "GET", path: "/v1/keys".into(), body: Value::Null, what: "keys-file".into() });
+        self.send_cmd(Cmd::Side { method: "GET", path: "/v1/providers".into(), body: Value::Null, what: "plans".into() });
     }
 
     /// Checks that every part the app needs is there.
@@ -140,6 +143,18 @@ impl Shell {
             ("keys-list", Ok(body)) => {
                 self.load_errors.remove("keys");
                 self.keys.list = Some(read_providers(&body));
+            }
+            ("order" | "order-tried" | "order-woken", answer) => self.order_answer(&what, answer),
+            ("plans", Ok(body)) => {
+                let row = |row: &Value| Some((row["kind"].as_str()?.to_string(), (row["id"].as_str()?.to_string(), row["plan"].as_bool().unwrap_or(false))));
+                self.keys.plans = body.as_array().into_iter().flatten().filter(|row| row["planAllowed"].as_bool() == Some(true)).filter_map(row).collect();
+            }
+            ("plan-set", answer) => {
+                if let Err(err) = answer {
+                    self.toast(format!("That was not saved: {err}"), Tone::Danger);
+                }
+                self.load_keys();
+                self.load_order();
             }
             ("keys-list", Err(err)) => drop(self.load_errors.insert("keys", err)),
             ("keys-file", Ok(body)) => self.keys.file = body["file"].as_str().unwrap_or("").to_string(),
@@ -363,6 +378,25 @@ impl Shell {
                         }))),
                 )
                 .when(row.hint.ends_with('…'), |el| el.child(div().pl(px(20.)).text_size(px(12.)).text_color(t.muted).child(format!("It usually starts with {}", row.hint.trim_end_matches('…')))))
+            })
+            .when_some(self.keys.plans.get(&row.kind).filter(|_| ready).cloned(), |el, (id, on)| {
+                let (name, about) = if row.kind == "nvidia" {
+                    ("I have free access", "NVIDIA lists no prices, so the app refuses its models until you say this. At most 40 requests a minute.")
+                } else {
+                    ("I pay for this plan", "Its models then count as covered. Leave \"Use balance\" off at OpenCode: with it on, they charge you after the limit, and this app cannot see that.")
+                };
+                el.child(
+                    div()
+                        .pl(px(20.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(div().flex_1().min_w_0().child(div().text_size(px(13.)).child(name)).child(div().text_size(px(12.)).text_color(t.muted).child(about)))
+                        .child(toggle(t, SharedString::from(format!("plan-{}", row.kind)), name, on).on_click(cx.listener(move |this, _, _, cx| {
+                            this.send_cmd(Cmd::Side { method: "PUT", path: format!("/v1/providers/{id}"), body: json!({ "plan": !on }), what: "plan-set".into() });
+                            cx.notify();
+                        }))),
+                )
             })
             .when_some(self.keys.said.get(&row.kind), |el, (ok, text)| el.child(control(t, SharedString::from(format!("key-said-{}", row.kind)), text.clone()).cursor_default().role(gpui::Role::Status).pl(px(20.)).text_size(px(12.)).text_color(if *ok { t.ok } else { t.danger }).child(text.clone())))
             .into_any_element()

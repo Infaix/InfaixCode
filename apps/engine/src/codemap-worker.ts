@@ -46,6 +46,7 @@ for (const file of files) {
       continue;
     }
     if (!stat.isFile()) continue;
+    if (stat.nlink > 1) assertNotKeysFolder(full);
     const text = stat.size > MAX_FILE ? "" : fs.readFileSync(full, "utf8");
     now[file] = { stamp, lines: text ? text.split("\n").length : 0, refs: refsOf(file, text) };
     fresh[file] = now[file];
@@ -61,6 +62,7 @@ for (const file of files) {
 const read = (file: string) => {
   try {
     const stat = fs.lstatSync(path.join(root, file));
+    if (stat.nlink > 1) assertNotKeysFolder(path.join(root, file));
     return stat.isFile() && stat.size <= MAX_FILE ? fs.readFileSync(path.join(root, file), "utf8") : "";
   } catch {
     return "";

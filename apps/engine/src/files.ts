@@ -39,6 +39,18 @@ export function assertNotKeysFolder(target: string): void {
       throw new ApiError(ErrorCodes.BAD_REQUEST, "the keys folder and access tokens cannot be opened here");
     }
   }
+  if (fs.existsSync(real)) assertNotLinkedSecret(real);
+}
+
+/** A hard link is a second name for the same file, so no path gives it away. */
+function assertNotLinkedSecret(target: string): void {
+  const stat = fs.statSync(target, { bigint: true });
+  if (!stat.isFile() || stat.nlink < 2n) return;
+  const inside = (folder: string) => (fs.existsSync(folder) ? fs.readdirSync(folder).map((name) => path.join(folder, name)) : []);
+  for (const secret of [...inside(keysFolder()), ...inside(dataPath("run")), dataPath("secrets.json")]) {
+    const other = fs.statSync(secret, { bigint: true, throwIfNoEntry: false });
+    if (other && other.ino === stat.ino && other.dev === stat.dev) throw new ApiError(ErrorCodes.BAD_REQUEST, "the keys folder and access tokens cannot be opened here");
+  }
 }
 
 /** The native call also expands short Windows names such as CEWET~1. For a new file, its folder is what counts. */

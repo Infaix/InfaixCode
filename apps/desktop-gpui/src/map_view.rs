@@ -505,11 +505,17 @@ impl Shell {
         if !from.is_empty() {
             text += &format!(" It is used by: {}. Say what would break there if it changed.", list(&from));
         }
-        self.tell_agent(&agent_edits::quoted(&text), window, cx);
+        self.tell_agent(&text, window, cx);
     }
 
-    /// Puts words into the agent's message box, for you to read and send.
+    /// Puts words into the agent's message box, for you to read and send. They may hold file names and program
+    /// output, so "@" names in them attach nothing.
     pub(crate) fn tell_agent(&mut self, words: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.put_in_box(&agent_edits::harmless(words), window, cx);
+    }
+
+    /// Only for words that are written in this program: here "@" names count.
+    pub(crate) fn put_in_box(&mut self, words: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != Tab::Dev {
             self.set_tab(Tab::Dev);
         }

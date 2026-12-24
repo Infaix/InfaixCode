@@ -55,6 +55,12 @@ describe("editor files", () => {
       fs.writeFileSync(file("secrets.json"), "{}");
       assert.throws(() => openProjectFile(root(), "run/gate-admin.token"), /access tokens/);
       assert.throws(() => openProjectFile(root(), "secrets.json"), /access tokens/);
+      // A hard link gives the same file an innocent name.
+      fs.linkSync(file("run/gate-admin.token"), file("notes.txt"));
+      assert.throws(() => openProjectFile(root(), "notes.txt"), /access tokens/);
+      fs.writeFileSync(file("plain.txt"), "fine");
+      fs.linkSync(file("plain.txt"), file("plain2.txt"));
+      assert.equal(openProjectFile(root(), "plain2.txt").text, "fine");
     } finally {
       if (home === undefined) delete process.env.INFAIX_HOME;
       else process.env.INFAIX_HOME = home;

@@ -323,7 +323,7 @@ Headless options:
       return 1;
     }
     case "app": {
-      console.log(`${client.baseUrl}/app?token=${encodeURIComponent(discovery.token)}`);
+      console.log(`${client.baseUrl}/app#token=${encodeURIComponent(discovery.token)}`);
       return 0;
     }
 

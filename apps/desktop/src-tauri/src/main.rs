@@ -148,7 +148,7 @@ fn ensure_engine() -> Result<Discovery, String> {
 
 fn app_url(discovery: &Discovery) -> String {
     format!(
-        "http://127.0.0.1:{}/app?token={}",
+        "http://127.0.0.1:{}/app#token={}",
         discovery.port,
         percent_encode(&discovery.token)
     )

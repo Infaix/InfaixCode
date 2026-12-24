@@ -343,7 +343,7 @@ impl Shell {
         }
         if line.ok == Some(false) {
             let words = format!("This went wrong: {tool} {target}\n{}\nFind out why, and fix it.", activity::last_part(&line.text));
-            out.push(small(format!("tool-fix-{}", line.id), "Ask to fix it").tooltip(tip(t, "Puts what went wrong into the message box")).on_click(cx.listener(move |this, _, window, cx| this.tell_agent(&agent_edits::quoted(&words), window, cx))).into_any_element());
+            out.push(small(format!("tool-fix-{}", line.id), "Ask to fix it").tooltip(tip(t, "Puts what went wrong into the message box")).on_click(cx.listener(move |this, _, window, cx| this.tell_agent(&words, window, cx))).into_any_element());
         }
         out
     }
@@ -406,7 +406,11 @@ impl Shell {
                     .border_color(alpha(t.danger, 0.5))
                     .text_size(px(13.))
                     .text_color(t.danger)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
                     .child(line.text.clone())
+                    .children(self.stuck_button(t, line.id, cx))
                     .into_any_element(),
                 Who::Note => div()
                     .text_size(px(12.))
@@ -562,7 +566,10 @@ impl Shell {
                             // The agent wrote this, even if you once typed the same words.
                             this.typed.remove(&answer);
                             this.send_text(answer.clone(), cx);
-                            this.question = None;
+                            // Not sent, because no model or engine is there: the question stays.
+                            if this.pending.is_some() {
+                                this.question = None;
+                            }
                         }
                         cx.notify();
                     }))

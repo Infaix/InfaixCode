@@ -835,7 +835,7 @@ impl Shell {
                         if lines.is_empty() {
                             this.toast("The terminal is empty.", Tone::Info);
                         } else {
-                            let words = format!("This is what my terminal says. What does it mean, and what should I do?\n```\n{}\n```", agent_edits::quoted(&lines[lines.len().saturating_sub(40)..].join("\n")));
+                            let words = format!("This is what my terminal says. What does it mean, and what should I do?\n```\n{}\n```", lines[lines.len().saturating_sub(40)..].join("\n"));
                             this.tell_agent(&words, window, cx);
                         }
                         cx.notify();

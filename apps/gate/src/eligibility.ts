@@ -8,6 +8,8 @@ export interface RouteInfo {
   classification: string;
   verifiedAt?: string | null;
   local: boolean;
+  /** The user confirmed that a plan or free access covers this provider (OD-34). */
+  plan?: boolean;
 }
 
 export interface SpendGrant {
@@ -55,6 +57,7 @@ export function evaluateEligibility(route: RouteInfo, ctx: EligibilityContext): 
   if (route.local && route.classification === "local") {
     return { allowed: true, classification: "local" };
   }
+  if (route.plan) return { allowed: true, classification: "plan" };
   if (route.classification === "verified_free" || route.free) {
     if (!zeroPrice) return { allowed: false, reason: "free route has a non-zero price" };
     if (!fresh(route.verifiedAt, ctx.now, ctx.freeVerifyTtlMs)) {

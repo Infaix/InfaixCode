@@ -1491,6 +1491,10 @@ fn apply_event(app: &mut App, event: &Value) {
                 app.lines.push(format!("ai   {text}"));
             }
         }
+        "model.switched" => {
+            app.live = false;
+            app.lines.push(format!("  {}", clean(payload.get("text").and_then(Value::as_str).unwrap_or(""))));
+        }
         "tool.requested" => {
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
             let args = &payload["arguments"];

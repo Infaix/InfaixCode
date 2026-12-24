@@ -104,6 +104,10 @@ Settings, Tools turns on a browser for agents ([Playwright MCP](https://github.c
 
 The button in the message box opens a dropdown: favourites, recent ones, then each provider. "Compare prices" (Ctrl+Shift+M) opens the full list. An agent you open again goes on with the model it used last.
 
+**Automatic** is the first line of the dropdown. It uses the order you set in Settings, Models: when one model reaches its limit or cannot answer, the next one goes on with the same chat, and a line says so. Finished steps are not repeated. The next provider gets the whole conversation. Pay-per-use models are never used this way, and your own spending caps still stop everything. A model you picked yourself never changes on its own; the app offers "Go on with" instead.
+
+NVIDIA and OpenCode Go need one switch under Settings, API keys ("I have free access", "I pay for this plan") before their models are used. Leave "Use balance" off at OpenCode: with it on, they charge you after the limit, and the app cannot see that.
+
 The gate refreshes every provider's model list by itself: at start and then every half hour for lists older than six hours. `infaix models sync` still forces it.
 
 The model list (Ctrl+Shift+M) is grouped by provider. A star keeps a model on top, and recent ones follow.

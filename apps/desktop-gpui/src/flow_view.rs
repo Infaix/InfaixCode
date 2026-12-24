@@ -20,6 +20,15 @@ pub(crate) struct Mate {
     pub model: Option<String>,
     pub mode: String,
     pub memory: String,
+    /// Its own notes, by project folder.
+    pub learned: std::collections::BTreeMap<String, String>,
+}
+
+impl Mate {
+    fn notes_in(&self, folder: &str) -> Option<&String> {
+        let plain = |path: &str| path.replace('\\', "/").trim_end_matches('/').to_lowercase();
+        self.learned.iter().find(|(root, _)| plain(root) == plain(folder)).map(|(root, _)| root)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
@@ -134,6 +143,7 @@ pub(crate) struct Fields {
     pub mate_name: Entity<TextInput>,
     pub mate_job: Entity<TextInput>,
     pub mate_memory: Entity<TextInput>,
+    pub mate_learned: Entity<TextInput>,
     pub note: Entity<TextInput>,
     pub time: Entity<TextInput>,
     /// The message box of the room.
@@ -149,7 +159,8 @@ impl Fields {
             step_text: cx.new(|cx| TextInput::multiline("What to do in this step", 9, cx)),
             mate_name: cx.new(|cx| TextInput::new("Name, e.g. Reviewer", cx)),
             mate_job: cx.new(|cx| TextInput::multiline("What this teammate is responsible for", 7, cx)),
-            mate_memory: cx.new(|cx| TextInput::multiline("Nothing remembered yet", 7, cx)),
+            mate_memory: cx.new(|cx| TextInput::multiline("Nothing yet", 5, cx)),
+            mate_learned: cx.new(|cx| TextInput::multiline("Nothing remembered", 7, cx)),
             note: cx.new(|cx| TextInput::multiline("Add a note for the next step (optional)", 4, cx)),
             time: cx.new(|cx| TextInput::new("09:30", cx)),
             say: cx.new(|cx| TextInput::multiline("Ask or tell this teammate something. Shift+Enter for a new line", 6, cx)),
@@ -164,8 +175,8 @@ impl Fields {
         fields
     }
 
-    pub fn all(&self) -> [&Entity<TextInput>; 10] {
-        [&self.flow_name, &self.task, &self.step_title, &self.step_text, &self.mate_name, &self.mate_job, &self.mate_memory, &self.note, &self.time, &self.say]
+    pub fn all(&self) -> [&Entity<TextInput>; 11] {
+        [&self.flow_name, &self.task, &self.step_title, &self.step_text, &self.mate_name, &self.mate_job, &self.mate_memory, &self.mate_learned, &self.note, &self.time, &self.say]
     }
 }
 
@@ -485,6 +496,7 @@ impl Shell {
             (fields.flow_name.clone(), flow.name),
             (fields.step_title.clone(), step.title),
             (fields.step_text.clone(), step.command.or(step.prompt).unwrap_or_default()),
+            (fields.mate_learned.clone(), mate.notes_in(&self.project_root).map(|root| mate.learned[root].clone()).unwrap_or_default()),
             (fields.mate_name.clone(), mate.name),
             (fields.mate_job.clone(), mate.job),
             (fields.mate_memory.clone(), mate.memory),
@@ -512,10 +524,14 @@ impl Shell {
         let fields = &self.crew.fields;
         let (flow_name, title, text) = (read(&fields.flow_name, cx), read(&fields.step_title, cx), read(&fields.step_text, cx));
         let (name, job, memory) = (read(&fields.mate_name, cx), read(&fields.mate_job, cx), read(&fields.mate_memory, cx));
+        let learned = read(&fields.mate_learned, cx);
         match self.crew.pick.clone() {
             Pick::Mate(id) => {
                 let Some(mate) = self.crew.mates.iter_mut().find(|mate| mate.id == id) else { return };
-                let new = Mate { name, job, memory, ..mate.clone() };
+                let mut new = Mate { name, job, memory, ..mate.clone() };
+                if let Some(root) = mate.notes_in(&self.project_root) {
+                    new.learned.insert(root.clone(), learned);
+                }
                 if new != *mate {
                     *mate = new;
                     self.touch(Pick::Mate(id));
@@ -1031,7 +1047,8 @@ impl Shell {
             .child(self.boxed(t, "Job", &fields.mate_job))
             .child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).text_color(t.muted).child("What it may do without asking")).child(modes))
             .child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).text_color(t.muted).child("Model")).child(models))
-            .child(self.boxed(t, "Memory. It adds to this itself, and you can edit it", &fields.mate_memory))
+            .child(self.boxed(t, "Your notes for it, sent in every project", &fields.mate_memory))
+            .when(mate.notes_in(&self.project_root).is_some(), |el| el.child(self.boxed(t, "What it learned in this project. You can edit it", &fields.mate_learned)))
             .child(self.boxed(t, "Ask this teammate something", &fields.note))
             .child(
                 div()

@@ -40,6 +40,23 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
+### 2026-12-24 (night) — going on with the next model (Claude)
+- Design `docs/superpowers/specs/2026-12-24-model-switching-design.md`, approved by Cedric with OD-34. Plan beside it under `plans/`.
+- Gate: a provider the user marks as covered (`plan.ts`: OpenCode Go and NVIDIA, exact address only) counts as $0. `failure.ts` sorts what providers say into reasons. NVIDIA is spread over 40 requests a minute, repeated attempts included.
+- Engine: `selector.ts` holds who rests; the model name `auto` stands for the user's order. The loop goes on with the next model between two requests, never after text was shown and never past a spending cap. Who rests is kept in memory only, so a restarted engine asks everyone again. A message is stored only once a model can take it.
+- Desktop: Automatic in the model dropdown, `order_view.rs` in Settings, Models (a model joins after it used a tool in a real test), the plan switch under API keys, "Go on with" and "Try again now". CLIs, ACP and browser UI show the change as one line.
+- Haiku review: a plan had counted for the provider's whole host, where OpenCode also sells pay-per-use; repeated attempts skipped the NVIDIA count; an answer that broke off did not name its model. All three changed, with tests. A second look at those found one more, also changed with a test: a message sent at the same moment as a compaction could stay in the chat without an answer (that last change has no review). Known, left: the OpenCode key goes to any path on its own host, as before.
+- Tests on this code: engine, gate and Node CLI 666, updater 13, Rust CLI 50 and 5, desktop 72. By hand with stand-in models on Windows: a change in the middle of a job, "Go on with", all models resting, reordering, the dropdown in light at 1040x640, both CLIs, "Try again now", the plan switch.
+- Not tried: a real provider, the browser UI and an ACP editor by hand, a Mac. What OpenCode Go and NVIDIA send at a limit is unknown.
+
+### 2026-12-24 (evening) — closing older security gaps (Claude)
+- Desktop: text that goes back into the message box after a failed send, or that a button puts there, never counts as typed by hand (`agent_edits::harmless`, `put_in_box` only for words written in the app).
+- Team: what a teammate learns is kept per project folder (`learned`). `memory` is now only what the user writes. Notes learned before this stay in `memory` until the user edits them.
+- Editor: a hard link to a key or token file is refused. Engine token no longer accepted in an address; the browser UI follows events with a header, and links to it use `#token=`.
+- An independent haiku review then found, now fixed: "Ask about this code" could attach the terminal, the map read hard links, a model address could redirect a message elsewhere, and the browser UI started from its oldest events.
+- Hook timeout test: its cleanup now waits for the stopped process instead of failing now and then.
+- Still known: scheduled flows open a new session per run and nothing deletes old ones; on Mac and Linux a hook that times out may leave its own child processes; an unchecked key replaces a good one.
+
 ### 2026-12-24 (later) — map of the code, model dropdown, app icon, more useful buttons (Claude)
 - Engine: `GET /v1/code-map` (`codemap.ts`, `codemap-worker.ts`, `coderefs.ts`) reads import lines on a worker thread with a one minute limit. Desktop: Map tab (`map_view.rs`, layout in `graph.rs`), Obsidian's look only.
 - Desktop: model dropdown over the message box, an agent goes on with its last model, app icon through `build.rs` and `infaix.rc`. New buttons on existing features: Insert, To terminal, Open file, Ask to fix it, Fix a problem, Run again, Run tests, Commit, Ask for a review, read the key file again, check the setup.
@@ -47,7 +64,7 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 - Gate, found by two haiku reviews: a provider entry put at another address before a key was saved got that key. Now `resolveRowKey` gives a key from the keys file or environment only to that kind's own address; any other entry needs the key it was added with. A key for "openai-compatible" needs its address. Ollama outside this computer and its network is no longer free and local. The key change was reviewed again; the Ollama change was not.
 - After the commit review: "/" commands and "@" names now count only in messages typed by hand. An answer the agent offers, and program output put into the message box, are sent as plain words.
 - Known, not changed: NVIDIA, OpenCode and openai-compatible keys cannot be checked, so a mistyped one replaces a good one.
-- Tests: engine and gate 654, Rust CLI 5, desktop 68. Not tried by hand: typing in the dropdown, dragging dots, wheel zoom, sliders with a mouse, Mac, high DPI.
+- Tests: engine and gate 654, Rust CLI 5, desktop 69. Not tried by hand: typing in the dropdown, dragging dots, wheel zoom, sliders with a mouse, Mac, high DPI.
 
 ### 2026-12-24 — deleting chats, model picker, API keys, team room, title bar (Claude)
 - Engine: `DELETE` and `PATCH /v1/sessions/:id`, `running` on session rows, `DELETE /v1/providers/:kind/key`, flow templates (`templates.ts`), copy a flow, delete a run, cost of a run, messages to one teammate. Deleting is refused while a run, goal loop, flow or agent copy uses the chat; spend records stay.

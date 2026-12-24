@@ -80,6 +80,22 @@ describe("code map", () => {
     assert.deepEqual(only((await read()).links, "web/"), ["web/b.ts > web/c.ts"]);
   });
 
+  it("does not read a key file under another name", async () => {
+    const home = process.env.INFAIX_HOME;
+    process.env.INFAIX_HOME = path.join(dir, "home");
+    try {
+      put("home/secrets.json", 'import "planted-package";\n');
+      fs.linkSync(path.join(dir, "home/secrets.json"), path.join(dir, "web/innocent.ts"));
+      const { map, packages } = await read();
+      assert.ok(!packages.includes("planted-package") && !map.files.some((file) => file.path === "web/innocent.ts"));
+    } finally {
+      if (home === undefined) delete process.env.INFAIX_HOME;
+      else process.env.INFAIX_HOME = home;
+      fs.rmSync(path.join(dir, "web/innocent.ts"), { force: true });
+      fs.rmSync(path.join(dir, "home"), { recursive: true, force: true });
+    }
+  });
+
   it("stays quick on text made to be slow", async () => {
     put("slow.ts", `import ${"{ a, ".repeat(120_000)}`);
     put("slow.py", `from x import (${"a,".repeat(300_000)}`);

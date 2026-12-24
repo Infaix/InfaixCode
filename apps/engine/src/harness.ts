@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ApiError, ErrorCodes, createEvent } from "#contracts";
+import { ApiError, AUTO, ErrorCodes, createEvent } from "#contracts";
 import type { InfaixEvent, RunRequest, Settings } from "#contracts";
 import {
   createCheckpoint,
@@ -328,10 +328,18 @@ export function checkpointForTurn(db: Db, sessionId: string, userEventId: string
 
 // --- subagents (HF-08): child worker, own session, own route token ---
 
+/** What the engine needs to start a run on a model, or on the user's order when they chose Automatic. */
+export interface ModelRoute {
+  token: string;
+  model: string;
+  contextLimit?: number;
+  fallbacks?: RunRequest["fallbacks"];
+}
+
 export function subagentRunner(
   deps: () => SupervisorDeps,
   db: Db,
-  createRoute: (sessionId: string, model: string, budgetUsd: number, parentSessionId: string) => Promise<{ token: string; contextLimit?: number }>,
+  createRoute: (sessionId: string, model: string, budgetUsd: number, parentSessionId: string) => Promise<ModelRoute>,
 ): NonNullable<SupervisorDeps["runTask"]> {
   return async (parent, task) => {
     const agents = new Map([
@@ -350,8 +358,7 @@ export function subagentRunner(
         spawnChild: async ({ def, tools, prompt, budgetUsd }) => {
           const child = createSession(db, { projectId: parent.projectId ?? null, title: `subagent: ${def.name}` });
           // Own route token with a USD cap enforced by the gate (HF §5.4): never the parent's token.
-          const model = def.model ?? parent.model;
-          const { token: routeToken, contextLimit } = await createRoute(child.id, model, budgetUsd, parent.sessionId);
+          const { token: routeToken, model, contextLimit, fallbacks } = await createRoute(child.id, def.model ?? (parent.fallbacks ? AUTO : parent.model), budgetUsd, parent.sessionId);
           const request: RunRequest = {
             type: "run",
             sessionId: child.id,
@@ -361,6 +368,7 @@ export function subagentRunner(
             history: [],
             model,
             contextLimit,
+            fallbacks,
             mode: parent.mode === "bypass" ? "default" : parent.mode,
             maxTurns: parent.maxTurns,
             gateUrl: parent.gateUrl,

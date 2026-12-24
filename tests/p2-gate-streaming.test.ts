@@ -163,6 +163,19 @@ describe("live replies", { timeout: 30_000 }, () => {
     await assert.rejects(chat("ollama", { kind: "ollama", baseUrl: `http://127.0.0.1:${(provider.address() as { port: number }).port}/v1` }, { model: "m", messages: [] }, new AbortController().signal, "s", { onText() {}, onActivity() {} }), /400/);
     assert.equal(count, 1);
   });
+
+  it("does not follow a redirect with your message", async () => {
+    let moved = 0;
+    const other = createServer((_req, res) => (moved++, void res.end("{}")));
+    await new Promise<void>((resolve) => other.listen(0, "127.0.0.1", resolve));
+    try {
+      reply = (res) => void res.writeHead(307, { location: `http://127.0.0.1:${(other.address() as { port: number }).port}/` }).end();
+      await assert.rejects(chat("ollama", { kind: "ollama", baseUrl: `http://127.0.0.1:${(provider.address() as { port: number }).port}/v1` }, { model: "m", messages: [] }, new AbortController().signal, "s", { onText() {}, onActivity() {} }), /307/);
+      assert.equal(moved, 0);
+    } finally {
+      other.close();
+    }
+  });
 });
 
 describe("context size", () => {

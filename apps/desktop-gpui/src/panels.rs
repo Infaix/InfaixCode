@@ -839,13 +839,13 @@ impl Shell {
         let hover = t.panel;
         let total: usize = self.studio.problems.values().map(Vec::len).sum();
         list = list.child(div().px(px(12.)).pb(px(4.)).flex().items_center().gap(px(8.)).text_size(px(12.)).child(div().flex_1().text_color(t.muted).child(format!("{total} {}", if total == 1 { "problem" } else { "problems" }))).child(
-            small(t, "problems-fix", "Ask the agent to fix them").tooltip(tip(t, "Puts the list into the message box")).on_click(cx.listener(|this, _, window, cx| this.tell_agent("Fix these: @problems ", window, cx))),
+            small(t, "problems-fix", "Ask the agent to fix them").tooltip(tip(t, "Puts the list into the message box")).on_click(cx.listener(|this, _, window, cx| this.put_in_box("Fix these: @problems ", window, cx))),
         ));
         for (path, problems) in &self.studio.problems {
             list = list.child(div().px(px(12.)).pt(px(6.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(path.clone()));
             for (at, problem) in problems.iter().enumerate().take(200) {
                 let (open, line) = (path.clone(), problem.from.0 + 1);
-                let words = format!("Fix this in {path}, line {line}: {}", agent_edits::quoted(&problem.text));
+                let words = format!("Fix this in {path}, line {line}: {}", problem.text);
                 list = list.child(div().flex().items_center().pr(px(12.)).child(
                     control(t, SharedString::from(format!("problem-{path}-{at}")), format!("{} at line {line}: {}", if problem.error { "Error" } else { "Warning" }, problem.text))
                         .flex_1()

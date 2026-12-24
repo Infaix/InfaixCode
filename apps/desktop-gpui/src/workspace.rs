@@ -429,7 +429,7 @@ impl Shell {
             return;
         }
         let (from, to) = (editor.buffer.place(range.start).0 + 1, editor.buffer.place(range.end).0 + 1);
-        let quote = format!("{}:{from}-{to}\n```\n{}\n```\n", editor.path, editor.buffer.selected_text().trim_end_matches('\n'));
+        let quote = format!("{}:{from}-{to}\n```\n{}\n```\n", editor.path, agent_edits::quoted(editor.buffer.selected_text().trim_end_matches('\n')));
         self.composer.update(cx, |input, cx| {
             let text = input.text().to_string();
             let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };

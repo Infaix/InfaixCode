@@ -105,6 +105,11 @@ export async function runHeadless(client: EngineClient, opts: HeadlessOptions): 
             if (opts.outputFormat === "text") process.stdout.write(String(payload.text ?? ""));
             else if (opts.outputFormat === "stream-json") process.stdout.write(`${JSON.stringify(event)}\n`);
             break;
+          case "model.switched":
+            // Beside the answer, so a script that reads the answer is not disturbed.
+            if (opts.outputFormat === "text") process.stderr.write(`${String(payload.text ?? "")}\n`);
+            else if (opts.outputFormat === "stream-json") process.stdout.write(`${JSON.stringify(event)}\n`);
+            break;
           case "message.assistant.final": {
             finalText = String(payload.content ?? finalText);
             if (opts.outputFormat === "text") {

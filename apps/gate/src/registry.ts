@@ -11,6 +11,8 @@ export interface ProviderRow {
   base_url: string;
   key_ref: string | null;
   created_at: string;
+  /** 1 when the user confirmed a plan. Never set by a sync. */
+  plan: number;
 }
 
 export interface ModelRow {
@@ -30,6 +32,7 @@ export interface RouteRow extends ModelRow {
   name: string;
   base_url: string;
   key_ref: string | null;
+  plan: number;
 }
 
 const SCHEMA = `
@@ -79,6 +82,8 @@ export function openGateDb(file: string = gateDbPath()): DatabaseSync {
     db.exec("ALTER TABLE models ADD COLUMN context_tokens INTEGER");
     db.exec("UPDATE models SET updated_at = NULL");
   }
+  const providerCols = db.prepare("PRAGMA table_info(providers)").all() as Array<{ name: string }>;
+  if (!providerCols.some((c) => c.name === "plan")) db.exec("ALTER TABLE providers ADD COLUMN plan INTEGER NOT NULL DEFAULT 0");
   seedEcho(db);
   return db;
 }
@@ -130,6 +135,7 @@ export function addProvider(
     base_url: input.baseUrl,
     key_ref: input.keyRef ?? null,
     created_at: new Date().toISOString(),
+    plan: 0,
   };
   db.prepare("INSERT INTO providers (id, kind, name, base_url, key_ref, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(
     provider.id,
@@ -185,7 +191,7 @@ export function listModels(db: DatabaseSync): Array<ModelRow & { kind: string; p
 
 export function resolveRoute(db: DatabaseSync, model: string): RouteRow | undefined {
   const rows = db
-    .prepare("SELECT m.*, p.kind AS kind, p.name AS name, p.base_url AS base_url, p.key_ref AS key_ref FROM models m JOIN providers p ON p.id = m.provider_id")
+    .prepare("SELECT m.*, p.kind AS kind, p.name AS name, p.base_url AS base_url, p.key_ref AS key_ref, p.plan AS plan FROM models m JOIN providers p ON p.id = m.provider_id")
     .all() as unknown as RouteRow[];
   if (model.includes("/")) {
     const slash = model.indexOf("/");

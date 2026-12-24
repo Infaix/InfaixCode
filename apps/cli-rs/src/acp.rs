@@ -261,6 +261,11 @@ fn session_update(event: &Value, replay: bool) -> Option<Value> {
             "sessionUpdate": "agent_message_chunk",
             "content": { "type": "text", "text": payload.get("content").and_then(Value::as_str).unwrap_or("") }
         })),
+        // Editors have no line for this, so it goes into the reply in brackets.
+        "model.switched" => Some(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": format!("({})\n\n", payload.get("text").and_then(Value::as_str).unwrap_or("")) }
+        })),
         "tool.started" | "tool.finished" => Some(json!({
             "sessionUpdate": "tool_call",
             "toolCallId": payload.get("id").cloned().unwrap_or(json!("")),
@@ -306,6 +311,8 @@ mod tests {
     #[test]
     fn an_answer_is_sent_once() {
         let delta = json!({ "type": "message.assistant.delta", "payload": { "text": "hi" } });
+        let change = json!({ "type": "model.switched", "payload": { "text": "a reached its limit. Going on with b." } });
+        assert_eq!(session_update(&change, false).unwrap()["content"]["text"], "(a reached its limit. Going on with b.)\n\n");
         let done = json!({ "type": "message.assistant.final", "payload": { "content": "hi" } });
         assert!(session_update(&delta, false).is_some());
         assert!(session_update(&done, false).is_none());

@@ -93,6 +93,8 @@ export interface AgentRunOptions {
   allowedTools?: ToolContext["allowedTools"];
   /** Model context window in tokens (default 32k) and auto-compaction threshold (default 0.85), HF-04. */
   contextLimit?: number;
+  /** Go on with these, in order, when the model cannot answer. */
+  fallbacks?: Array<{ model: string; contextLimit?: number }>;
   compactThreshold?: number;
   /** PreCompact hook: returned text is appended to the summary prompt. */
   preCompact?: () => Promise<string | void>;

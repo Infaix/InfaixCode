@@ -30,6 +30,7 @@ mod input;
 mod markdown;
 mod menu_view;
 mod models_view;
+mod order_view;
 mod motion;
 mod prefs;
 mod settings_view;
@@ -260,6 +261,7 @@ struct Shell {
     activity: activity::Activity,
     chats: chats::Chats,
     keys: keys_view::Keys,
+    order: order_view::Order,
     /// What the open model list is for.
     picking: chats::PickFor,
     model_scroll: gpui::UniformListScrollHandle,
@@ -447,6 +449,8 @@ impl Shell {
         self.approval = None;
         self.question = None;
         self.asks.clear();
+        self.order.stuck = None;
+        self.order.in_use = false;
     }
 
     /// Parses replies that changed. Once per drain, so a burst of small pieces costs one parse.
@@ -566,6 +570,7 @@ impl Shell {
                     }
                     self.send_cmd(Cmd::Sessions);
                     self.send_cmd(Cmd::Models);
+                    self.load_order();
                     self.send_cmd(Cmd::Usage);
                     self.send_cmd(Cmd::Files { root: self.project_root.clone(), dir: String::new() });
                     if matches!(self.tab, Tab::Cowork | Tab::Map | Tab::Settings) {
@@ -661,10 +666,18 @@ impl Shell {
                         self.lines.retain(|l| l.id != line);
                         back_in_box = self.composer.read(cx).text().trim().is_empty();
                         if back_in_box {
+                            // Once in the box it counts as typed, so words the agent wrote lose their "@" and "/" first.
+                            let text = if self.typed.contains(&text) { text } else { agent_edits::harmless(&text) };
                             self.composer.update(cx, |input, cx| input.set_text(&text, cx));
                         }
                     }
+                    let resting = err.contains("can be asked right now");
+                    let err = if resting { err.trim_end_matches(" (503)").to_string() } else { err };
                     self.fail_note(format!("Message not sent.{} {err}", if back_in_box { " It is back in the box." } else { "" }));
+                    if resting && let Some(line) = self.lines.last() {
+                        self.order.stuck = Some((line.id, order_view::AUTO.into()));
+                        self.load_order();
+                    }
                 }
                 Msg::Transcript { session, events, ahead } => self.take_transcript(session, events, ahead),
                 Msg::Models(rows) => {
@@ -674,6 +687,9 @@ impl Shell {
                     let keep = self.selected_model().unwrap_or_else(|| self.prefs.default_model.clone());
                     if !rows.iter().any(|row| row.route == ECHO_ROUTE) {
                         rows.insert(0, ModelRow { route: ECHO_ROUTE.into(), label: "echo, offline test model".into(), free: true, context: None, price_in: None, price_out: None });
+                    }
+                    if !rows.iter().any(|row| row.route == order_view::AUTO) {
+                        rows.insert(0, order_view::auto_row());
                     }
                     self.models = rows;
                     if let Some(i) = self.models.iter().position(|row| row.route == keep) {
@@ -854,6 +870,8 @@ impl Shell {
             "message.user" => {
                 self.question = None;
                 self.live = false;
+                self.order.stuck = None;
+                self.order.in_use = payload.get("auto").and_then(Value::as_bool).unwrap_or(false);
                 // Already on screen since you pressed Send: the engine's copy confirms it.
                 let mine = if replay { None } else { self.pending.take() };
                 match mine.and_then(|(id, _)| self.lines.iter_mut().find(|line| line.id == id)) {
@@ -897,6 +915,13 @@ impl Shell {
                         self.push_line(Who::Agent, content);
                     }
                     _ => {}
+                }
+            }
+            "model.switched" => {
+                self.live = false;
+                self.push_line(Who::Note, text("text"));
+                if !replay {
+                    self.load_order();
                 }
             }
             "usage.recorded" if payload.get("purpose").is_none() => {
@@ -975,6 +1000,13 @@ impl Shell {
                 } else {
                     let why = Some(text("error")).filter(|why| !why.is_empty()).unwrap_or_else(|| "The engine gave no reason.".into());
                     self.fail_note(format!("This turn failed. {why}"));
+                    // A model was the reason: offer the next one.
+                    let (model, reason) = (text("model"), text("why"));
+                    if !reason.is_empty() && reason != "your_limit" && let Some(line) = self.lines.last() {
+                        let next = if self.order.in_use { Some(order_view::AUTO.to_string()) } else { order_view::next_after(&self.order.steps, &model) };
+                        self.order.stuck = next.map(|next| (line.id, next));
+                        self.load_order();
+                    }
                 }
                 self.send_cmd(Cmd::Usage);
                 self.send_cmd(Cmd::Sessions);
@@ -2507,6 +2539,7 @@ fn main() {
                         activity: activity::Activity::default(),
                         chats: chats::Chats::new(cx),
                         keys: keys_view::Keys::new(cx),
+                        order: Default::default(),
                         picking: Default::default(),
                         model_scroll: Default::default(),
                         syncing: false,

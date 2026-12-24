@@ -216,3 +216,9 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **What was built:** their behaviour, written anew in our Rust editor and engine: changes kept or undone one by one, "@" context, agents in worktrees of their own (Void); folding, references, rename (Zed); the arrangement of the window (Cursor). No code was copied from any of them.
 - **Options:** (a) keep; (b) accept the GPL and build on Zed's crates; (c) leave Rust and build on Void.
 - **Recommendation:** (a). **Status:** open.
+
+### OD-34 — A plan the user confirmed counts as covered
+- **Issue:** ADR-013 allows only `local`, `verified_free`, `promo_verified` and `paid_approved` models. OpenCode Go is a monthly plan and NVIDIA's free access has no price list, so the gate refuses both, also with a working key.
+- **Decision (Cedric, 2026-12-24):** a fifth kind, `plan`. The user turns it on per provider, for `opencode-go` and `nvidia` only, at the provider's own address. Such a request counts as $0, its tokens are still counted, and a model sync never turns it on. NVIDIA stays at 40 requests a minute (ADR-019). Pay-per-use models stay refused, and an automatic change of model never reaches one.
+- **Known limit:** OpenCode's own "Use balance" charges after the plan's limit, and the app cannot see it. The setting says to leave it off.
+- **Design:** `docs/superpowers/specs/2026-12-24-model-switching-design.md`. **Status:** decided.

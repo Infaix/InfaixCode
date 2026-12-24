@@ -2073,6 +2073,8 @@ function renderTranscript(events) {
     } else if (event.type === "hook.ran") {
       const status = payload.blocked ? `blocked: ${payload.reason || ""}` : "ran";
       appendMessage("assistant", `hook ${payload.event}: ${status}`, true);
+    } else if (event.type === "model.switched") {
+      appendMessage("assistant", String(payload.text || ""), true);
     } else if (event.type === "context.compacted") {
       appendMessage("assistant", `context compacted: ${payload.before || 0}→${payload.after || 0} tokens`, true);
     } else if (event.type === "session.rewound") {
@@ -2464,6 +2466,10 @@ function handleEvent(event) {
     appendMessage("assistant", `hook ${payload.event}: ${status}`);
     return;
   }
+  if (event.type === "model.switched") {
+    appendMessage("assistant", String(payload.text || ""));
+    return;
+  }
   if (event.type === "context.compacted") {
     appendMessage("assistant", `context compacted: ${payload.before || 0}→${payload.after || 0} tokens`);
     return;
@@ -2643,16 +2649,48 @@ function wireTooltips() {
 }
 
 function subscribe() {
-  if (state.source) state.source.close();
-  state.source = new EventSource(`/v1/events?token=${encodeURIComponent(state.token)}`);
-  state.source.onmessage = (message) => {
+  state.source?.abort();
+  const stop = (state.source = new AbortController());
+  void followEvents(stop.signal);
+}
+
+/** Like EventSource, which cannot send a header: the token stays out of the address. */
+async function followEvents(signal) {
+  // From here on: the lists and the open chat are loaded on their own.
+  let last = "now";
+  while (!signal.aborted) {
     try {
-      handleEvent(JSON.parse(message.data));
+      const headers = { authorization: `Bearer ${state.token}`, "last-event-id": last };
+      const response = await fetch("/v1/events", { headers, signal });
+      if (response.status === 401) return showTokenGate("The token is no longer valid");
+      if (!response.ok) throw new Error(String(response.status));
+      setStatus(isRunning() ? "running" : "idle", isRunning() ? "running" : "idle");
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      for (let rest = ""; ; ) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const blocks = (rest + value).split("\n\n");
+        rest = blocks.pop();
+        for (const block of blocks) {
+          const data = block.split("\n").find((line) => line.startsWith("data: "));
+          if (!data) continue;
+          try {
+            const event = JSON.parse(data.slice(6));
+            // Only stored events can be found again after a break.
+            if (event.durable) last = event.id;
+            handleEvent(event);
+          } catch {
+            // ignore malformed event
+          }
+        }
+      }
     } catch {
-      // ignore malformed event
+      // the engine is away: try again below
     }
-  };
-  state.source.onerror = () => setStatus("error", "reconnecting");
+    if (signal.aborted) return;
+    setStatus("error", "reconnecting");
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
 }
 
 async function init() {

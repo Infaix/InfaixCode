@@ -25,6 +25,8 @@ pub(crate) enum PickFor {
     Compare,
     Default,
     Mate(String),
+    /// To join the order of Automatic.
+    Order,
 }
 
 pub(crate) struct Chats {
@@ -394,6 +396,7 @@ impl Shell {
                 })))
                 .child(small("chat-goal", "Make it a goal", "Opens the goal loop with your last message as the goal. Nothing starts until you press Start loop").on_click(cx.listener(|this, _, window, cx| {
                     let goal = this.lines.iter().rev().find(|line| line.who == Who::You).map(|line| line.text.clone()).unwrap_or_default();
+                    let goal = if this.typed.contains(&goal) { goal } else { agent_edits::harmless(&goal) };
                     this.composer.update(cx, |input, cx| input.set_text(&goal, cx));
                     this.crew.place = flow_view::Place::Loop;
                     this.set_tab(Tab::Cowork);

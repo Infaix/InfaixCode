@@ -68,6 +68,10 @@ fn run_headless_inner(client: &Client, args: &CliArgs) -> Result<i32, String> {
                             println!("{}", event);
                         }
                     }
+                    // Beside the answer, so a script that reads the answer is not disturbed.
+                    "model.switched" if args.output_format == OutputFormat::Text => {
+                        eprintln!("{}", payload.get("text").and_then(Value::as_str).unwrap_or(""));
+                    }
                     "message.assistant.final" => {
                         final_text = payload.get("content").and_then(Value::as_str).unwrap_or("").to_string();
                         if args.output_format == OutputFormat::StreamJson {

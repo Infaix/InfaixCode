@@ -1,3 +1,4 @@
+import type { Why } from "./errors.ts";
 import type { InfaixEvent } from "./events.ts";
 
 export interface Project {
@@ -53,6 +54,9 @@ export interface UsageView {
   estimated: boolean;
 }
 
+/** The model name that stands for "use my order". */
+export const AUTO = "auto";
+
 export interface Settings {
   model: string;
   mode: "default" | "accept-edits" | "plan" | "bypass";
@@ -60,6 +64,8 @@ export interface Settings {
   instructions: boolean;
   /** Offer the built-in ECC subagents and commands. */
   ecc: boolean;
+  /** Automatic: the models to use, best first. */
+  modelOrder: string[];
 }
 
 export const defaultSettings: Settings = {
@@ -68,6 +74,7 @@ export const defaultSettings: Settings = {
   maxTurns: 12,
   instructions: true,
   ecc: true,
+  modelOrder: [],
 };
 
 export interface RunRequest {
@@ -78,6 +85,8 @@ export interface RunRequest {
   text: string;
   history: Array<{ role: string; content: string }>;
   model: string;
+  /** Set when the user chose Automatic: the models that may go on, in order, when `model` cannot answer. */
+  fallbacks?: Array<{ model: string; contextLimit?: number }>;
   mode: Settings["mode"];
   maxTurns: number;
   gateUrl: string;
@@ -133,6 +142,10 @@ export interface WorkerDoneLine {
 export interface WorkerErrorLine {
   type: "error";
   message: string;
+  /** When a model was the reason: which one and why. */
+  model?: string;
+  why?: Why;
+  retryAt?: string;
 }
 
 /** Worker asks the engine to run a subagent as a child worker (HF-08). Engine answers with {type:"task.result", id, ok, output}. */

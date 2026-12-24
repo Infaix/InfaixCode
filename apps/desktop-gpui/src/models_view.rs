@@ -18,12 +18,13 @@ pub(crate) fn provider_name(kind: &str) -> String {
     match kind {
         "nvidia" => "NVIDIA",
         "openrouter" => "OpenRouter",
-        "opencode-go" => "OpenCode",
+        "opencode-go" => "OpenCode Go",
         "ollama" => "Ollama",
         "deepseek" => "DeepSeek",
         "openai" => "OpenAI",
         "experiential" => "Experiential Labs",
         "echo" => "Offline test",
+        order_view::AUTO => "Your order",
         other => other,
     }
     .to_string()
@@ -89,6 +90,8 @@ fn price_text(row: &ModelRow) -> String {
 #[derive(Clone, PartialEq, Debug)]
 enum Choice {
     Head(String),
+    /// A place in the order of Automatic, shown under it.
+    Step(usize),
     Model(usize),
 }
 
@@ -126,6 +129,7 @@ impl Shell {
         (self.model_drop, self.provider, self.picking) = (true, None, PickFor::Chat);
         if matches!(self.engine, Engine::Ready) {
             self.send_cmd(Cmd::Models);
+            self.load_order(); // who is resting changes by the minute
         }
         self.model_query.update(cx, |input, cx| input.set_text("", cx));
         window.focus(&self.model_query.focus_handle(cx), cx);
@@ -141,7 +145,11 @@ impl Shell {
     }
 
     fn drop_choices(&self, cx: &App) -> Vec<Choice> {
-        by_provider(self.model_entries(cx), |i| provider_name(provider_of(&self.models[i])))
+        let mut choices = by_provider(self.model_entries(cx), |i| provider_name(provider_of(&self.models[i])));
+        if self.model_query.read(cx).text().trim().is_empty() && matches!(choices.first(), Some(Choice::Model(i)) if self.models[*i].route == order_view::AUTO) {
+            choices.splice(1..1, (0..self.order.steps.len()).map(Choice::Step));
+        }
+        choices
     }
 
     pub(crate) fn drop_models(&self, cx: &App) -> Vec<usize> {
@@ -178,6 +186,24 @@ impl Shell {
                         .map(|choice| match choice {
                             Choice::Head(name) => div().h(px(LINE)).px(px(12.)).pb(px(4.)).flex().items_end().text_size(px(12.)).text_color(theme.muted).child(name.clone()).into_any_element(),
                             Choice::Model(index) if *index < this.models.len() => this.drop_row(&theme, *index, Some(*index) == picked, LINE, cx),
+                            Choice::Step(at) => match this.order.steps.get(*at) {
+                                Some(step) => div()
+                                    .w_full()
+                                    .h(px(LINE - 4.))
+                                    .mb(px(4.))
+                                    .pl(px(34.))
+                                    .pr(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .text_size(px(12.))
+                                    .text_color(theme.muted)
+                                    .child(div().flex_none().child(format!("{}", at + 1)))
+                                    .child(div().flex_1().min_w_0().truncate().child(this.model_name(&step.route)))
+                                    .child(div().flex_none().child(if step.resting.is_empty() { provider_name(step.route.split('/').next().unwrap_or("")) } else { step.resting.clone() }))
+                                    .into_any_element(),
+                                None => div().h(px(LINE)).into_any_element(),
+                            },
                             Choice::Model(_) => div().h(px(LINE)).into_any_element(),
                         })
                         .collect::<Vec<_>>()
@@ -248,6 +274,29 @@ impl Shell {
         let row = &self.models[index];
         let (hover, bright) = (t.panel_2, t.accent);
         let current = index == self.model_idx;
+        if row.route == order_view::AUTO {
+            let empty = self.order.steps.is_empty();
+            return control(t, "drop-auto", if empty { "Automatic. Set up your order first" } else { "Use Automatic: your order of models" })
+                .h(px(high))
+                .w_full()
+                .px(px(12.))
+                .border_1()
+                .border_color(alpha(t.line, 0.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(13.))
+                .when(picked, |el| el.bg(hover))
+                .hover(move |style| style.bg(hover))
+                .child(div().w(px(10.)).flex_none().text_color(t.accent).child(if current { "✓" } else { "" }))
+                .child(div().flex_none().when(current, |el| el.text_color(t.accent)).child("Automatic"))
+                .child(div().flex_1().min_w_0().truncate().flex().justify_end().text_size(px(12.)).text_color(t.muted).child(if empty { "Set up your order" } else { "carries on at a limit" }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.choose_model(index, window, cx);
+                    cx.notify();
+                }))
+                .into_any_element();
+        }
         let loved = self.prefs.favourites.contains(&row.route);
         let route = row.route.clone();
         control(t, SharedString::from(format!("drop-{index}")), format!("Use {} from {}{}", row.label, provider_name(provider_of(row)), if current { ", in use" } else { "" }))
@@ -329,6 +378,9 @@ impl Shell {
             .iter()
             .enumerate()
             .filter(|(_, row)| {
+                if row.route == order_view::AUTO {
+                    return false;
+                }
                 let place = match self.provider.as_deref() {
                     None => true,
                     Some(FAVOURITES) => self.prefs.favourites.contains(&row.route),
@@ -339,7 +391,13 @@ impl Shell {
             })
             .map(|(i, _)| i)
             .collect();
-        arrange(&found, &routes, &self.prefs.favourites, &self.prefs.recent_models)
+        let mut entries = arrange(&found, &routes, &self.prefs.favourites, &self.prefs.recent_models);
+        // Automatic stands above everything, where it makes sense at all.
+        let fits = self.provider.is_none() && !matches!(self.picking, PickFor::Compare | PickFor::Order) && matches("automatic your order", &query);
+        if let Some(at) = self.models.iter().position(|row| fits && row.route == order_view::AUTO) {
+            entries.insert(0, Entry::Model(at));
+        }
+        entries
     }
 
     /// The models on the list from top to bottom.
@@ -367,6 +425,9 @@ impl Shell {
     }
 
     pub(crate) fn used_model(&mut self, route: &str) {
+        if route == order_view::AUTO {
+            return;
+        }
         let recent = &mut self.prefs.recent_models;
         if recent.first().is_some_and(|first| first == route) {
             return;
@@ -418,7 +479,7 @@ impl Shell {
 
     fn provider_column(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut counts: Vec<(String, usize)> = Vec::new();
-        for row in self.models.iter().filter(|row| !self.model_free || row.free) {
+        for row in self.models.iter().filter(|row| row.route != order_view::AUTO && (!self.model_free || row.free)) {
             match counts.iter_mut().find(|(name, _)| name == provider_of(row)) {
                 Some((_, count)) => *count += 1,
                 None => counts.push((provider_of(row).to_string(), 1)),
@@ -496,6 +557,12 @@ impl Shell {
     pub(crate) fn choose_model(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(route) = self.models.get(index).map(|row| row.route.clone()) else { return };
         (self.model_open, self.model_drop) = (false, false);
+        if route == order_view::AUTO && self.order.steps.is_empty() {
+            self.picking = PickFor::Chat;
+            self.section = "models";
+            self.set_tab(Tab::Settings);
+            return;
+        }
         match std::mem::take(&mut self.picking) {
             PickFor::Chat => {
                 self.chats.rivals.retain(|rival| rival.route != route);
@@ -508,6 +575,7 @@ impl Shell {
                 self.select_model(index);
                 return;
             }
+            PickFor::Order => return self.try_for_order(route),
             PickFor::Mate(id) => {
                 self.set_mate_model(&id, route);
                 return;
@@ -604,6 +672,7 @@ impl Shell {
         };
         let free = self.model_free;
         let title = match &self.picking {
+            PickFor::Order => "Add a model to your order".into(),
             PickFor::Chat => "Choose a model",
             PickFor::Compare => "Choose a model to compare with",
             PickFor::Default => "Choose the model new chats start with",

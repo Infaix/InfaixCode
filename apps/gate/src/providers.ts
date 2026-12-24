@@ -2,6 +2,7 @@ import { ApiError, ErrorCodes } from "#contracts";
 import { redactSecrets } from "#security";
 import { readCompletionStream } from "./stream.ts";
 import type { StreamHooks } from "./stream.ts";
+import { failureOf } from "./failure.ts";
 import type { Fill } from "./validate.ts";
 
 export interface ProviderModel {
@@ -481,7 +482,7 @@ export function deepseekBody(body: Record<string, unknown>): Record<string, unkn
   return { ...body, messages };
 }
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
+export function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new ApiError(ErrorCodes.PROVIDER_ERROR, "request aborted", 499));
     const t = setTimeout(() => {
@@ -505,7 +506,8 @@ export function parseCompletion(text: string): Record<string, unknown> {
     // reported below
   }
   if (!json || typeof json !== "object" || json.error || !Array.isArray(json.choices)) {
-    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider sent no completion: ${text.slice(0, 400)}`, 502, { answered: !json?.error });
+    const error = json?.error as { code?: unknown } | undefined;
+    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider sent no completion: ${text.slice(0, 400)}`, 502, { answered: !error, ...(error ? failureOf(Number(error.code), text) : {}) });
   }
   return json;
 }
@@ -543,7 +545,7 @@ export async function fillIn(kind: string, account: AccountContext, model: strin
           ? [`${DEEPSEEK_ORIGIN}/beta/completions`, shared]
           : [`${base}/fim/completions`, shared];
   // Sent once: by the time a second try answered, you would have typed on.
-  const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...bearerHeaders(account.apiKey) }, body: JSON.stringify(body), signal });
+  const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...bearerHeaders(account.apiKey) }, body: JSON.stringify(body), signal, redirect: "manual" });
   const text = await response.text();
   if (!response.ok) {
     if (style === "ollama" && /does not support insert/i.test(text)) throw new ApiError(ErrorCodes.BAD_REQUEST, "this model cannot fill gaps", 422);
@@ -569,6 +571,7 @@ export async function chat(
   signal: AbortSignal,
   sessionId?: string,
   hooks?: StreamHooks,
+  beforeEach?: () => Promise<void>,
 ): Promise<ChatResult> {
   if (kind === "echo") return { json: echoReply(body) };
 
@@ -596,13 +599,16 @@ export async function chat(
   // Bounded retry for rate limits and provider hiccups: 3 attempts, 500 ms doubling, 10 s cap, Retry-After honoured.
   for (let attempt = 0; ; attempt++) {
     let response: Response;
+    await beforeEach?.();
     try {
-      response = await fetch(url, { method: "POST", headers, body: payload(), signal });
+      // Your words go to the address you chose and nowhere else, so a redirect is an error.
+      response = await fetch(url, { method: "POST", headers, body: payload(), signal, redirect: "manual" });
     } catch (err) {
       // Retry only failures that happen before the request left: refused connection or failed DNS.
       const code = String((err as { cause?: { code?: unknown } })?.cause?.code ?? "");
       const wait = signal.aborted || !RETRY_NET.has(code) ? undefined : retryDelayMs(attempt, null);
-      if (wait === undefined) throw err;
+      if (signal.aborted) throw err;
+      if (wait === undefined) throw new ApiError(ErrorCodes.PROVIDER_ERROR, `could not reach the provider${code ? ` (${code})` : ""}`, 502, { why: "down" });
       await sleep(wait, signal);
       continue;
     }
@@ -619,7 +625,7 @@ export async function chat(
     if (response.ok) return { json: parseCompletion(text) };
     const wait = RETRY_STATUS.has(response.status) ? retryDelayMs(attempt, response.headers.get("retry-after")) : undefined;
     if (wait === undefined) {
-      throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider returned ${response.status}: ${text.slice(0, 400)}`, 502);
+      throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider returned ${response.status}: ${text.slice(0, 400)}`, 502, failureOf(response.status, text, response.headers));
     }
     await sleep(wait, signal);
   }

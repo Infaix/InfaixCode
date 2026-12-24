@@ -1,7 +1,7 @@
 import readline from "node:readline";
 import { createEvent, ulid } from "#contracts";
 import type { RunRequest } from "#contracts";
-import { buildSystemPrompt, compactHistory, runAgent, runHooks } from "#runtime";
+import { ModelError, buildSystemPrompt, compactHistory, runAgent, runHooks } from "#runtime";
 import type { AgentRunOptions, ApprovalRequest, ExtraTool, HookConfig, HookEvent, ToolHookOutcome } from "#runtime";
 import { writeBlob } from "#store";
 
@@ -152,6 +152,7 @@ async function start(req: RunRequest): Promise<void> {
     emit,
     requestApproval,
     contextLimit: req.contextLimit,
+    fallbacks: req.fallbacks,
     allowedTools: req.tools,
     extraTools,
     beforeMutation: req.checkpoint
@@ -186,7 +187,7 @@ async function start(req: RunRequest): Promise<void> {
     if (signal.aborted || message === "aborted") {
       send({ type: "done", result: { text: "", aborted: true } });
     } else {
-      send({ type: "error", message });
+      send({ type: "error", message, ...(err instanceof ModelError ? { model: err.model, ...err.failure } : {}) });
     }
   }
 }

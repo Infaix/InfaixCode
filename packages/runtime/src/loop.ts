@@ -1,7 +1,8 @@
 // The agent loop: ask the model, run the tools it calls, repeat until it answers.
 // Recovery rules follow DeepSeek Harness (prune, then compact, then retry on overflow) and Hermes (cut-off replies,
 // empty replies, repeated calls, one last answer at the step limit).
-import { createEvent } from "#contracts";
+import { createEvent, modelText, whyText } from "#contracts";
+import type { Failure, Why } from "#contracts";
 import { compactMessages, estimateTokens, pruneToolResults, shouldCompact } from "./compaction.ts";
 import type { ContextUsage } from "./compaction.ts";
 import { GateError, callGate, emptyUsage } from "./gate-client.ts";
@@ -89,15 +90,49 @@ interface PreparedCall {
   error?: string;
 }
 
+/** What the provider itself said, without the wrapping around it. */
+export function ownWords(text: string): string {
+  const parse = (from: string): any => {
+    try {
+      return JSON.parse(from.slice(from.indexOf("{")));
+    } catch {
+      return undefined;
+    }
+  };
+  // The gate wraps what the provider sent, which is often JSON itself.
+  let said = text.replace(/^gate \d+: /, "");
+  for (let depth = 0; depth < 2; depth += 1) {
+    const body = parse(said);
+    const inner = body?.error?.message ?? body?.message ?? body?.detail ?? body?.error;
+    if (typeof inner !== "string" || !inner) break;
+    said = inner;
+  }
+  return said.slice(0, 300);
+}
+
+/** The run ended because a model could not answer. Says which one, so the user can go on with another. */
+export class ModelError extends Error {
+  readonly model: string;
+  readonly failure: Failure;
+  constructor(message: string, model: string, cause: GateError) {
+    super(`${message}\nThe provider said: ${ownWords(cause.message)}`);
+    this.model = model;
+    this.failure = { why: cause.why, retryAt: cause.retryAt };
+  }
+}
+
 class AgentRun {
-  private readonly opts: AgentRunOptions;
+  private opts: AgentRunOptions;
   private readonly host: ToolHost;
   private readonly messages: ChatMessage[];
   private readonly total: AgentUsage;
   private readonly guard = new RepeatGuard();
   private readonly usedIds = new Set<string>();
-  private readonly limit: number;
-  private readonly toolOutputMax: number;
+  private limit = 0;
+  private toolOutputMax = 0;
+  private readonly fallbacks: NonNullable<AgentRunOptions["fallbacks"]>;
+  /** What each model said that could not go on. */
+  private readonly failed: string[] = [];
   private requests = 0;
   private outputTokens = OUTPUT_TOKENS;
   private canGrowOutput = true;
@@ -115,9 +150,34 @@ class AgentRun {
       { role: "user", content: opts.text },
     ];
     this.total = emptyUsage(opts.model);
-    this.limit = opts.contextLimit ?? 32_000;
+    this.fallbacks = [...(opts.fallbacks ?? [])];
+    this.sizeTo(opts.contextLimit);
+  }
+
+  private sizeTo(contextLimit = 32_000): void {
+    this.limit = contextLimit;
     // One result may use at most a quarter of the context window (4 characters per token).
     this.toolOutputMax = Math.min(MAX_TOOL_OUTPUT, Math.max(4_000, this.limit));
+  }
+
+  /**
+   * The model cannot answer: the next one takes over the conversation as it stands, so finished steps are not repeated.
+   * Only when nothing of the reply was shown. False when no model is left.
+   */
+  private async goOn(why: Why, retryAt: string | undefined, tools: unknown[]): Promise<boolean> {
+    const from = this.opts.model;
+    this.failed.push(`- ${whyText(from, why, retryAt)}`);
+    const next = this.fallbacks.shift();
+    if (!next) return false;
+    this.opts = { ...this.opts, model: next.model, contextLimit: next.contextLimit };
+    this.emit("model.switched", { from, to: next.model, why, retryAt, text: `${whyText(from, why)}. Going on with ${modelText(next.model)}.` });
+    this.sizeTo(next.contextLimit);
+    this.measured = undefined;
+    this.nextCompactionAt = 0;
+    this.outputTokens = OUTPUT_TOKENS;
+    this.canGrowOutput = true;
+    await this.fitContext(tools);
+    return true;
   }
 
   async run(): Promise<AgentResult> {
@@ -218,6 +278,8 @@ class AgentRun {
           // Close the half-written answer, so clients and the stored history keep what the user saw.
           this.emit("message.assistant.final", { content: shown, toolCalls: [], partial: true });
           this.throwIfAborted();
+          // Not asked again by itself, but the engine and the person learn which model it was.
+          if (err instanceof GateError && err.why) throw new ModelError("The answer broke off in the middle.", this.opts.model, err);
           throw err;
         }
         this.throwIfAborted();
@@ -228,6 +290,14 @@ class AgentRun {
           this.canGrowOutput = false;
           continue;
         }
+        if (err.why && err.why !== "your_limit" && this.opts.fallbacks) {
+          if (await this.goOn(err.why, err.retryAt, tools)) {
+            overflowHandled = false;
+            continue;
+          }
+          throw new ModelError(`No model in your order could answer.\n${this.failed.join("\n")}`, this.opts.model, err);
+        }
+        if (err.why) throw new ModelError(`${whyText(this.opts.model, err.why, err.retryAt)}.`, this.opts.model, err);
         if (err.contextOverflow && !overflowHandled) {
           overflowHandled = true;
           const before = estimateTokens(this.messages);

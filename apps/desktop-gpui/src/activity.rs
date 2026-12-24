@@ -92,7 +92,7 @@ pub(crate) struct Activity {
 pub(crate) fn last_part(text: &str) -> String {
     const MOST: usize = 1500;
     let skip = text.chars().count().saturating_sub(MOST);
-    let text = agent_edits::quoted(text.chars().skip(skip).collect::<String>().trim());
+    let text = text.chars().skip(skip).collect::<String>().trim().to_string();
     if skip == 0 { text } else { format!("...{text}") }
 }
 
@@ -348,7 +348,7 @@ impl Shell {
             .children(match step.state.as_str() {
                 "failed" | "denied" => {
                     let words = format!("This step went wrong: {} {}\n{}\nFind out why, and fix it.", step.title, step.detail, last_part(step.output.as_deref().unwrap_or("")));
-                    Some(ghost(t, "step-fix", "Ask the agent to fix it").text_size(px(12.)).tooltip(tip(t, "Puts what went wrong into the message box")).on_click(cx.listener(move |this, _, window, cx| this.tell_agent(agent_edits::quoted(&words).trim(), window, cx))))
+                    Some(ghost(t, "step-fix", "Ask the agent to fix it").text_size(px(12.)).tooltip(tip(t, "Puts what went wrong into the message box")).on_click(cx.listener(move |this, _, window, cx| this.tell_agent(&words, window, cx))))
                 }
                 "waiting" => Some(ghost(t, "step-answer", "Answer it").text_size(px(12.)).tooltip(tip(t, "Shows the whole request, with Allow and Deny")).on_click(cx.listener(|this, _, window, cx| this.show_view(View::Agent, window, cx)))),
                 _ => None,

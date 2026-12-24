@@ -1,4 +1,5 @@
 // One model request through the spend gate: sends it, reads the JSON or SSE reply, and reports failures as errors.
+import type { Failure, Why } from "#contracts";
 import type { AgentRunOptions } from "./types.ts";
 
 export interface ChatMessage {
@@ -31,11 +32,24 @@ export interface GateTurn {
   finishReason?: string;
 }
 
+function failureIn(body: string): Failure {
+  try {
+    return (JSON.parse(body) as { error?: { details?: Failure } }).error?.details ?? {};
+  } catch {
+    return {};
+  }
+}
+
 export class GateError extends Error {
   readonly status: number;
-  constructor(status: number, detail: string) {
+  /** Set when the model, not the request, was the problem. */
+  readonly why?: Why;
+  readonly retryAt?: string;
+  constructor(status: number, detail: string, failure: Failure = failureIn(detail)) {
     super(`gate ${status}: ${detail.slice(0, 500)}`);
     this.status = status;
+    this.why = failure.why;
+    this.retryAt = failure.retryAt;
   }
 
   /** The provider said the request does not fit the model's context window. Budget refusals (402) never count. */
@@ -58,8 +72,8 @@ export function emptyUsage(model: string): AgentUsage {
 
 function applyChunk(turn: GateTurn, chunk: Record<string, unknown>): void {
   if (chunk.error) {
-    const error = chunk.error as { message?: unknown };
-    throw new GateError(502, typeof error === "object" && typeof error.message === "string" ? error.message : JSON.stringify(chunk.error));
+    const error = chunk.error as { message?: unknown; details?: Failure };
+    throw new GateError(502, typeof error === "object" && typeof error.message === "string" ? error.message : JSON.stringify(chunk.error), error?.details ?? {});
   }
   const choice = ((chunk.choices ?? []) as Array<Record<string, unknown>>)[0] ?? {};
   if (typeof choice.finish_reason === "string") turn.finishReason = choice.finish_reason;

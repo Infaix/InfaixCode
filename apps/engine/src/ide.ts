@@ -16,6 +16,8 @@ export interface IdeDeps extends CompleteDeps {
   busy: (sessionId: string) => boolean;
   /** The model used when the request names none. */
   model: () => string;
+  /** The model that Automatic means right now. Suggestions and commit messages do not move on to another by themselves. */
+  pick: (model: string) => string;
 }
 
 export class Ide {
@@ -36,7 +38,7 @@ export class Ide {
   async handle(req: IncomingMessage, url: URL, readBody: () => Promise<Record<string, unknown>>): Promise<unknown> {
     const route = `${req.method} ${url.pathname.replace(/^\/v1\//, "")}`;
     const get = (key: string) => url.searchParams.get(key) ?? "";
-    const model = (body: Record<string, unknown>) => (typeof body.model === "string" && body.model ? body.model : this.deps.model());
+    const model = (body: Record<string, unknown>) => this.deps.pick(typeof body.model === "string" && body.model ? body.model : this.deps.model());
     const text = (value: unknown) => (typeof value === "string" ? value : "");
     const root = get("root");
     switch (route) {

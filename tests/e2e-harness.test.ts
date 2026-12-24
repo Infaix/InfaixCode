@@ -137,6 +137,14 @@ describe("e2e harness", { timeout: 120_000 }, () => {
     assert.ok(last && typeof last.id === "string");
   });
 
+  it("a message sent at the same moment as a compaction is refused and not stored", async () => {
+    const sessionId = (await api("POST", "/v1/sessions", { projectRoot: repo })).body.id;
+    const [compact, message] = await Promise.all([api("POST", `/v1/sessions/${sessionId}/compact`, {}), api("POST", `/v1/sessions/${sessionId}/messages`, { text: "hi", model: "echo/echo" })]);
+    assert.deepEqual([compact.status < 300, message.status < 300].filter(Boolean).length, 1, "exactly one of them starts");
+    const { events } = (await api("GET", `/v1/sessions/${sessionId}/transcript`)).body;
+    assert.equal(events.filter((event: any) => event.type === "message.user").length, message.status < 300 ? 1 : 0);
+  });
+
   it("manual compact records a durable summary that replaces history", async () => {
     const before = (await api("GET", `/v1/sessions/${sessionId}/transcript`)).body.events.filter((e: any) => e.type === "agent.settled").length;
     await send(sessionId, "second message");
@@ -278,6 +286,14 @@ describe("e2e harness", { timeout: 120_000 }, () => {
     assert.equal((await api("POST", "/v1/agents", { scope: "user", name: "../evil", description: "d", prompt: "p" })).status, 400);
     const agents = (await api("GET", `/v1/agents?projectRoot=${encodeURIComponent(repo)}`)).body.agents;
     assert.ok(agents.some((a: any) => a.name === "writer" && a.description === "[docs] Writes: docs" && a.tools.includes("write")));
+  });
+
+  it("the token does not work in an address, where logs and history would keep it", async () => {
+    for (const url of ["/v1/events", "/v1/sessions"]) {
+      const res = await fetch(`${base}${url}?token=${encodeURIComponent(token)}`);
+      await res.body?.cancel();
+      assert.equal(res.status, 401, url);
+    }
   });
 
   it("a client can ask for events from now on, without the past", async () => {

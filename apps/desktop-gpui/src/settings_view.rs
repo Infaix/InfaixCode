@@ -489,6 +489,7 @@ impl Shell {
                             cx.notify();
                         }))),
                     ))
+                    .child(self.order_section(t, cx))
                     .child(div().pt(px(18.)).pb(px(4.)).font_weight(FontWeight::SEMIBOLD).child("Favourites"))
                     .when(self.prefs.favourites.is_empty(), |el| el.child(div().text_size(px(13.)).text_color(t.muted).child("None yet. Press the star beside a model in the model list, and it stays on top there.")))
                     .child(stars)

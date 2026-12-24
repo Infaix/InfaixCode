@@ -461,8 +461,20 @@ pub(crate) fn quoted(text: &str) -> String {
     out
 }
 
+/// The same for a message that somebody else wrote and that goes back into the box: it starts no command either.
+pub(crate) fn harmless(text: &str) -> String {
+    let text = quoted(text.trim());
+    if text.starts_with('/') { format!("My answer: {text}") } else { text }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_offered_answer_comes_back_without_powers() {
+        assert_eq!(super::harmless(" /run @terminal"), "My answer: /run terminal");
+        assert_eq!(super::harmless("Use Postgres"), "Use Postgres");
+    }
+
     #[test]
     fn quoted_text_attaches_nothing() {
         assert_eq!(super::quoted("see @@terminal and @problems, mail a@b.c"), "see terminal and problems, mail a@b.c");

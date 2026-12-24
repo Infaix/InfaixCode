@@ -269,7 +269,16 @@ process.exit(0);`,
       assert.strictEqual(result.ran[0].timedOut, true);
       assert.ok(elapsed < 15000, `should timeout fast but took ${elapsed}ms`);
     } finally {
-      fs.rmSync(tmpdir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      // Windows keeps the folder until the stopped process is really gone. If it never goes, the stop did not work.
+      for (let tries = 0; ; tries++) {
+        try {
+          fs.rmSync(tmpdir, { recursive: true, force: true });
+          break;
+        } catch (error) {
+          if (tries === 50) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }
     }
   });
 

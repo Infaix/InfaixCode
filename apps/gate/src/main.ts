@@ -16,12 +16,13 @@ import {
 } from "#platform";
 import { ApiError, ErrorCodes, errorBody, ulid } from "#contracts";
 import { redactSecrets } from "#security";
-import { DEFAULT_BASE_URLS, chat, fillIn, fillStyle, isLocalProvider, listModels } from "./providers.ts";
+import { DEFAULT_BASE_URLS, chat, fillIn, fillStyle, isLocalProvider, listModels, sleep } from "./providers.ts";
 import { estimateCost, evaluateEligibility } from "./eligibility.ts";
 import { checkBudget, settleUnfinished, recordUsage, release, reserve, incrementGrantUsage, getGrant } from "./ledger.ts";
 import { resolveProviderKey, resolveRowKey } from "./credentials.ts";
 import { PROVIDER_KIND, checkKey, clampMaxTokens, forwardBody, parseFill, parseGrant } from "./validate.ts";
 import { AutoSync } from "./autosync.ts";
+import { Pace, planAllowed, setProviderPlan } from "./plan.ts";
 import { listCatalog, removeProviderKey, requireOwnKey, saveProviderKey, storeKey } from "./accounts.ts";
 import {
   addProvider,
@@ -103,6 +104,8 @@ function providerView(provider: ReturnType<typeof listProviders>[number]): Recor
     name: provider.name,
     baseUrl: provider.base_url,
     hasKey: Boolean(resolveRowKey(provider).value),
+    plan: Boolean(provider.plan),
+    planAllowed: planAllowed(provider.kind, provider.base_url),
     createdAt: provider.created_at,
   };
 }
@@ -236,6 +239,13 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     sendJson(res, 201, { ...providerView(provider), synced, syncError });
     return;
   }
+  if (action === "providers" && method === "PUT" && segments[2] && !segments[3]) {
+    const body = await readBody(req);
+    if (typeof body.plan !== "boolean") throw new ApiError(ErrorCodes.BAD_REQUEST, "'plan' must be true or false");
+    setProviderPlan(db, decodeURIComponent(segments[2]), body.plan);
+    sendJson(res, 200, { ok: true });
+    return;
+  }
   if (action === "providers" && method === "DELETE" && segments[2]) {
     deleteProvider(db, segments[2]);
     sendJson(res, 200, { ok: true });
@@ -267,7 +277,8 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     createRouteToken(db, String(body.sessionId), token, budgetUsd, parentSessionId);
     // The engine sizes the conversation to this; absent means unknown.
     const contextTokens = typeof body.model === "string" ? contextTokensFor(db, body.model) : undefined;
-    sendJson(res, 201, { token, contextTokens });
+    const others = Array.isArray(body.others) ? body.others.filter((model): model is string => typeof model === "string") : [];
+    sendJson(res, 201, { token, contextTokens, otherTokens: others.map((model) => contextTokensFor(db, model) ?? null) });
     return;
   }
   if (action === "routes" && method === "DELETE" && segments[2]) {
@@ -336,6 +347,9 @@ function streamCompletion(
   res.end();
 }
 
+/** What NVIDIA's free access takes (ADR-019). One pace for all sessions, as they share the key. */
+const nvidiaPace = new Pace(40);
+
 /** One model call: a chat, or with `gap` the text missing at a cursor. Both pass the same checks and are counted alike. */
 async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false): Promise<void> {
   const token = bearer(req);
@@ -349,6 +363,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
   if (!route) {
     throw new ApiError(ErrorCodes.SPEND_DENIED, "unknown price for this model", 402, {
       reason: "unknown_price",
+      why: "not_allowed",
       model,
       suggestions: ["run: infaix models sync", "pick a listed route: infaix models"],
     });
@@ -360,7 +375,9 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
   if (fill && !fillStyle(route.kind, route.base_url)) throw new ApiError(ErrorCodes.BAD_REQUEST, "this model cannot fill gaps", 422);
   // Tool descriptions are sent, and billed, with every request.
   const promptChars = fill ? fill.prompt.length + fill.suffix.length : JSON.stringify(body.messages ?? []).length + JSON.stringify(body.tools ?? []).length;
-  const estimatedCostUsd = estimateCost(
+  // Asked again here, not only when the switch was set: the address decides, whatever the row says.
+  const plan = Boolean(route.plan) && planAllowed(route.kind, route.base_url);
+  const estimatedCostUsd = plan ? 0 : estimateCost(
     { priceIn: route.price_in, priceOut: route.price_out },
     promptChars,
     maxTokens,
@@ -375,6 +392,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     classification: route.classification,
     verifiedAt: route.verified_at,
     local: isLocalProvider(route.kind, route.base_url) && route.classification === "local",
+    plan,
   };
   const eligibility = evaluateEligibility(routeInfo, {
     now: Date.now(),
@@ -387,13 +405,14 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     throw new ApiError(ErrorCodes.SPEND_DENIED, eligibility.reason, 402, {
       model,
       reason: eligibility.reason,
+      why: "not_allowed",
       suggestions: eligibility.suggestions ?? [],
     });
   }
 
   const budget = checkBudget(db, routeToken.session_id, estimatedCostUsd, routeToken.budget_usd);
   if (!budget.allowed) {
-    throw new ApiError(ErrorCodes.SPEND_DENIED, budget.reason, 402, { model, reason: budget.reason });
+    throw new ApiError(ErrorCodes.SPEND_DENIED, budget.reason, 402, { model, reason: budget.reason, why: "your_limit" });
   }
 
   const key = resolveRowKey(route);
@@ -401,6 +420,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     throw new ApiError(ErrorCodes.SPEND_DENIED, `no credential for provider '${route.kind}'`, 402, {
       model,
       reason: "credential_missing",
+      why: "not_allowed",
       suggestions: [`infaix providers add ${route.kind}`],
     });
   }
@@ -434,13 +454,20 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
   };
   try {
     const account = { kind: route.kind, baseUrl: route.base_url, apiKey: key.value };
+    // Before every attempt, so repeats count too.
+    const pace = route.kind !== "nvidia" ? undefined : async () => {
+      const wait = nvidiaPace.take(10_000);
+      if (wait === undefined) throw new ApiError(ErrorCodes.PROVIDER_ERROR, "NVIDIA takes 40 requests a minute, and they are used", 429, { why: "busy" });
+      if (wait > 0) await sleep(wait, controller.signal);
+    };
+    if (fill) await pace?.();
     const result = fill
       ? await fillIn(route.kind, account, route.model, fill, maxTokens, controller.signal)
-      : await chat(route.kind, account, forwardBody(body, route.model, maxTokens), controller.signal, routeToken.session_id, body.stream ? hooks : undefined);
+      : await chat(route.kind, account, forwardBody(body, route.model, maxTokens), controller.signal, routeToken.session_id, body.stream ? hooks : undefined, pace);
     const usage = (result.json.usage ?? {}) as Record<string, unknown>;
     const inputTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || Math.ceil(promptChars / 4);
     const outputTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || estimateOutputTokens(result.json);
-    const costUsd = route.price_in === null || route.price_out === null ? 0 : inputTokens * route.price_in + outputTokens * route.price_out;
+    const costUsd = plan || route.price_in === null || route.price_out === null ? 0 : inputTokens * route.price_in + outputTokens * route.price_out;
     // Prefix-cache hits (DeepSeek reports prompt_cache_hit_tokens, OpenAI-style APIs cached_tokens). Billed at the full
     // input price above, so the budget errs high; the count is passed on so the app can show cache use.
     const details = usage.prompt_tokens_details as Record<string, unknown> | undefined;
@@ -541,7 +568,7 @@ const server = createServer(async (req, res) => {
     if (body.error.message) body.error.message = redactSecrets(body.error.message);
     if (res.headersSent) {
       // Part of the reply is already out, so the failure has to travel in the stream.
-      if (!res.writableEnded) res.end(`data: ${JSON.stringify({ error: { message: body.error.message } })}\n\n`);
+      if (!res.writableEnded) res.end(`data: ${JSON.stringify({ error: { message: body.error.message, details: body.error.details } })}\n\n`);
       return;
     }
     sendJson(res, status, body);

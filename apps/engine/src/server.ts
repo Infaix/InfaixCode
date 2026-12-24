@@ -3,7 +3,7 @@ import path from "node:path";
 import { timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ApiError, ErrorCodes, createEvent, errorBody } from "#contracts";
+import { ApiError, AUTO, ErrorCodes, createEvent, errorBody, modelText, whyText } from "#contracts";
 import type { InfaixEvent, RunRequest, Settings } from "#contracts";
 import {
   appendEvent,
@@ -25,6 +25,9 @@ import {
 } from "#store";
 import type { Db } from "#store";
 import { redactSecrets } from "#security";
+import { GateError, callGate } from "#runtime";
+import { Selector, readOrder } from "./selector.ts";
+import type { ModelRoute } from "./harness.ts";
 import { dataPath, ensureKeysFolder, keysFilePath, keysFolder, openPath, pickFolder } from "#platform";
 import { codeMap } from "./codemap.ts";
 import { listProjectFiles, mentionProjectFiles, openProjectFile, readProjectFile, requireProjectDir, saveProjectFile } from "./files.ts";
@@ -70,6 +73,7 @@ function ideFor(state: EngineState): Ide {
       revokeRoute: (token) => depsFor(state).revokeRoute(token),
       mcp: mcpFor(state),
       model: () => getSettings(state.db).model,
+      pick: (model) => (model === AUTO ? readyModels(state)[0] : model),
       busy: (sessionId) => Boolean(getRun(sessionId)) || startingTurns.has(sessionId),
       newSession: (rootPath, title) => {
         const project = findProjectByRoot(state.db, rootPath) ?? createProject(state.db, { name: path.basename(rootPath), rootPath });
@@ -240,13 +244,59 @@ async function createRoute(
   model: string,
   budgetUsd?: number,
   parentSessionId?: string,
-): Promise<{ token: string; contextLimit?: number }> {
-  const route = await gateAdmin<{ token: string; contextTokens?: number }>(state, "/routes", {
+): Promise<ModelRoute> {
+  const [first, ...others] = model === AUTO ? readyModels(state) : [model];
+  const route = await gateAdmin<{ token: string; contextTokens?: number; otherTokens?: Array<number | null> }>(state, "/routes", {
     method: "POST",
-    body: JSON.stringify({ sessionId, model, budgetUsd, parentSessionId }),
+    body: JSON.stringify({ sessionId, model: first, others, budgetUsd, parentSessionId }),
   });
-  return { token: route.token, contextLimit: route.contextTokens ? Math.min(route.contextTokens, MAX_CONTEXT_TOKENS) : undefined };
+  const limit = (tokens: number | null | undefined) => (tokens ? Math.min(tokens, MAX_CONTEXT_TOKENS) : undefined);
+  return {
+    token: route.token,
+    model: first,
+    contextLimit: limit(route.contextTokens),
+    fallbacks: model === AUTO ? others.map((other, at) => ({ model: other, contextLimit: limit(route.otherTokens?.[at]) })) : undefined,
+  };
 }
+
+const selectors = new WeakMap<EngineState, Selector>();
+function selectorFor(state: EngineState): Selector {
+  let selector = selectors.get(state);
+  if (!selector) selectors.set(state, (selector = new Selector()));
+  return selector;
+}
+
+/** The user's order without the models that are resting. Refuses instead of asking one that said to wait. */
+function readyModels(state: EngineState): string[] {
+  const order = getSettings(state.db).modelOrder;
+  if (order.length === 0) throw new ApiError(ErrorCodes.BAD_REQUEST, "Set up your order first, in Settings, Models");
+  const ready = selectorFor(state).ready(order);
+  if (ready.length === 0) throw new ApiError(ErrorCodes.CONFLICT, `No model in your order can be asked right now.\n${selectorFor(state).explain(order)}`, 503, { resting: true });
+  return ready;
+}
+
+/** Asks a model to call a tool, as an agent will. Lists do not say which models can. */
+async function tryModel(state: EngineState, model: string): Promise<{ ok: boolean; detail: string }> {
+  const { token } = await createRoute(state, `try-${Date.now()}`, model, 0.02);
+  try {
+    const tools = [{ type: "function", function: { name: "ready", description: "Say that you are ready.", parameters: { type: "object", properties: {} } } }];
+    const turn = await callGate({ gateUrl: state.gateUrl, routeToken: token, sessionId: "try", model, signal: AbortSignal.timeout(60_000) }, [{ role: "user", content: "Call the tool named ready. Do not answer in words." }], tools, 1024);
+    if (!turn.toolCalls.some((call) => call.name === "ready")) return { ok: false, detail: `${modelText(model)} answered, but did not use the tool it was given. An agent needs that.` };
+    selectorFor(state).worked(model);
+    return { ok: true, detail: `${modelText(model)} works` };
+  } catch (err) {
+    if (err instanceof GateError && err.why) {
+      selectorFor(state).rest(model, err.why, err.retryAt);
+      return { ok: false, detail: whyText(model, err.why, err.retryAt) };
+    }
+    return { ok: false, detail: (err as Error).name === "TimeoutError" ? `${modelText(model)} did not answer in a minute` : redactSecrets(err instanceof Error ? err.message : String(err)) };
+  } finally {
+    await depsFor(state).revokeRoute(token);
+  }
+}
+
+/** Routes that can make a model usable again. */
+const WAKES = /^\/v1\/(models\/sync|keys\/reload|providers(\/.*)?)$/;
 
 function serveStatic(pathname: string, res: ServerResponse): boolean {
   const entry = STATIC_FILES[pathname];
@@ -285,6 +335,7 @@ function depsFor(state: EngineState): SupervisorDeps {
       server === OWN_SERVER
         ? callOwnTool({ db: state.db, sessionId: request.sessionId, projectId: request.projectId, broadcast: state.broadcast }, tool, args)
         : mcpFor(state).call(server, tool, args),
+    onModel: (model, failure) => (failure?.why ? selectorFor(state).rest(model, failure.why, failure.retryAt) : selectorFor(state).worked(model)),
     runTask: subagentRunner(() => depsFor(state), state.db, (...route) => createRoute(state, ...route)),
   };
 }
@@ -375,36 +426,38 @@ async function prepareAndStartTurn(
   if (submit.blocked) throw new ApiError(ErrorCodes.BAD_REQUEST, `prompt blocked by hook: ${submit.reason ?? "no reason given"}`);
   extraContext.push(...submit.additionalContext);
 
-  const userEvent = createEvent("message.user", { text }, { sessionId, projectId: project?.id });
-  state.broadcast(userEvent);
-  if (session.title === "New session") renameSession(state.db, sessionId, text.slice(0, 60));
-
   const onFinish = (result: RunOutcome) => {
     void engineHook(state.broadcast, "Stop", prepared.hooks, sessionId, projectRoot).catch(() => undefined);
     input.onSettled?.(result);
   };
   const servers = allowedTools || mode === "plan" ? { tools: [], allow: [] } : await mcpFor(state).tools();
   const own = allowedTools ? [] : ownTools(!input.onSettled);
-  await startWithRoute(state, sessionId, model, (routeToken) => ({
-    type: "run",
-    sessionId,
-    projectId: project?.id,
-    projectRoot,
-    text,
-    history,
-    model,
-    mode,
-    maxTurns,
-    gateUrl: state.gateUrl,
-    routeToken,
-    instructions: [prepared.instructions, ...extraContext].filter(Boolean).join("\n\n"),
-    policy: { ...prepared.policy, allow: [...(prepared.policy.allow ?? []), ...servers.allow, ...own.map((tool) => tool.name)] },
-    mcpTools: [...own, ...servers.tools],
-    hooks: prepared.hooks,
-    checkpoint: checkpointForTurn(state.db, sessionId, userEvent.id),
-    subagents: prepared.subagents,
-    tools: allowedTools,
-  }), onFinish);
+  await startWithRoute(state, sessionId, model, ({ token: routeToken, model: first }) => {
+    // Only now: a message that no model can take must not stay in the history without an answer.
+    const userEvent = createEvent("message.user", { text, ...(model === AUTO ? { auto: true } : {}) }, { sessionId, projectId: project?.id });
+    state.broadcast(userEvent);
+    if (session.title === "New session") renameSession(state.db, sessionId, text.slice(0, 60));
+    return {
+      type: "run",
+      sessionId,
+      projectId: project?.id,
+      projectRoot,
+      text,
+      history,
+      model: first,
+      mode,
+      maxTurns,
+      gateUrl: state.gateUrl,
+      routeToken,
+      instructions: [prepared.instructions, ...extraContext].filter(Boolean).join("\n\n"),
+      policy: { ...prepared.policy, allow: [...(prepared.policy.allow ?? []), ...servers.allow, ...own.map((tool) => tool.name)] },
+      mcpTools: [...own, ...servers.tools],
+      hooks: prepared.hooks,
+      checkpoint: checkpointForTurn(state.db, sessionId, userEvent.id),
+      subagents: prepared.subagents,
+      tools: allowedTools,
+    };
+  }, onFinish);
 }
 
 /**
@@ -415,15 +468,15 @@ async function startWithRoute(
   state: EngineState,
   sessionId: string,
   model: string,
-  build: (routeToken: string) => RunRequest,
+  build: (route: ModelRoute) => RunRequest,
   onFinish?: (result: RunOutcome) => void,
 ): Promise<void> {
-  const { token: routeToken, contextLimit } = await createRoute(state, sessionId, model);
+  const route = await createRoute(state, sessionId, model);
   let started = false;
   try {
-    started = startRun(depsFor(state), { ...build(routeToken), contextLimit }, onFinish);
+    started = startRun(depsFor(state), { ...build(route), contextLimit: route.contextLimit, fallbacks: route.fallbacks }, onFinish);
   } finally {
-    if (!started) await depsFor(state).revokeRoute(routeToken).catch(() => undefined);
+    if (!started) await depsFor(state).revokeRoute(route.token).catch(() => undefined);
   }
   if (!started) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
 }
@@ -527,8 +580,7 @@ export function createHandler(state: EngineState) {
         throw new ApiError(ErrorCodes.NOT_FOUND, "not found", 404);
       }
 
-      const provided = bearer(req) || (pathname === "/v1/events" ? (url.searchParams.get("token") ?? "") : "");
-      if (!safeEqual(provided, state.token)) {
+      if (!safeEqual(bearer(req) || "", state.token)) {
         throw new ApiError(ErrorCodes.UNAUTHORIZED, "engine token required", 401);
       }
       if (await idempotency.replay(req, res, pathname, () => readRaw(req))) return;
@@ -589,6 +641,7 @@ export function createHandler(state: EngineState) {
         return;
       }
 
+      if (WAKES.test(pathname) && req.method !== "GET") selectorFor(state).wake();
       if (pathname === "/v1/keys" && req.method === "GET") {
         try {
           sendJson(res, 200, await gateAdmin(state, "/keys"));
@@ -723,9 +776,11 @@ export function createHandler(state: EngineState) {
           const projectRoot = project?.rootPath ?? process.cwd();
           const settings = getSettings(state.db);
           const prepared = prepareRun(projectRoot, settings);
-          if (startingTurns.has(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+          if (getRun(sessionId) || startingTurns.has(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
           const model = prepared.model ?? settings.model;
-          await startWithRoute(state, sessionId, model, (routeToken) => ({
+          // Reserved like a message, so that one sent at the same moment is refused before it is stored.
+          startingTurns.add(sessionId);
+          await startWithRoute(state, sessionId, model, ({ token: routeToken, model }) => ({
             type: "run",
             sessionId,
             projectId: project?.id,
@@ -740,7 +795,7 @@ export function createHandler(state: EngineState) {
             instructions: prepared.instructions,
             hooks: prepared.hooks,
             compactOnly: { focus },
-          }));
+          })).finally(() => startingTurns.delete(sessionId));
         },
       };
       if (await handleHarnessRoute(harnessCtx, req, res, url)) return;
@@ -903,6 +958,28 @@ export function createHandler(state: EngineState) {
         );
         return;
       }
+      if (pathname === "/v1/models/order" && req.method === "GET") {
+        sendJson(res, 200, { order: selectorFor(state).state(getSettings(state.db).modelOrder) });
+        return;
+      }
+      if (pathname === "/v1/models/order" && req.method === "PUT") {
+        const order = readOrder((await readBody(req)).order);
+        if (!order) throw new ApiError(ErrorCodes.BAD_REQUEST, "'order' must be a list of models such as nvidia/meta/llama");
+        putSettings(state.db, { modelOrder: order });
+        sendJson(res, 200, { order: selectorFor(state).state(order) });
+        return;
+      }
+      if (pathname === "/v1/models/order/wake" && req.method === "POST") {
+        selectorFor(state).wake();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (pathname === "/v1/models/order/try" && req.method === "POST") {
+        const [model] = readOrder([(await readBody(req)).model]) ?? [];
+        if (!model) throw new ApiError(ErrorCodes.BAD_REQUEST, "'model' is required");
+        sendJson(res, 200, await tryModel(state, model));
+        return;
+      }
       if (pathname === "/v1/models/sync" && req.method === "POST") {
         const body = await readBody(req);
         if (typeof body.providerId === "string") {
@@ -953,6 +1030,11 @@ export function createHandler(state: EngineState) {
         return;
       }
       const providerMatch = /^\/v1\/providers\/([^/]+)$/.exec(pathname);
+      if (providerMatch && req.method === "PUT") {
+        const body = await readBody(req);
+        sendJson(res, 200, await gateAdmin(state, `/providers/${encodeURIComponent(providerMatch[1])}`, { method: "PUT", body: JSON.stringify({ plan: body.plan }) }));
+        return;
+      }
       if (providerMatch && req.method === "DELETE") {
         await gateAdmin(state, `/providers/${encodeURIComponent(providerMatch[1])}`, { method: "DELETE" });
         sendJson(res, 200, { ok: true });

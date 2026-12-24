@@ -3,7 +3,7 @@ import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createEvent } from "#contracts";
-import type { InfaixEvent, RunRequest, WorkerLine } from "#contracts";
+import type { Failure, InfaixEvent, RunRequest, Why, WorkerLine } from "#contracts";
 import { killTree, logPath, spawnNode, ensureDir } from "#platform";
 import { createApproval, decideApproval, expireApprovals, getApproval, markBashAfter, mirrorUsage, recordCheckpointFile, saveTodos, updateSessionStatus } from "#store";
 import type { Db } from "#store";
@@ -22,9 +22,11 @@ export interface SupervisorDeps {
   runTask?: (parent: RunRequest, task: { subagent: string; prompt: string }) => Promise<{ ok: boolean; output: string }>;
   /** Notification hook point: the agent is waiting on the user (HF-07). */
   onApprovalRequested?: (request: RunRequest, approval: unknown) => void;
+  /** A model answered, or said why it cannot. */
+  onModel?: (model: string, failure?: Failure) => void;
 }
 
-export type RunOutcome = { ok: boolean; text?: string; error?: string; aborted?: boolean };
+export type RunOutcome = { ok: boolean; text?: string; error?: string; aborted?: boolean; model?: string; why?: Why; retryAt?: string };
 
 interface RunState {
   sessionId: string;
@@ -118,6 +120,9 @@ export function startRun(
           text: result.text ?? "",
           error: result.error ? redactSecrets(result.error) : undefined,
           aborted: result.aborted ?? false,
+          model: result.model,
+          why: result.why,
+          retryAt: result.retryAt,
         },
         { sessionId: request.sessionId },
       ),
@@ -177,8 +182,13 @@ function handleLine(
   if (message.type === "event") {
     deps.broadcast(message.event);
     recordSideEffects(deps.db, request, message.event);
+    if (message.event.type === "model.switched") {
+      const { from, why, retryAt } = message.event.payload as { from: string; why: Why; retryAt?: string };
+      deps.onModel?.(from, { why, retryAt });
+    }
     if (message.event.type === "usage.recorded") {
       const payload = message.event.payload as Record<string, unknown>;
+      deps.onModel?.(`${payload.provider}/${payload.model}`);
       mirrorUsage(deps.db, {
         id: message.event.id,
         ts: message.event.ts,
@@ -243,7 +253,8 @@ function handleLine(
     return;
   }
   if (message.type === "error") {
-    finish({ ok: false, error: message.message });
+    if (message.model && message.why) deps.onModel?.(message.model, { why: message.why, retryAt: message.retryAt });
+    finish({ ok: false, error: message.message, model: message.model, why: message.why, retryAt: message.retryAt });
   }
 }
 

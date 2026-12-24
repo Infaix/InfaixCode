@@ -339,6 +339,12 @@ impl Shell {
 
     /// An agent goes on with the model that answered last in it, until you choose another one.
     fn model_of_agent(&mut self) {
+        if self.order.in_use {
+            if let Some(at) = self.models.iter().position(|row| row.route == order_view::AUTO) {
+                self.select_model(at);
+            }
+            return;
+        }
         let Some(name) = self.lines.iter().rev().find(|line| line.who == Who::Agent && !line.title.is_empty()).map(|line| line.title.clone()) else { return };
         let fits = |row: &ModelRow| row.route == name || row.label == name;
         // The same name can come from two providers. The one chosen now is not swapped for its twin.
