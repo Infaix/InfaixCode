@@ -21,7 +21,8 @@ import {
   writeJson,
 } from "#platform";
 import { acquireLock, releaseLock, removeDiscovery, writeDiscovery } from "./discovery.ts";
-import { createHandler, mcpFor, missionsFor, teamFor, type EngineState } from "./server.ts";
+import { sweepOutputs } from "./outputs.ts";
+import { createHandler, jobsFor, mcpFor, missionsFor, teamFor, type EngineState } from "./server.ts";
 import { stopChecks } from "./missions.ts";
 import { shutdownRuns } from "./supervisor.ts";
 
@@ -129,6 +130,7 @@ async function main(): Promise<void> {
   writeDiscovery({ pid: process.pid, port, token: state.token, version: VERSION, startedAt: new Date().toISOString() });
   console.log(`[engine] listening on http://127.0.0.1:${port}`);
   // Missions are persistent: the ones that were running when the engine stopped carry on.
+  sweepOutputs();
   missionsFor(state).resumeAll();
   teamFor(state).start();
 
@@ -140,6 +142,7 @@ async function main(): Promise<void> {
     mcpFor(state).close();
     shutdownRuns(deps);
     stopChecks();
+    jobsFor(state).close();
     server.close();
     removeDiscovery();
     releaseLock();

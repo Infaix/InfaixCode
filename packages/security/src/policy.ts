@@ -22,7 +22,8 @@ export interface PolicyResult {
   reason: string;
 }
 
-const READ_TOOLS = new Set(["read", "ls", "grep", "glob"]);
+// The last four are answered by the engine and only read: earlier chats, skills and saved output.
+const READ_TOOLS = new Set(["read", "ls", "grep", "glob", "search_sessions", "find_skills", "load_skill", "read_output"]);
 const EDIT_TOOLS = new Set(["write", "edit", "multi_edit", "notebook_edit"]);
 // No workspace or network side effects: todo list state, read-only subagent delegation (budget enforced by the gate).
 const SAFE_TOOLS = new Set(["todo_write", "task"]);

@@ -63,7 +63,12 @@ Date: 2026-12-16
 | Context compression | ✅ | `compaction.ts` |
 | Fork-context | ✅ | `/fork` endpoint + `fork.ts` |
 | Write-time scanning | 🔄 | Planned Phase 5 (P5-02) |
-| FTS5 search | 🔄 | Planned Phase 5 (P5-02) |
+| FTS5 search | 🔄 | Planned Phase 5 (P5-02); a plain search in past sessions exists (`own-tools.ts`) |
+| Project notes | ✅ | `apps/engine/src/learn.ts`: the agent proposes, the user approves (OD-35) |
+| Skills by the agent | ✅ | `find_skills`, `load_skill`, and a draft after a job, saved only by the user |
+| Background commands | ✅ | `apps/engine/src/jobs.ts`, bash with `background: true` |
+| Saved long output | ✅ | `apps/engine/src/outputs.ts`, `read_output` |
+| Tool work between messages | ✅ | `packages/store/src/history.ts` |
 | Curator | 🔄 | Planned Phase 5 (P5-07) |
 | Skills quarantine | 🔄 | Planned Phase 6 (P6-04) |
 | Subagent spawning | ✅ | Definition format (HF-08) + runner in `harness.ts` |

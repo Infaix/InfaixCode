@@ -80,13 +80,21 @@ export const defaultSettings: Settings = {
   compactAt: 0.85,
 };
 
+/** One message of a conversation as models take it. */
+export interface HistoryMessage {
+  role: string;
+  content: string | null;
+  tool_calls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }>;
+  tool_call_id?: string;
+}
+
 export interface RunRequest {
   type: "run";
   sessionId: string;
   projectId?: string;
   projectRoot: string;
   text: string;
-  history: Array<{ role: string; content: string }>;
+  history: HistoryMessage[];
   model: string;
   /** Set when the user chose Automatic: the models that may go on, in order, when `model` cannot answer. */
   fallbacks?: Array<{ model: string; contextLimit?: number }>;
@@ -110,6 +118,10 @@ export interface RunRequest {
   subagents?: Array<{ name: string; description: string }>;
   /** Restrict the tool set (subagent child runs). */
   tools?: string[];
+  /** The engine takes over commands that go on after the answer. Not for subagents: their chat ends with them. */
+  background?: boolean;
+  /** Where the worker saves output that is too long for the conversation. */
+  outputDir?: string;
   /** Tools of the tool servers you turned on. The worker asks the engine to call them. */
   mcpTools?: McpTool[];
 }
@@ -141,7 +153,7 @@ export interface WorkerApprovalExpiredLine {
 
 export interface WorkerDoneLine {
   type: "done";
-  result: { text: string; usage?: unknown; aborted?: boolean };
+  result: { text: string; usage?: unknown; aborted?: boolean; stopReason?: string };
 }
 
 export interface WorkerErrorLine {
@@ -169,4 +181,11 @@ export interface WorkerMcpLine {
   arguments: Record<string, unknown>;
 }
 
-export type WorkerLine = WorkerMcpLine | WorkerEventLine | WorkerApprovalLine | WorkerApprovalExpiredLine | WorkerDoneLine | WorkerErrorLine | WorkerTaskLine;
+/** Worker hands over a command the user allowed, to run in the background. Answered like a task. */
+export interface WorkerJobLine {
+  type: "job.request";
+  id: string;
+  command: string;
+}
+
+export type WorkerLine = WorkerMcpLine | WorkerJobLine | WorkerEventLine | WorkerApprovalLine | WorkerApprovalExpiredLine | WorkerDoneLine | WorkerErrorLine | WorkerTaskLine;

@@ -38,6 +38,21 @@ describe("security/paths", () => {
     }
   });
 
+  test("resolveWithin never looks at another computer or drive", () => {
+    if (process.platform !== "win32") return;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "infaix-core-"));
+    const looked: string[] = [];
+    const real = fs.existsSync;
+    fs.existsSync = (file) => (looked.push(String(file)), real(file));
+    try {
+      for (const file of ["\\\\host.invalid\\share\\x.md", "//host.invalid/share/x.md", "\\\\?\\UNC\\host.invalid\\s\\x", "Q:\\x.md"]) assert.throws(() => resolveWithin(tmp, file), /escapes workspace/, file);
+      assert.deepEqual(looked, []);
+    } finally {
+      fs.existsSync = real;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   test("resolveWithin rejects path traversal", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "test-project-"));
     try {

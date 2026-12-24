@@ -7,7 +7,7 @@ use widgets::{control, radio, step_button, toggle};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Key, name, what it is for, and more words the search finds it by.
-const SECTIONS: [(&str, &str, &str, &str); 18] = [
+const SECTIONS: [(&str, &str, &str, &str); 19] = [
     ("profile", "Profile", "How you appear in the app", "name avatar initials"),
     ("apikeys", "API keys", "Connect the services your models come from", "provider nvidia openrouter openai deepseek opencode token paste account"),
     ("local", "Local models", "Free models that run on this computer", "ollama lm studio lmstudio gguf hugging face download offline iteracoder"),
@@ -22,6 +22,7 @@ const SECTIONS: [(&str, &str, &str, &str); 18] = [
     ("voice", "Voice input", "Offline dictation into the message box", "speech microphone language"),
     ("missions", "Cowork missions", "Defaults for the mission loop", "rounds goal"),
     ("skills", "Skills", "Infaix skills pinned to your messages", "ecc"),
+    ("memory", "Memory", "What agents remember about this project, and skills they wrote", "notes learn remember skill"),
     ("tools", "Tools", "Let agents use a browser and other tool servers", "mcp playwright"),
     ("trust", "Trust and Git", "What this folder may do", "github permission source control"),
     ("spend", "Spending", "Today's usage and the last weeks", "cost budget tokens"),
@@ -499,6 +500,7 @@ impl Shell {
             }
             "apikeys" => self.keys_section(t, cx),
             "local" => self.local_section(t, cx),
+            "memory" => self.memory_section(t, cx),
             "spend" => div()
                 .flex()
                 .flex_col()

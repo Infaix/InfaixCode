@@ -14,7 +14,7 @@ import {
   getProject,
   getSession,
   getSettings,
-  historyFromEvents,
+  sessionHistory,
   listApprovals,
   listEvents,
   listProjects,
@@ -43,6 +43,9 @@ import { MissionRunner, checksRunning } from "./missions.ts";
 import { IdempotencyKeys } from "./idempotency.ts";
 import { Ide } from "./ide.ts";
 import { OWN_SERVER, callOwnTool, ownTools } from "./own-tools.ts";
+import { Jobs } from "./jobs.ts";
+import { DRAFT_GUIDE, DRAFT_REQUEST, decideDraft, decideNote, forgetNote, notesText, notesView, readDrafts, writeNote } from "./learn.ts";
+import { forgetOutputs, outputDir } from "./outputs.ts";
 
 const VERSION = "0.1.0";
 const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
@@ -74,7 +77,8 @@ function ideFor(state: EngineState): Ide {
       mcp: mcpFor(state),
       model: () => getSettings(state.db).model,
       pick: (model) => (model === AUTO ? readyModels(state)[0] : model),
-      busy: (sessionId) => Boolean(getRun(sessionId)) || startingTurns.has(sessionId),
+      // A command left running keeps files of its folder open.
+      busy: (sessionId) => Boolean(getRun(sessionId)) || startingTurns.has(sessionId) || jobsFor(state).list(sessionId).some((job) => job.running),
       newSession: (rootPath, title) => {
         const project = findProjectByRoot(state.db, rootPath) ?? createProject(state.db, { name: path.basename(rootPath), rootPath });
         const session = createSession(state.db, { projectId: project.id, title });
@@ -231,10 +235,6 @@ async function gateUp(state: EngineState): Promise<boolean> {
   }
 }
 
-function historyFor(db: Db, sessionId: string): Array<{ role: string; content: string }> {
-  return historyFromEvents(listEvents(db, { sessionId, limit: 100_000 }));
-}
-
 /** Largest conversation we keep, even on bigger models: every step resends all of it, and that is what costs money. */
 const MAX_CONTEXT_TOKENS = 200_000;
 
@@ -333,8 +333,21 @@ function depsFor(state: EngineState): SupervisorDeps {
       }).catch(() => undefined),
     callTool: async (server, tool, args, request) =>
       server === OWN_SERVER
-        ? callOwnTool({ db: state.db, sessionId: request.sessionId, projectId: request.projectId, broadcast: state.broadcast }, tool, args)
+        ? callOwnTool(
+            {
+              db: state.db,
+              sessionId: request.sessionId,
+              projectId: request.projectId,
+              broadcast: state.broadcast,
+              projectRoot: request.projectRoot,
+              jobs: jobsFor(state),
+              skills: () => skillsFor(state, request.projectRoot, isTrusted(request.projectRoot)),
+            },
+            tool,
+            args,
+          ).catch((err: unknown) => ({ ok: false, output: err instanceof Error ? err.message : String(err) }))
         : mcpFor(state).call(server, tool, args),
+    startJob: (request, command) => jobsFor(state).start(request.sessionId, command, request.projectRoot),
     onModel: (model, failure) => (failure?.why ? selectorFor(state).rest(model, failure.why, failure.retryAt) : selectorFor(state).worked(model)),
     runTask: subagentRunner(() => depsFor(state), state.db, (...route) => createRoute(state, ...route)),
   };
@@ -349,8 +362,38 @@ export interface TurnInput {
   allowedTools?: unknown;
   /** Skill ids pinned to this turn (built-in Infaix skills, user or trusted-project skills). */
   skills?: unknown;
+  /** You pressed "Save as a skill": the agent may propose one in this turn. */
+  draft?: boolean;
   /** Called once the turn ends, after the Stop hook is queued. */
   onSettled?: (outcome: RunOutcome) => void;
+}
+
+const jobTables = new WeakMap<EngineState, Jobs>();
+export function jobsFor(state: EngineState): Jobs {
+  let jobs = jobTables.get(state);
+  if (!jobs) {
+    jobs = new Jobs((sessionId) => state.broadcast(createEvent("jobs.updated", { jobs: jobs!.list(sessionId) }, { sessionId })));
+    jobTables.set(state, jobs);
+  }
+  return jobs;
+}
+
+function skillsFor(state: EngineState, projectRoot: string, trusted: boolean) {
+  const all = listSkills({ projectRoot, trusted });
+  return getSettings(state.db).ecc ? all : all.filter((skill) => skill.source !== "ecc");
+}
+
+/** A turn with this many steps that ended well may be worth writing down. Offered once per chat, and only drafted when you ask. */
+const SKILL_WORTH_STEPS = 8;
+const offeredSkill = new Set<string>();
+
+function offerSkill(state: EngineState, sessionId: string, since: string): void {
+  if (offeredSkill.has(sessionId)) return;
+  const steps = listEvents(state.db, { sessionId, since, limit: 5000 }).filter((event) => event.type === "tool.finished");
+  const last = steps.at(-1)?.payload as { ok?: boolean } | undefined;
+  if (steps.length < SKILL_WORTH_STEPS || !last?.ok) return;
+  offeredSkill.add(sessionId);
+  state.broadcast(createEvent("skill.offer", { steps: steps.length }, { sessionId }));
 }
 
 const missionRunners = new WeakMap<EngineState, MissionRunner>();
@@ -415,7 +458,7 @@ async function prepareAndStartTurn(
   const allowedTools = Array.isArray(input.allowedTools) ? input.allowedTools.filter((t): t is string => typeof t === "string") : undefined;
   const pinned = pinnedSkillText(input.skills, listSkills({ projectRoot, trusted: prepared.trusted }));
   if (pinned.unknown.length) throw new ApiError(ErrorCodes.BAD_REQUEST, `unknown skill '${pinned.unknown[0]}'`);
-  const history = historyFor(state.db, sessionId);
+  const history = sessionHistory(state.db, sessionId);
   const extraContext: string[] = [];
   if (pinned.text) extraContext.push(pinned.text);
   if (history.length === 0) {
@@ -425,17 +468,25 @@ async function prepareAndStartTurn(
   const submit = await engineHook(state.broadcast, "UserPromptSubmit", prepared.hooks, sessionId, projectRoot, { input: text, prompt: text });
   if (submit.blocked) throw new ApiError(ErrorCodes.BAD_REQUEST, `prompt blocked by hook: ${submit.reason ?? "no reason given"}`);
   extraContext.push(...submit.additionalContext);
+  if (input.draft) extraContext.push(DRAFT_GUIDE);
+  // A chat without a project has nothing its notes could be about.
+  extraContext.push(project ? notesText(projectRoot) : "", jobsFor(state).note(sessionId));
 
   const onFinish = (result: RunOutcome) => {
     void engineHook(state.broadcast, "Stop", prepared.hooks, sessionId, projectRoot).catch(() => undefined);
     input.onSettled?.(result);
+    if (result.ok && !result.aborted && !result.cut && !input.onSettled && !input.draft) offerSkill(state, sessionId, asked);
   };
+  let asked = "";
   const servers = allowedTools || mode === "plan" ? { tools: [], allow: [] } : await mcpFor(state).tools();
-  const own = allowedTools ? [] : ownTools(!input.onSettled);
+  const background = !allowedTools && mode !== "plan";
+  const own = allowedTools ? [] : ownTools({ watched: !input.onSettled, skills: skillsFor(state, projectRoot, prepared.trusted), notes: Boolean(project) && mode !== "plan", background, draft: input.draft });
   await startWithRoute(state, sessionId, model, ({ token: routeToken, model: first }) => {
     // Only now: a message that no model can take must not stay in the history without an answer.
     const userEvent = createEvent("message.user", { text, ...(model === AUTO ? { auto: true } : {}) }, { sessionId, projectId: project?.id });
     state.broadcast(userEvent);
+    asked = userEvent.id;
+    jobsFor(state).heard(sessionId);
     if (session.title === "New session") renameSession(state.db, sessionId, text.slice(0, 60));
     return {
       type: "run",
@@ -452,6 +503,8 @@ async function prepareAndStartTurn(
       instructions: [prepared.instructions, ...extraContext].filter(Boolean).join("\n\n"),
       policy: { ...prepared.policy, allow: [...(prepared.policy.allow ?? []), ...servers.allow, ...own.map((tool) => tool.name)] },
       mcpTools: [...own, ...servers.tools],
+      background,
+      outputDir: own.length ? outputDir(sessionId) : undefined,
       hooks: prepared.hooks,
       checkpoint: checkpointForTurn(state.db, sessionId, userEvent.id),
       subagents: prepared.subagents,
@@ -501,9 +554,57 @@ function removeSession(state: EngineState, id: string): void {
   const unused = deleteSession(state.db, id);
   missionsFor(state).forget(id);
   teamFor(state).forget(id);
+  jobsFor(state).stopChat(id);
+  forgetOutputs(id);
   // A running turn may be about to point at the same saved file, so its content is only removed when all is quiet.
   if (!anyRun() && !startingTurns.size) for (const sha of unused) if (/^[0-9a-f]{64}$/.test(sha)) fs.rmSync(path.join(checkpointBlobDir(), sha), { force: true });
   state.broadcast(createEvent("session.deleted", { id }, {}));
+}
+
+/** Notes, skill drafts and background commands. */
+async function handleLearnRoute(state: EngineState, req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+  const { pathname } = url;
+  const done = (value: unknown = { ok: true }) => (sendJson(res, 200, value), true);
+  const jobMatch = /^\/v1\/sessions\/([^/]+)\/jobs(?:\/([^/]+)\/stop)?$/.exec(pathname);
+  if (jobMatch) {
+    const session = decodeURIComponent(jobMatch[1]);
+    if (!jobMatch[2] && req.method === "GET") return done({ jobs: jobsFor(state).list(session) });
+    if (jobMatch[2] && req.method === "POST") return done(jobsFor(state).stop(session, decodeURIComponent(jobMatch[2])));
+    return false;
+  }
+  const draftMatch = /^\/v1\/sessions\/([^/]+)\/draft-skill$/.exec(pathname);
+  if (draftMatch && req.method === "POST") {
+    const body = await readBody(req);
+    await startTurn(state, decodeURIComponent(draftMatch[1]), { text: DRAFT_REQUEST, model: body.model, draft: true });
+    return done();
+  }
+  if (!pathname.startsWith("/v1/learn")) return false;
+  const body = req.method === "POST" ? await readBody(req) : {};
+  const root = String(req.method === "POST" ? (body.root ?? "") : (url.searchParams.get("root") ?? ""));
+  const id = typeof body.id === "string" ? body.id : undefined;
+  if (pathname !== "/v1/learn/draft") requireProjectDir(root);
+  const view = () => ({ ...notesView(root), drafts: readDrafts() });
+  switch (`${req.method} ${pathname}`) {
+    case "GET /v1/learn":
+      return done(view());
+    case "POST /v1/learn/decide":
+      decideNote(root, id ?? "", body.keep === true, typeof body.text === "string" ? body.text : undefined);
+      break;
+    case "POST /v1/learn/note":
+      writeNote(root, String(body.text ?? ""), id);
+      break;
+    case "POST /v1/learn/forget":
+      forgetNote(root, id ?? "");
+      break;
+    case "POST /v1/learn/draft":
+      decideDraft(id ?? "", body.keep === true);
+      state.broadcast(createEvent("learn.updated", {}, {}));
+      return done();
+    default:
+      return false;
+  }
+  state.broadcast(createEvent("learn.updated", { root }, {}));
+  return done(view());
 }
 
 async function handleTeamRoute(req: IncomingMessage, res: ServerResponse, pathname: string, team: Team, mcp: McpHub): Promise<boolean> {
@@ -786,7 +887,7 @@ export function createHandler(state: EngineState) {
             projectId: project?.id,
             projectRoot,
             text: "",
-            history: historyFor(state.db, sessionId),
+            history: sessionHistory(state.db, sessionId),
             model,
             mode: settings.mode,
             maxTurns: 1,
@@ -799,6 +900,7 @@ export function createHandler(state: EngineState) {
         },
       };
       if (await handleHarnessRoute(harnessCtx, req, res, url)) return;
+      if (await handleLearnRoute(state, req, res, url)) return;
 
       const sessionMatch = /^\/v1\/sessions\/([^/]+)(?:\/(messages|abort|transcript|trace))?$/.exec(pathname);
       if (sessionMatch) {

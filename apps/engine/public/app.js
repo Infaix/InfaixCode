@@ -25,6 +25,9 @@ const MISSION_LABELS = {
 };
 const SKILL_SOURCES = { official: "built in", "third-party": "third party", ecc: "ecc", user: "user", project: "project" };
 const SKILL_PAGE = 50;
+/** The model name that stands for "use my order" (the same as AUTO in the engine). */
+const AUTO = "auto";
+const ORDER_MAX = 12;
 const SEND_TIMEOUT_MS = 20000;
 const SKELETON_DELAY_MS = 150;
 const PREFETCH_DELAY_MS = 80;
@@ -53,6 +56,10 @@ const state = {
   current: null,
   settings: null,
   models: [],
+  order: [],
+  orderTrying: "",
+  orderSaid: null,
+  restingText: "",
   providers: [],
   approvals: [],
   approvalShownAt: 0,
@@ -211,6 +218,10 @@ function showTab(name) {
   document.querySelectorAll(".tab-body").forEach((panel) => panel.classList.toggle("hidden", panel.dataset.panel !== name));
   if (name === "missions") void refreshMissions();
   if (name === "skills") void refreshSkills();
+  if (name === "models") {
+    state.orderSaid = null; // a fresh look at the order does not show a note from an old try
+    void refreshOrder();
+  }
 }
 
 function showRail(name) {
@@ -296,7 +307,12 @@ async function req(path, options = {}) {
     showTokenGate("Token rejected. Paste the current token.");
     throw new Error("unauthorized");
   }
-  if (!response.ok) throw new Error(data?.error?.message || `request failed (${response.status})`);
+  if (!response.ok) {
+    const failure = new Error(data?.error?.message || `request failed (${response.status})`);
+    failure.status = response.status;
+    failure.details = data?.error?.details;
+    throw failure;
+  }
   return data;
 }
 
@@ -436,16 +452,221 @@ function renderSessionList() {
 
 async function refreshSettings() {
   state.settings = await req("/v1/settings");
+  state.order = (await req("/v1/models/order")).order || [];
+  armOrderTimer();
+  renderModelSelect();
+  renderOrder();
+  renderModelCards();
+  $("#modeSelect").value = state.settings.mode;
+}
+
+function orderRoutes() {
+  return state.order.map((row) => row.model);
+}
+
+let orderTimer = 0;
+
+/** Ask the engine again when the first timed rest ends, so "resting until HH:MM" does not outstay its time. */
+function armOrderTimer() {
+  clearTimeout(orderTimer);
+  const due = state.order.map((row) => Date.parse(row.until || "")).filter((at) => Number.isFinite(at) && at > Date.now());
+  if (due.length > 0) orderTimer = setTimeout(() => void refreshOrder(), Math.min(...due) - Date.now() + 1000);
+}
+
+/** Why a model in the order cannot be asked right now, in a few words. Empty when it can. */
+function restingText(row) {
+  if (!row || !row.why) return "";
+  const until = row.time ? ` until ${row.time}` : "";
+  switch (row.why) {
+    case "busy":
+    case "used_up":
+      return `resting${until}`;
+    case "down":
+      return `not reachable, waiting${until}`;
+    case "key_refused":
+      return "key refused";
+    case "gone":
+      return "no longer offered";
+    default:
+      return "check its key and plan";
+  }
+}
+
+/** The top bar list: Automatic first, then its order (with who is resting), then the other models. */
+function renderModelSelect() {
   const modelSelect = $("#modelSelect");
-  const routes = new Set([state.settings.model, ...state.models.map((model) => model.route)]);
+  const ordered = orderRoutes();
+  const current = state.settings?.model || "";
+  const others = [...new Set([current, ...state.models.map((model) => model.route)])]
+    .filter((route) => route && route !== AUTO && !ordered.includes(route))
+    .sort();
+  const restingByRoute = new Map(state.order.filter((row) => row.why).map((row) => [row.model, restingText(row)]));
+  const restingCount = restingByRoute.size;
   modelSelect.replaceChildren();
-  for (const route of [...routes].filter(Boolean).sort()) {
-    const option = el("option", null, route);
+  for (const route of [AUTO, ...ordered, ...others]) {
+    let label = route;
+    if (route === AUTO) {
+      if (ordered.length === 0) label = "Automatic (set up your order first)";
+      else if (restingCount > 0) label = `Automatic (your order, ${restingCount} resting)`;
+      else label = "Automatic (your order, carries on at a limit)";
+    } else if (restingByRoute.has(route)) {
+      label = `${route} — ${restingByRoute.get(route)}`;
+    }
+    const option = el("option", null, label);
     option.value = route;
+    // An empty order has nothing to ask, so Automatic cannot be chosen. The engine refuses a run with the same words.
+    if (route === AUTO && ordered.length === 0 && current !== AUTO) option.disabled = true;
     modelSelect.append(option);
   }
-  modelSelect.value = state.settings.model;
-  $("#modeSelect").value = state.settings.mode;
+  modelSelect.value = current;
+}
+
+/** The order editor in Settings, Models: each model, who is resting, and the buttons to move, remove or wake. */
+function renderOrder() {
+  const list = $("#orderList");
+  const active = document.activeElement;
+  const focusedItem = active && active.dataset?.action && list.contains?.(active) ? active.closest?.(".order-item") : null;
+  const focused = focusedItem ? { route: focusedItem.dataset.route || "", action: active.dataset.action, at: [...list.children].indexOf(focusedItem) } : null;
+  list.replaceChildren();
+  const rows = state.order;
+  const last = rows.length - 1;
+  const buttons = new Map();
+  if (rows.length === 0) {
+    list.append(el("p", "empty-state muted", "Nothing in it yet. Pick the model you like best first: choose Add to order on a model below."));
+  }
+  rows.forEach((row, at) => {
+    const item = el("div", "order-item");
+    item.dataset.route = row.model;
+    const head = el("div", "order-item-head");
+    head.append(el("span", "order-number muted", `${at + 1}.`), el("span", "order-route", row.model));
+    item.append(head);
+    const resting = restingText(row);
+    if (resting) item.append(el("span", "order-resting", resting));
+    const actions = el("div", "order-actions");
+    const move = (by) => {
+      const routes = orderRoutes();
+      const to = Math.min(Math.max(at + by, 0), last);
+      routes.splice(at, 1);
+      routes.splice(to, 0, row.model);
+      void saveOrder(routes).catch((err) => toast(err.message, true));
+    };
+    const up = el("button", "small ghost", "Up");
+    up.type = "button";
+    up.disabled = at === 0;
+    up.dataset.action = "up";
+    up.setAttribute("aria-label", `Move ${row.model} up`);
+    up.onclick = () => move(-1);
+    const down = el("button", "small ghost", "Down");
+    down.type = "button";
+    down.disabled = at === last;
+    down.dataset.action = "down";
+    down.setAttribute("aria-label", `Move ${row.model} down`);
+    down.onclick = () => move(1);
+    const remove = el("button", "small ghost", "Remove");
+    remove.type = "button";
+    remove.dataset.action = "remove";
+    remove.setAttribute("aria-label", `Remove ${row.model} from your order`);
+    remove.onclick = () => void saveOrder(orderRoutes().filter((route) => route !== row.model)).catch((err) => toast(err.message, true));
+    actions.append(up, down, remove);
+    item.append(actions);
+    buttons.set(row.model, { up, down, remove });
+    list.append(item);
+  });
+  // The buttons are redrawn after each move, so keyboard focus goes back to the same row's button.
+  if (focused) {
+    const fallback = rows[Math.min(Math.max(focused.at, 0), last)];
+    const set = buttons.get(focused.route) || (fallback ? buttons.get(fallback.model) : undefined);
+    const other = focused.action === "up" ? "down" : "up";
+    [set?.[focused.action], set?.[other], set?.remove].find((button) => button && !button.disabled)?.focus?.();
+  }
+  const anyResting = rows.some((row) => row.why);
+  $("#wakeOrder").classList.toggle("hidden", !anyResting);
+  const hint = $("#orderHint");
+  if (state.orderTrying) {
+    hint.className = "order-hint muted";
+    hint.textContent = `Asking ${state.orderTrying} to use a tool. This can take a minute.`;
+  } else if (state.orderSaid) {
+    hint.className = `order-hint ${state.orderSaid.ok ? "ok" : "bad"}`;
+    hint.textContent = state.orderSaid.text;
+  } else if (rows.length === 0) {
+    hint.className = "order-hint muted";
+    hint.textContent = "Automatic needs at least one model in its order.";
+  } else {
+    hint.className = "order-hint muted";
+    hint.textContent = "";
+  }
+}
+
+async function refreshOrder() {
+  try {
+    state.order = (await req("/v1/models/order")).order || [];
+  } catch {
+    return; // keep the list we have; the next event or the Models tab asks again
+  }
+  armOrderTimer();
+  renderOrder();
+  if (state.settings) renderModelSelect();
+  renderModelCards();
+}
+
+async function saveOrder(routes) {
+  const body = await req("/v1/models/order", { method: "PUT", body: JSON.stringify({ order: routes }) });
+  state.order = body.order || [];
+  armOrderTimer();
+  state.orderSaid = null;
+  renderOrder();
+  if (state.settings) renderModelSelect();
+  renderModelCards();
+}
+
+/** Automatic can be chosen only when the order has at least one model. */
+async function selectModel(route) {
+  if (route === AUTO && orderRoutes().length === 0) {
+    toast("Set up your order first, in Settings, Models.", true);
+    renderModelSelect();
+    return;
+  }
+  try {
+    await req("/v1/settings", { method: "PUT", body: JSON.stringify({ model: route }) });
+    state.settings.model = route;
+    toast(route === AUTO ? "model: Automatic" : `model: ${route}`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+  renderModelSelect();
+}
+
+/** A model joins the order only after it answered and used a tool: the lists do not say which can. */
+async function addToOrder(route) {
+  if (state.orderTrying || orderRoutes().includes(route)) return;
+  if (orderRoutes().length >= ORDER_MAX) {
+    toast(`Your order is full (${ORDER_MAX} models). Remove one first.`, true);
+    return;
+  }
+  state.orderTrying = route;
+  state.orderSaid = null;
+  renderOrder();
+  renderModelCards();
+  let said;
+  try {
+    const tried = await req("/v1/models/order/try", { method: "POST", body: JSON.stringify({ model: route }) });
+    const detail = String(tried.detail || "").trim().replace(/\.$/, "");
+    if (tried.ok) {
+      const body = await req("/v1/models/order", { method: "PUT", body: JSON.stringify({ order: [...orderRoutes(), route] }) });
+      state.order = body.order || [];
+      armOrderTimer();
+      said = { ok: true, text: `${detail}. It is in your order now.` };
+    } else {
+      said = { ok: false, text: `Not added. ${detail}.` };
+    }
+  } catch (err) {
+    said = { ok: false, text: `Not added. ${err.message}.` };
+  }
+  state.orderTrying = "";
+  state.orderSaid = said;
+  renderOrder();
+  if (state.settings) renderModelSelect();
+  renderModelCards();
 }
 
 async function refreshModels() {
@@ -549,6 +770,11 @@ function renderModelCards() {
     if (model.free) badges.append(el("span", "badge free", "free"));
     if (model.classification === "local") badges.append(el("span", "badge local", "local"));
     if (model.classification === "unclassified") badges.append(el("span", "badge warn", "unclassified"));
+    const step = state.order.find((row) => row.model === model.route);
+    if (step) {
+      const resting = restingText(step);
+      badges.append(el("span", resting ? "badge warn" : "badge", resting || "in your order"));
+    }
     head.append(badges);
     card.append(head);
     card.append(
@@ -558,6 +784,21 @@ function renderModelCards() {
         `in ${model.priceIn ?? "?"} / out ${model.priceOut ?? "?"} per token · verified ${model.verifiedAt ? new Date(model.verifiedAt).toLocaleString() : "never"}`,
       ),
     );
+    const actions = el("div", "actions");
+    const inOrder = Boolean(step);
+    const trying = state.orderTrying === model.route;
+    const add = el("button", "small", trying ? "Trying it…" : inOrder ? "In your order" : "Add to order");
+    add.type = "button";
+    add.dataset.action = "add";
+    add.disabled = inOrder || Boolean(state.orderTrying) || orderRoutes().length >= ORDER_MAX;
+    add.setAttribute(
+      "aria-label",
+      trying ? `Testing ${model.route} with a tool call` : inOrder ? `${model.route} is in your order` : `Test ${model.route} with a tool call and add it to your order`,
+    );
+    if (!inOrder && !trying && orderRoutes().length >= ORDER_MAX) add.title = `Your order is full (${ORDER_MAX} models). Remove one first.`;
+    add.onclick = () => void addToOrder(model.route);
+    actions.append(add);
+    card.append(actions);
     list.append(card);
   }
   $("#modelHint").textContent = `${state.models.length} route(s)`;
@@ -2171,16 +2412,17 @@ function closeOverlays() {
   $("#rewindPanel").classList.add("hidden");
 }
 
-function showComposerError(message) {
-  const node = $("#composerError");
-  node.textContent = `Message not sent. ${message}`;
-  node.classList.remove("hidden");
+function showComposerError(message, retry = false) {
+  $("#composerErrorText").textContent = `Message not sent. ${message}`;
+  $("#retryOrder").classList.toggle("hidden", !retry);
+  $("#composerError").classList.remove("hidden");
 }
 
 function clearComposerError() {
-  const node = $("#composerError");
-  node.textContent = "";
-  node.classList.add("hidden");
+  state.restingText = "";
+  $("#composerErrorText").textContent = "";
+  $("#retryOrder").classList.add("hidden");
+  $("#composerError").classList.add("hidden");
 }
 
 // Prefetch: a transcript fetched on hover or focus waits in memory until the row is opened.
@@ -2335,7 +2577,10 @@ async function send(text) {
     // The text goes back in the box so it can be sent again.
     if (!input.value) input.value = text;
     if (!err.network) state.sendAttempt = null;
-    showComposerError(err.message);
+    state.restingText = err.details?.resting ? text : "";
+    showComposerError(err.message, Boolean(err.details?.resting));
+    // Every model may be resting: show who and until when in Settings, Models and the model list.
+    void refreshOrder();
     syncRunControls();
   } finally {
     clearTimeout(timer);
@@ -2358,7 +2603,8 @@ function removePending(item) {
 function handleEvent(event) {
   const payload = event.payload || {};
   const sid = event.sessionId;
-  const forCurrent = !sid || !state.current || sid === state.current.id;
+  // Chat lines belong to the open session only: no session open means no lines, and other sessions stay out.
+  const forCurrent = Boolean(state.current) && sid === state.current.id;
 
   if (event.type === "session.created") {
     void refreshSessions();
@@ -2416,8 +2662,12 @@ function handleEvent(event) {
     void refreshSessions();
     void refreshUsage().catch(() => undefined);
     void refreshChanges().catch(() => undefined);
+    void refreshOrder();
     return;
   }
+
+  // Resting models are shared by every chat: a switch refreshes the order even in a chat that is not open.
+  if (event.type === "model.switched") void refreshOrder();
 
   if (!forCurrent) return;
 
@@ -2467,6 +2717,7 @@ function handleEvent(event) {
     return;
   }
   if (event.type === "model.switched") {
+    // Only the open session reaches here (forCurrent); a switch in another chat stays out of this one.
     appendMessage("assistant", String(payload.text || ""));
     return;
   }
@@ -2656,7 +2907,7 @@ function subscribe() {
 
 /** Like EventSource, which cannot send a header: the token stays out of the address. */
 async function followEvents(signal) {
-  // From here on: the lists and the open chat are loaded on their own.
+  // "now" on the first connect: init() subscribes before its first loads, so startup events are not missed.
   let last = "now";
   while (!signal.aborted) {
     try {
@@ -2695,6 +2946,8 @@ async function followEvents(signal) {
 
 async function init() {
   $("#tokenGate").classList.add("hidden");
+  // Follow events before the first loads, so events that arrive during startup are not lost.
+  subscribe();
   setEmptyState($("#sessionList"), "Loading sessions.");
   setEmptyState($("#modelsList"), "Loading models.");
   setEmptyState($("#approvalsList"), "Loading approvals.");
@@ -2707,13 +2960,14 @@ async function init() {
     await refreshApprovals();
     await refreshUsage();
   } catch (err) {
+    // A failed start is not a live page: stop the stream until the page is loaded again.
+    state.source?.abort();
     if (err.message !== "unauthorized") {
       toast(err.message, true);
       setEmptyState($("#sessionList"), err.message);
     }
     return;
   }
-  subscribe();
   const savedRoot = sessionStorage.getItem("infaix_project") || "";
   if (savedRoot) setProjectRoot(savedRoot);
   if (state.sessions.length > 0) await openSession(state.sessions[0].id);
@@ -2905,15 +3159,7 @@ function wire() {
     void decideApproval($("#approvalCard").dataset.id, key === "y");
   });
 
-  $("#modelSelect").addEventListener("change", async (event) => {
-    try {
-      await req("/v1/settings", { method: "PUT", body: JSON.stringify({ model: event.target.value }) });
-      state.settings.model = event.target.value;
-      toast(`model: ${event.target.value}`);
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
+  $("#modelSelect").addEventListener("change", (event) => void selectModel(event.target.value));
 
   $("#modeSelect").addEventListener("change", async (event) => {
     try {
@@ -2966,6 +3212,31 @@ function wire() {
   });
 
   $("#abortBtn").onclick = () => void stopRun();
+
+  $("#retryOrder").onclick = async () => {
+    const text = state.restingText;
+    try {
+      await req("/v1/models/order/wake", { method: "POST", body: JSON.stringify({}) });
+      clearComposerError();
+      await refreshOrder();
+      // The words that could not go out are still in the box: send them again on Automatic.
+      if (text && $("#input").value === text) void send(text);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+
+  $("#wakeOrder").onclick = async () => {
+    try {
+      await req("/v1/models/order/wake", { method: "POST", body: JSON.stringify({}) });
+      await refreshOrder();
+      state.orderSaid = { ok: true, text: "Every model in your order can be asked again." };
+      renderOrder();
+      toast("Every model in your order can be asked again.");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
 
   $("#syncModels").onclick = async () => {
     $("#modelHint").textContent = "syncing…";

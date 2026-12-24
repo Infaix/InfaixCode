@@ -16,7 +16,7 @@ import {
   lastSessionForProject,
   listCheckpoints,
   listSessionChanges,
-  listEvents,
+  lastEventId,
   listSessionsForProject,
   loadTodos,
   rewind,
@@ -463,8 +463,7 @@ export async function handleHarnessRoute(
     const body = await ctx.readBody(req);
     let fromEventId = typeof body.fromEventId === "string" ? body.fromEventId : "";
     if (!fromEventId) {
-      const events = listEvents(db, { sessionId, limit: 100_000 });
-      fromEventId = events.at(-1)?.id ?? "";
+      fromEventId = lastEventId(db, sessionId) ?? "";
     }
     if (!fromEventId) throw new ApiError(ErrorCodes.BAD_REQUEST, "session has no events to fork from");
     let fork;

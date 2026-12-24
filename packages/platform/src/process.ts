@@ -71,7 +71,7 @@ export function killTree(child: ChildProcess | undefined): void {
   if (!child || child.pid === undefined || child.killed) return;
   if (isWindows()) {
     try {
-      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => child.kill());
     } catch {
       child.kill();
     }

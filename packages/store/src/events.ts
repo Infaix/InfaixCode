@@ -1,7 +1,7 @@
 import type { InfaixEvent } from "#contracts";
 import type { Db } from "./db.ts";
 
-interface EventRow {
+export interface EventRow {
   id: string;
   type: string;
   ts: string;
@@ -12,7 +12,7 @@ interface EventRow {
   payload_json: string;
 }
 
-function rowToEvent(row: EventRow): InfaixEvent {
+export function rowToEvent(row: EventRow): InfaixEvent {
   return {
     id: row.id,
     type: row.type,
@@ -64,6 +64,11 @@ export function listEvents(db: Db, opts: ListEventsOptions = {}): InfaixEvent[] 
   const sql = `SELECT * FROM events${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY id ASC LIMIT ?`;
   params.push(limit);
   return (db.prepare(sql).all(...params) as unknown as EventRow[]).map(rowToEvent);
+}
+
+/** The newest event of a chat, however long it is: listEvents starts at the oldest. */
+export function lastEventId(db: Db, sessionId: string): string | undefined {
+  return (db.prepare("SELECT max(id) AS id FROM events WHERE session_id = ?").get(sessionId) as { id: string | null } | undefined)?.id ?? undefined;
 }
 
 export function getEvent(db: Db, id: string): InfaixEvent | undefined {

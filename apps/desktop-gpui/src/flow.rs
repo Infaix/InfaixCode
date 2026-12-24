@@ -292,8 +292,9 @@ impl Shell {
     fn lines_from(&mut self, events: &[Value]) -> Vec<Line> {
         let shown = std::mem::take(&mut self.lines);
         let (live, approval, status) = (std::mem::take(&mut self.live), self.approval.take(), self.status.clone());
-        // Replay runs through the code for live events: the open chat's order and pending question stay as they are.
+        // Replay runs through the code for live events: the open chat's order, question and scroll stay as they are.
         let (question, in_use, stuck) = (self.question.take(), self.order.in_use, self.order.stuck.take());
+        let replaying = std::mem::replace(&mut self.replaying, true);
         for event in events {
             let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
             if kind != "todo.updated" && !kind.starts_with("approval.") {
@@ -301,6 +302,7 @@ impl Shell {
             }
         }
         self.parse_replies();
+        self.replaying = replaying;
         self.live = live;
         self.approval = approval;
         self.status = status;

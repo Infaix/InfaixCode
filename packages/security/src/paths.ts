@@ -23,6 +23,12 @@ function realpathLoose(target: string): string {
 export function resolveWithin(root: string, candidate: string): string {
   const realRoot = fs.realpathSync(root);
   const absolute = path.isAbsolute(candidate) ? candidate : path.resolve(realRoot, candidate);
+  // Another drive or computer can never be inside. Looking there first would already make Windows sign in to a
+  // server that a path such as \\host\share names.
+  const drive = (file: string) => path.parse(path.resolve(file)).root.toLowerCase();
+  if (drive(absolute) !== drive(realRoot) && drive(absolute) !== drive(root)) {
+    throw new ApiError(ErrorCodes.BAD_REQUEST, `path escapes workspace: ${candidate}`);
+  }
   const realTarget = realpathLoose(absolute);
   const relative = path.relative(realRoot, realTarget);
   const inside = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));

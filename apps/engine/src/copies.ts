@@ -56,6 +56,12 @@ export function hasCopy(session: string): boolean {
   return load().some((row) => row.session === session);
 }
 
+/** The folder a copy was made from, when this is one. What is remembered about a project belongs to the original. */
+export function originalOf(root: string): string | undefined {
+  const row = load().find((copy) => path.relative(copy.project, root) === "");
+  return row && path.join(row.top, path.relative(row.dir, row.project));
+}
+
 async function run(cwd: string, ...args: string[]): Promise<string> {
   const ran = await start("git", cwd, [...ALWAYS, ...args], { ms: WRITE_MS, reading: false });
   if (ran.code !== 0) throw failure(ran);

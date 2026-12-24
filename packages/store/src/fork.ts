@@ -38,7 +38,14 @@ export function forkSession(db: Db, sessionId: string, fromEventId: string, titl
     );
 
     // Copy all events up to and including fromEventId
-    const sourceEvents = listEvents(db, { sessionId, limit: 10000 });
+    const sourceEvents: InfaixEvent[] = [];
+    // One read gives at most 5,000, and a long chat has more.
+    for (let since: string | undefined; ; ) {
+      const page = listEvents(db, { sessionId, since, limit: 5000 });
+      sourceEvents.push(...page);
+      since = page.at(-1)?.id;
+      if (page.length < 5000 || since! >= fromEventId) break;
+    }
     for (const event of sourceEvents) {
       if (event.id > fromEventId) break;
       const newEventId = ulid();
@@ -128,28 +135,4 @@ export function listSessionsForProject(db: Db, projectId: string, limit = 20): S
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   }));
-}
-
-export function historyFromEvents(events: InfaixEvent[]): Array<{ role: "user" | "assistant"; content: string }> {
-  const history: Array<{ role: "user" | "assistant"; content: string }> = [];
-  for (const event of events) {
-    const payload = event.payload as Record<string, unknown>;
-    if (event.type === "message.user") {
-      const text = String(payload.text ?? "");
-      if (text) history.push({ role: "user", content: text });
-    } else if (event.type === "message.assistant.final") {
-      const content = String(payload.content ?? "");
-      if (content) history.push({ role: "assistant", content });
-    } else if (event.type === "context.compacted" && typeof payload.summary === "string" && payload.summary) {
-      // A compaction replaces earlier history with its summary plus the turns it kept verbatim.
-      history.length = 0;
-      history.push({ role: "user", content: `[Conversation summary]\n${payload.summary}` });
-      for (const m of Array.isArray(payload.kept) ? (payload.kept as Array<{ role?: unknown; content?: unknown }>) : []) {
-        if ((m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content) {
-          history.push({ role: m.role, content: m.content });
-        }
-      }
-    }
-  }
-  return history;
 }

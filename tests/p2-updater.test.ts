@@ -36,6 +36,41 @@ const good: Build = async (repo, manifest) => {
   return { code: 0, out: "" };
 };
 const quiet = () => {};
+const ended = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
+
+/** The engine's discovery record, when it belongs to this child. */
+function discovered(child: ChildProcess, file: string): { port: number; token: string } | undefined {
+  try {
+    const engine = JSON.parse(fs.readFileSync(file, "utf8"));
+    return engine.pid === child.pid ? engine : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Kills a process tree and waits for it to end. A child that will not die is at least cut loose from this process. */
+async function endEngine(child: ChildProcess): Promise<void> {
+  if (ended(child)) return;
+  killTree(child);
+  if (await waitFor(() => ended(child), 5000, 50)) return;
+  child.kill("SIGKILL");
+  if (await waitFor(() => ended(child), 1000, 50)) return;
+  child.unref();
+}
+
+/**
+ * Waits for an engine this test started to write its discovery file. A start that fails or a process that ends
+ * early is killed (with its tree) before this throws, so a failed start can never keep the test runner open.
+ */
+async function waitForEngine(child: ChildProcess, home: string, timeoutMs = 60_000): Promise<{ port: number; token: string }> {
+  const file = path.join(home, "run", "engine.json");
+  let engine: { port: number; token: string } | undefined;
+  const up = await waitFor(() => ended(child) || (engine = discovered(child, file)) !== undefined, timeoutMs, 100);
+  if (up && !ended(child) && engine) return engine;
+  const why = ended(child) ? `the engine ended before it was ready (code ${child.exitCode ?? child.signalCode})` : `the engine did not start within ${timeoutMs} ms`;
+  await endEngine(child);
+  throw new Error(why);
+}
 
 describe("updater", () => {
   const before = process.env.INFAIX_HOME;
@@ -260,27 +295,60 @@ describe("updater", () => {
   it("stops a running engine and gate, and the data is still there after the next start", async () => {
     const home = process.env.INFAIX_HOME!;
     const port = String(46600 + Math.floor(Math.random() * 1500));
+    const children: ChildProcess[] = [];
     const start = async (): Promise<{ child: ChildProcess; api: (method: string, url: string, body?: unknown) => Promise<any> }> => {
       const child = spawnNode(fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url)), { env: { ...process.env, INFAIX_GATE_PORT: port }, stdio: "ignore" });
-      const file = path.join(home, "run", "engine.json");
-      assert.ok(await waitFor(() => fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).pid === child.pid, 30_000, 100));
-      const engine = JSON.parse(fs.readFileSync(file, "utf8"));
+      children.push(child);
+      const engine = await waitForEngine(child, home);
       return { child, api: async (method, url, body) => (await fetch(`http://127.0.0.1:${engine.port}${url}`, { method, headers: { authorization: `Bearer ${engine.token}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined })).json() };
     };
-    const first = await start();
-    let second: Awaited<ReturnType<typeof start>> | undefined;
     try {
+      const first = await start();
       const session = await first.api("POST", "/v1/sessions", { projectRoot: mine, title: "keep me" });
       const saved = await finish("update", quiet);
-      assert.ok(await waitFor(() => first.child.exitCode !== null, 5000, 50), "the engine is still running");
+      assert.ok(await waitFor(() => ended(first.child), 5000, 50), "the engine is still running");
       await assert.rejects(fetch(`http://127.0.0.1:${port}/health`), "the gate is still running");
       assert.ok(fs.existsSync(path.join(saved, "infaix.db")));
-      second = await start();
+      const second = await start();
       assert.equal((await second.api("GET", `/v1/sessions/${session.id}`)).title, "keep me");
     } finally {
-      killTree(first.child);
+      // Stop the recorded engine the normal way, then kill every engine this test started, including one whose
+      // start failed. A child left alive keeps this test process open and hangs the runner.
       await finish("test", quiet).catch(() => {});
-      killTree(second?.child);
+      for (const child of children) await endEngine(child);
+    }
+  });
+
+  it("kills an engine whose start fails instead of leaving it running", async () => {
+    const home = process.env.INFAIX_HOME!;
+    const dead = path.join(dir, "dead-engine.mjs");
+    fs.writeFileSync(dead, "process.exit(3);\n");
+    await assert.rejects(waitForEngine(spawnNode(dead, { stdio: "ignore" }), home), /ended before it was ready \(code 3\)/);
+    const idle = spawnNode(fileURLToPath(new URL("./fixtures/idle.mjs", import.meta.url)), { stdio: "ignore" });
+    try {
+      await assert.rejects(waitForEngine(idle, home, 300), /did not start within 300 ms/);
+      assert.ok(ended(idle), "the engine was left running");
+    } finally {
+      if (!ended(idle)) killTree(idle);
+    }
+  });
+
+  it("gives up at once on a real engine that cannot start, and leaves nothing behind", async () => {
+    const home = path.join(dir, "blocked-home");
+    const taken = http.createServer((_, res) => res.writeHead(404).end("{}"));
+    await new Promise<void>((resolve) => taken.listen(0, "127.0.0.1", resolve));
+    const child = spawnNode(fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url)), {
+      env: { ...process.env, INFAIX_HOME: home, INFAIX_GATE_PORT: String((taken.address() as { port: number }).port) },
+      stdio: "ignore",
+    });
+    try {
+      await assert.rejects(waitForEngine(child, home), /ended before it was ready \(code 1\)/);
+      assert.ok(ended(child), "the engine was left running");
+      assert.deepEqual([fs.existsSync(path.join(home, "run", "engine.json")), fs.existsSync(path.join(home, "run", "gate.json"))], [false, false]);
+    } finally {
+      await endEngine(child);
+      taken.closeAllConnections();
+      taken.close();
     }
   });
 });

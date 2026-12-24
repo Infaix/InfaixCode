@@ -19,17 +19,19 @@ pub(crate) struct Stuck {
     pub say: String,
     /// `AUTO`: the wake is on its way; the words go out when it succeeds.
     pub waking: bool,
+    /// The note under it was written here for a send the engine refused, not by the engine: it goes with the resend.
+    pub unsent: bool,
 }
 
 impl Stuck {
     /// A turn a model could not answer. With `AUTO`, every model is asked again before the agent goes on.
     pub(crate) fn after(line: u64, route: String) -> Self {
-        Stuck { line, route, say: CONTINUE.into(), waking: false }
+        Stuck { line, route, say: CONTINUE.into(), waking: false, unsent: false }
     }
 
     /// A message the engine did not take because every model was resting. "Try again now" sends it again.
     pub(crate) fn unsent(line: u64, say: String) -> Self {
-        Stuck { line, route: AUTO.into(), say, waking: false }
+        Stuck { line, route: AUTO.into(), say, waking: false, unsent: true }
     }
 }
 
@@ -162,11 +164,7 @@ impl Shell {
                     self.select_model(at);
                 }
                 self.take_from_box(&stuck.say, cx);
-                if !self.send_text(stuck.say.clone(), cx) {
-                    // Nothing was sent: the button stays, and the words with it.
-                    self.put_words(&stuck.say, cx);
-                    self.order.stuck = Some(stuck);
-                }
+                self.retry(stuck, cx);
             }
             ("order-woken", Err(err)) => {
                 // Nothing was sent: the button stays for another try.
@@ -195,10 +193,20 @@ impl Shell {
         };
         let Some(stuck) = self.order.stuck.take_if(|stuck| stuck.route == route) else { return };
         self.select_model(at);
+        self.retry(stuck, cx);
+    }
+
+    /// Sends the words a stuck button kept. When the engine cannot take them now, the button stays and the words
+    /// wait in the message box if it is empty.
+    fn retry(&mut self, stuck: Stuck, cx: &mut Context<Self>) {
         if !self.send_text(stuck.say.clone(), cx) {
-            // Nothing was sent: the button stays, and the words with it.
             self.put_words(&stuck.say, cx);
             self.order.stuck = Some(stuck);
+            return;
+        }
+        // The note written here after a refused send is replaced by the message itself.
+        if stuck.unsent {
+            self.lines.retain(|line| line.id != stuck.line);
         }
     }
 

@@ -11,7 +11,7 @@ InfaixCode is Cedric's own coding agent harness: a full replacement for a Claude
 | Source | What InfaixCode takes | How |
 |---|---|---|
 | **DeepSeek Harness** (ADR-003) | Event-sourced session log, live vs durable events, pre/post hook waterfalls, scoped reversible registrations, versioned persistence, credential references | Re-implemented as InfaixCode code (engine, store, hooks HF-07) |
-| **Hermes Agent** (ADR-004) | Frozen-snapshot memory, write-time scanning, FTS5 session search, curator, skills guard and quarantine | Re-implemented (Brain, skills) |
+| **Hermes Agent** (ADR-004) | Frozen-snapshot memory, write-time scanning, FTS5 session search, curator, skills guard and quarantine | Partly re-implemented: undo points, context compression, search in past sessions, notes per project that the user approves, skills the agent suggests. Not built: the Brain (FTS5 index, frozen snapshot), curator, skills guard and quarantine |
 | **Qwen Code** (ADR-004) | Subagent definition format (Markdown + frontmatter), fork-context idea | Import format for profiles and subagents (HF-08) |
 | **OpenCode** | Product reference only: client/server split, TUI-first UX, multi-provider (ADR-001 rejected embedding it) | Patterns only |
 | **Claude Code** (public behaviour only) | Feature checklist for the user experience in §3. **No code, prompts or assets copied**; Claude Code is proprietary | Behaviour re-specified here |

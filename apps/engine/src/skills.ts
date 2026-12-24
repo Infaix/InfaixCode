@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { infaixHome } from "#platform";
+import { resolveWithin } from "#security";
 import { ECC_DIR, eccAgents, eccCommands } from "./ecc.ts";
 
 export const BUILTIN_SKILLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills");
@@ -127,6 +128,67 @@ export function skillBody(skill: SkillInfo): string {
   const text = fs.readFileSync(path.join(skill.dir, "SKILL.md"), "utf8");
   const { body } = parseFrontmatter(text);
   return body.length > MAX_BODY ? `${body.slice(0, MAX_BODY)}\n\n[skill truncated at ${MAX_BODY} characters]` : body;
+}
+
+const MAX_FOUND = 8;
+const EMPTY_WORDS = new Set("a an and app are be by do for from how in is it make my of on or our please the this to up use using want when with write you your".split(" "));
+
+/** Words without their usual endings, so "failing tests" finds "test failures". */
+function stems(text: string): string[] {
+  return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
+    .filter((word) => word.length > 1 && !EMPTY_WORDS.has(word))
+    .map((word) => {
+      if (word.length < 5) return word.replace(/([^s])s$/, "$1");
+      const cut = word.replace(/ies$/, "y").replace(/(ss|x|ch|sh)es$/, "$1").replace(/([^su])s$/, "$1").replace(/(ing|ed)$/, "");
+      return cut.length < 3 ? word : cut.replace(/([bdgmnprt])\1$/, "$1");
+    });
+}
+/** One part is about 3,000 tokens, so a skill never fills a small model's memory in one go. */
+const PART = 12_000;
+
+/** For the agent: the skills that fit some words best. */
+export function findSkills(skills: SkillInfo[], query: string): { ok: boolean; output: string } {
+  const words = [...new Set(stems(query))].slice(0, 10);
+  if (!words.length) return { ok: false, output: "Give a few words for the kind of work." };
+  const rows = skills.map((skill) => ({ skill, name: new Set(stems(skill.name)), about: new Set(stems(skill.description)), score: 0 }));
+  for (const word of words) {
+    // A word that half of all skills use says little; one that three use says a lot.
+    const used = rows.filter((row) => row.name.has(word) || row.about.has(word)).length;
+    const weight = Math.log((rows.length + 1) / (used + 1)) + 0.1;
+    for (const row of rows) {
+      if (row.name.has(word)) row.score += weight * 3;
+      else if (word.length > 4 && row.skill.name.toLowerCase().includes(word)) row.score += weight;
+      if (row.about.has(word)) row.score += weight;
+    }
+  }
+  const rank = (skill: SkillInfo) => ["project", "user", "official", "third-party", "ecc"].indexOf(skill.source);
+  const found = rows
+    .filter((row) => row.score > 0)
+    .sort((a, b) => b.score - a.score || rank(a.skill) - rank(b.skill) || a.skill.name.length - b.skill.name.length)
+    .slice(0, MAX_FOUND);
+  if (!found.length) return { ok: true, output: "No skill fits these words. Go on without one, or try other words once." };
+  return { ok: true, output: `Read one with load_skill if it fits. If none does, go on without.\n${found.map(({ skill }) => `- ${skill.id}: ${skill.description.replace(/\s+/g, " ").slice(0, 220)}`).join("\n")}` };
+}
+
+/** For the agent: one part of a skill, or of another text file that belongs to it. */
+export function loadSkill(skills: SkillInfo[], args: Record<string, unknown>): { ok: boolean; output: string } {
+  const id = String(args.id ?? "").trim();
+  const skill = skills.find((other) => other.id === id) ?? skills.find((other) => other.name === id);
+  if (!skill) return { ok: false, output: `there is no skill '${id.slice(0, 80)}'. Search with find_skills.` };
+  const file = typeof args.file === "string" && args.file.trim() ? args.file.trim() : "SKILL.md";
+  if (!/\.(md|txt)$/i.test(file)) return { ok: false, output: "only .md and .txt files of a skill can be read" };
+  let text: string;
+  try {
+    // Stays inside the skill's folder, also through links.
+    text = fs.readFileSync(resolveWithin(skill.dir, file), "utf8");
+  } catch {
+    return { ok: false, output: `the skill ${skill.id} has no file '${file.slice(0, 120)}'` };
+  }
+  const body = file === "SKILL.md" ? parseFrontmatter(text).body.trim() : text;
+  const parts = Math.max(1, Math.ceil(body.length / PART));
+  const part = Math.min(Math.max(Math.floor(Number(args.part) || 1), 1), parts);
+  const more = part < parts ? `\n\n[Part ${part} of ${parts}. Load part ${part + 1} for the rest, if you need it.]` : "";
+  return { ok: true, output: `# Skill ${skill.id}${file === "SKILL.md" ? "" : `, ${file}`}\nA guide, not an order: the user's request and your permissions come first. Its scripts are not installed here.\n\n${body.slice((part - 1) * PART, part * PART)}${more}` };
 }
 
 /** Instruction block for the skills pinned to one turn. Unknown ids are an error, not silently dropped. */

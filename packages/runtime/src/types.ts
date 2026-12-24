@@ -1,4 +1,4 @@
-import type { InfaixEvent } from "#contracts";
+import type { HistoryMessage, InfaixEvent } from "#contracts";
 import type { PermissionMode, ToolPolicy } from "#security";
 
 export interface ToolSpec {
@@ -54,6 +54,10 @@ export interface ToolContext {
   postToolUse?: (call: ToolCallRequest, result: ToolResult) => Promise<ToolHookOutcome>;
   /** Extra tools supplied by the host process (task, web_search with a backend). */
   extraTools?: ExtraTool[];
+  /** Hands a command over to run in the background, after the same permission check as any other command. */
+  startBackground?: (command: string) => Promise<ToolResult>;
+  /** Saves output that is too long to show, and returns the name to read it back by. */
+  saveOutput?: (text: string) => string | undefined;
   /** When set, only these tool names are offered and runnable (subagents, --allowed-tools). */
   allowedTools?: string[];
 }
@@ -81,7 +85,7 @@ export interface AgentRunOptions {
   policy: ToolPolicy;
   maxTurns: number;
   systemPrompt: string;
-  history: Array<{ role: string; content: string }>;
+  history: HistoryMessage[];
   text: string;
   signal: AbortSignal;
   emit: (event: InfaixEvent) => void;
@@ -91,6 +95,8 @@ export interface AgentRunOptions {
   postToolUse?: ToolContext["postToolUse"];
   extraTools?: ToolContext["extraTools"];
   allowedTools?: ToolContext["allowedTools"];
+  startBackground?: ToolContext["startBackground"];
+  saveOutput?: ToolContext["saveOutput"];
   /** Model context window in tokens (default 32k) and auto-compaction threshold (default 0.85), HF-04. */
   contextLimit?: number;
   /** Go on with these, in order, when the model cannot answer. */

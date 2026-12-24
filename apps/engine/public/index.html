@@ -171,6 +171,17 @@
           </div>
 
           <div id="panelModels" class="tab-body hidden" data-panel="models" role="tabpanel" aria-labelledby="toolModels">
+            <section class="order-section" aria-labelledby="orderTitle">
+              <div class="order-head">
+                <h3 id="orderTitle" class="order-title">Automatic: your order</h3>
+                <button id="wakeOrder" class="small ghost hidden" type="button" title="Asks every model in your order again, also those that said to wait">Try again now</button>
+              </div>
+              <p class="muted">Choose Automatic as the model. When one reaches its limit or cannot answer, the next one goes on with the same chat. That provider then gets the whole conversation. Pay-per-use models are never used this way.</p>
+              <div id="orderList" class="order-list">
+                <p class="empty-state muted">Loading your order.</p>
+              </div>
+              <p id="orderHint" class="order-hint muted" role="status"></p>
+            </section>
             <div class="row">
               <button id="syncModels" class="small" type="button">Sync models</button>
               <span id="modelHint" class="muted"></span>
@@ -322,7 +333,10 @@
           </div>
           <p class="approval-hint muted">With this card focused, press <kbd>y</kbd> to allow or <kbd>n</kbd> to deny.</p>
         </section>
-        <div id="composerError" class="composer-error hidden" role="alert"></div>
+        <div id="composerError" class="composer-error hidden" role="alert">
+          <div id="composerErrorText"></div>
+          <button id="retryOrder" class="small ghost hidden" type="button" title="Asks every model in your order again, also those that said to wait">Try again now</button>
+        </div>
         <form id="composer" class="composer">
           <label class="sr-only" for="input">Message</label>
           <textarea id="input" rows="3" placeholder="Ask about this folder. @ mentions a file. Enter to send, Shift+Enter for newline"></textarea>

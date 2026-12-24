@@ -34,6 +34,11 @@ export class HeadTailBuffer {
     if (this.tail.length > this.tailMax * 2) this.tail = this.tail.slice(-this.tailMax);
   }
 
+  /** Something had to be left out. */
+  get cut(): boolean {
+    return this.seen > this.headMax + this.tailMax;
+  }
+
   text(): string {
     const tail = this.tail.slice(-this.tailMax);
     const omitted = this.seen - this.head.length - tail.length;

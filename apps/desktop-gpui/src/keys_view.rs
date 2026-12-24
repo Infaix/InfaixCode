@@ -146,6 +146,7 @@ impl Shell {
             }
             ("order" | "order-tried" | "order-woken", answer) => self.order_answer(&what, answer, cx),
             (local, answer) if local == "local" || local.starts_with("local-") => self.local_answer(local, answer),
+            (learn, answer) if learn == "learn" || learn.starts_with("learn-") => self.learn_answer(learn, &kind, answer),
             ("settings", Ok(body)) => self.compact_at = body["compactAt"].as_f64().unwrap_or(self.compact_at),
             ("settings", Err(err)) => self.toast(format!("The setting was not saved: {err}"), Tone::Danger),
             ("compacted", Err(err)) => {

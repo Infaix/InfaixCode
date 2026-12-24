@@ -673,7 +673,10 @@ body.agent-collapsed .chat {
   color: var(--danger);
   font-size: 12px;
   overflow-wrap: anywhere;
+  /* The all-resting refusal lists one model per line. */
+  white-space: pre-wrap;
 }
+.composer-error button { margin-top: 6px; }
 
 .approval-card {
   margin: 0 16px 8px;
@@ -1264,6 +1267,41 @@ kbd {
 .cmdk-label { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .cmdk-detail { font-size: 12px; width: 100%; padding-left: 64px; }
 .cmdk-foot { font-size: 12px; margin: 2px 2px 0; }
+
+/* Automatic: the model order. A resting model shows why it cannot be asked now. */
+.order-section {
+  border: 1px solid var(--line);
+  border-radius: var(--panel-radius);
+  padding: 10px;
+  background: var(--bg-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+}
+.order-section p { margin: 0; }
+.order-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.order-title { margin: 0; font-size: 13px; font-weight: 600; }
+.order-list { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.order-item {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.order-item-head { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+.order-number { font-size: 11px; flex: none; }
+.order-route { font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; min-width: 0; }
+.order-resting { color: var(--danger); font-size: 11px; }
+.order-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+.order-actions button { padding: 2px 8px; min-height: 28px; font-size: 11px; }
+.order-hint:empty { display: none; }
+.order-hint.ok { color: var(--ok); }
+.order-hint.bad { color: var(--danger); }
 
 /* Model picker: providers on the left, the chosen provider's models on the right. */
 .model-picker {

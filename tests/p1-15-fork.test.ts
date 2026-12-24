@@ -3,16 +3,29 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { migrate } from "../packages/store/src/migrate.ts";
 import { createProject, createSession, getSession } from "../packages/store/src/sessions.ts";
-import { appendEvent, listEvents, getEvent } from "../packages/store/src/events.ts";
+import { appendEvent, lastEventId, listEvents, getEvent } from "../packages/store/src/events.ts";
 import {
   forkSession,
   lastSessionForProject,
   listSessionsForProject,
-  historyFromEvents,
 } from "../packages/store/src/fork.ts";
+import { historyFromEvents } from "../packages/store/src/history.ts";
 import { createEvent } from "#contracts";
 
 describe("fork", () => {
+  it("copies a chat of more than 5,000 events whole", () => {
+    const db = new DatabaseSync(":memory:");
+    migrate(db);
+    const session = createSession(db, { projectId: createProject(db, { name: "Long", rootPath: "/long" }).id });
+    db.exec("BEGIN");
+    for (let n = 0; n < 5_200; n += 1) appendEvent(db, createEvent("message.user", { text: String(n) }, { sessionId: session.id }));
+    db.exec("COMMIT");
+    const last = lastEventId(db, session.id)!;
+    assert.equal((getEvent(db, last)!.payload as { text: string }).text, "5199");
+    const fork = forkSession(db, session.id, last);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM events WHERE session_id = ? AND type = 'message.user'").get(fork.id)!.n, 5_200);
+  });
+
   it("forkSession copies events up to fork point", () => {
     const db = new DatabaseSync(":memory:");
     migrate(db);

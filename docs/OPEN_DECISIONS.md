@@ -222,3 +222,10 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Decision (Cedric, 2026-12-24):** a fifth kind, `plan`. The user turns it on per provider, for `opencode-go` and `nvidia` only, at the provider's own address. Such a request counts as $0, its tokens are still counted, and a model sync never turns it on. NVIDIA stays at 40 requests a minute (ADR-019). Pay-per-use models stay refused, and an automatic change of model never reaches one.
 - **Known limit:** OpenCode's own "Use balance" charges after the plan's limit, and the app cannot see it. The setting says to leave it off.
 - **Design:** `docs/superpowers/specs/2026-12-24-model-switching-design.md`. **Status:** decided.
+
+### OD-35 — Project notes and suggested skills before the Brain
+- **Issue:** Cedric (2026-12-24) asked for project memory he approves and for skills the agent suggests. The plan has the Brain in Phase 5 and the skills guard in Phase 6.
+- **What was built:** a short list of notes per project (3,000 characters at most) in `~/.infaix/memory`, sent with every message of that project, and skills saved to `~/.infaix/skills`. The agent can only propose; nothing is used before the user says yes. Keys and hidden characters are refused.
+- **Known limit:** without a sandbox (OD-21, OD-27), an agent that may run shell commands could write these files itself.
+- **Options:** (a) keep as the first step and let the Brain take the notes over; (b) replace it when Phase 5 starts.
+- **Recommendation:** (a). **Status:** open.

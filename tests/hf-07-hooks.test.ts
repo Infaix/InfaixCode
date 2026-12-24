@@ -441,6 +441,54 @@ process.exit(0);`,
       fs.rmSync(tmpdir, { recursive: true, force: true });
     }
   });
+
+  test("a hook that exits without reading a large payload still returns its exit code", async () => {
+    const tmpdir = fs.mkdtempSync(path.join(os.tmpdir(), "hook-test-"));
+    try {
+      // 70,000 characters is over the pipe buffer. "exit 2" and "exit 0" close stdin at once, so the write fails with EPIPE/EOF.
+      for (const [command, code] of [["exit 2", 2], ["exit 0", 0]] as const) {
+        const result = await runHooks(
+          "UserPromptSubmit",
+          { text: "x".repeat(70_000) },
+          { UserPromptSubmit: [{ command, timeoutMs: 5000 }] },
+          { cwd: tmpdir, trusted: true },
+        );
+        assert.strictEqual(result.ran.length, 1, command);
+        assert.strictEqual(result.ran[0].exitCode, code, command);
+        assert.strictEqual(result.ran[0].timedOut, false, command);
+        assert.strictEqual(result.blocked, code === 2, command);
+      }
+    } finally {
+      fs.rmSync(tmpdir, { recursive: true, force: true });
+    }
+  });
+
+  test("a hook whose shell cannot start settles at once instead of hanging", async () => {
+    // Windows: the shell is ComSpec. Elsewhere /bin/sh is fixed, so give spawn a working folder that does not exist.
+    const previous = process.env.ComSpec;
+    if (process.platform === "win32") process.env.ComSpec = path.join(os.tmpdir(), "ix-no-such-folder", "cmd.exe");
+    const cwd = process.platform === "win32" ? os.tmpdir() : path.join(os.tmpdir(), "ix-no-such-folder");
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const start = Date.now();
+      const result = await Promise.race([
+        runHooks("Stop", {}, { Stop: [{ command: "echo hi", timeoutMs: 300 }] }, { cwd, trusted: true }),
+        new Promise<never>((_, reject) => {
+          guard = setTimeout(() => reject(new Error("runHooks did not settle after a failed hook spawn")), 4000);
+        }),
+      ]);
+      const elapsed = Date.now() - start;
+      assert.strictEqual(result.ran.length, 1);
+      assert.strictEqual(result.ran[0].exitCode, null);
+      assert.strictEqual(result.ran[0].timedOut, false, "a failed spawn is an error, not a timeout");
+      assert.ok(result.ran[0].error, "the spawn error is recorded");
+      assert.ok(elapsed < 3000, `the failed spawn took ${elapsed}ms`);
+    } finally {
+      clearTimeout(guard);
+      if (previous === undefined) delete process.env.ComSpec;
+      else process.env.ComSpec = previous;
+    }
+  });
 });
 
 describe("HF-07 hooks end-to-end secret isolation", () => {

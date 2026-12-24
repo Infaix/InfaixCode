@@ -68,7 +68,7 @@ The engine, spend gate, and worker stay in Node. Provider keys stay in the gate.
 
 Cowork cards: drag between Queued, Working, and Done. Cowork runs a mission loop: type a goal, optionally a check command (needs Trust folder on), set the most rounds, press Start loop. The engine keeps running turns until the check passes, the agent says the goal is met, the same result repeats three times, or the rounds run out; loops survive an app or engine restart. In the CLI the same loop is `/loop <goal>` or `/loop --check npm test ; <goal>`, with `/missions` and `/stop <id>`.
 
-Settings (avatar, top right, 17 sections with search) are saved to `~/.infaix/desktop.json`.
+Settings (avatar, top right, 19 sections with search) are saved to `~/.infaix/desktop.json`.
 
 Set `INFAIX_REDUCED_MOTION=1` to start with motion off. The motion rules are in `DESIGN.md`.
 
@@ -162,3 +162,10 @@ Editor bridge for Zed and other ACP clients:
 ```powershell
 cargo run --manifest-path apps/cli-rs/Cargo.toml -- acp
 ```
+
+## Memory, skills and background commands
+
+- **Between messages** the agent keeps what it read and ran, shortened when it is long.
+- **Notes:** the agent can propose a fact about the project. It is used only after you press Remember. Settings, Memory lists, changes and forgets them.
+- **Skills:** the agent finds and reads skills by itself. After a longer job that went well you can let it write one; you read it before it is saved.
+- **Background commands** (a dev server, a watcher) keep running after the reply and show above the message box with a Stop button.

@@ -78,15 +78,7 @@ function matchesPattern(matcher: string | undefined, toolName: string | undefine
   }
 }
 
-async function runHook(
-  spec: HookSpec,
-  event: HookEvent,
-  payload: { toolName?: string; input?: unknown; [k: string]: unknown },
-  currentInput: unknown,
-  cwd: string,
-  env: Record<string, string>,
-  defaultTimeoutMs: number,
-): Promise<{
+interface HookOutcome {
   exitCode: number | null;
   durationMs: number;
   timedOut: boolean;
@@ -95,7 +87,17 @@ async function runHook(
   additionalContext?: string;
   decision?: string;
   reason?: string;
-}> {
+}
+
+async function runHook(
+  spec: HookSpec,
+  event: HookEvent,
+  payload: { toolName?: string; input?: unknown; [k: string]: unknown },
+  currentInput: unknown,
+  cwd: string,
+  env: Record<string, string>,
+  defaultTimeoutMs: number,
+): Promise<HookOutcome> {
   const startMs = Date.now();
   const timeoutMs = spec.timeoutMs ?? defaultTimeoutMs;
   const env_with_event = { ...env, INFAIX_HOOK_EVENT: event };
@@ -103,15 +105,59 @@ async function runHook(
 
   let child: ChildProcess | undefined;
   let timedOut = false;
-  let exitCode: number | null = null;
   let error: string | undefined;
   let stdout = "";
   let stderr = "";
 
   return new Promise((resolve) => {
-    const timeout = setTimeout(() => {
+    let settled = false;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const finish = (result: HookOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      resolve(result);
+    };
+    const elapsed = () => Date.now() - startMs;
+    // "exit", "close" and "error" can all arrive for one child, and a failed spawn sends no "exit": only the first settles.
+    const finishWith = (code: number | null) => {
+      if (timedOut) {
+        finish({ exitCode: null, durationMs: elapsed(), timedOut: true, error: "timeout" });
+        return;
+      }
+      if (error) {
+        finish({ exitCode: null, durationMs: elapsed(), timedOut: false, error });
+        return;
+      }
+      // Try to parse stdout as JSON
+      let decision, input, additionalContext, reason;
+      try {
+        const json = JSON.parse(stdout.trim());
+        if (typeof json === "object" && json !== null) {
+          decision = json.decision;
+          input = json.input;
+          additionalContext = json.additionalContext;
+          reason = json.reason;
+        }
+      } catch {
+        // not JSON; that's ok
+      }
+      finish({
+        exitCode: code,
+        durationMs: elapsed(),
+        timedOut: false,
+        decision,
+        input,
+        additionalContext,
+        reason: reason || stderr.trim() || undefined,
+      });
+    };
+
+    timeout = setTimeout(() => {
       timedOut = true;
       killTree(child);
+      // A child that never started has no pid to kill and sends no "exit" or "close": settle here.
+      if (!child || child.pid === undefined) finish({ exitCode: null, durationMs: elapsed(), timedOut: true, error: "timeout" });
     }, timeoutMs);
 
     try {
@@ -123,6 +169,8 @@ async function runHook(
         stdio: ["pipe", "pipe", "pipe"],
       });
 
+      // A hook may exit before it reads its stdin: the write then fails with EPIPE/EOF. That is the hook's own exit, not a crash.
+      child.stdin?.on("error", () => {});
       child.stdin?.write(JSON.stringify({ event, ...payload, input: currentInput }));
       child.stdin?.end();
 
@@ -138,52 +186,16 @@ async function runHook(
 
       child.on("error", (err) => {
         error = err.message;
+        // A spawn that failed has no pid and never sends "exit": settle now instead of hanging until the timeout or forever.
+        if (child?.pid === undefined) finishWith(null);
       });
 
-      child.on("exit", (code) => {
-        clearTimeout(timeout);
-        exitCode = code;
-        const durationMs = Date.now() - startMs;
-
-        if (timedOut) {
-          resolve({ exitCode: null, durationMs, timedOut: true, error: "timeout" });
-          return;
-        }
-
-        if (error) {
-          resolve({ exitCode: null, durationMs, timedOut: false, error });
-          return;
-        }
-
-        // Try to parse stdout as JSON
-        let decision, input, additionalContext, reason;
-        try {
-          const json = JSON.parse(stdout.trim());
-          if (typeof json === "object" && json !== null) {
-            decision = json.decision;
-            input = json.input;
-            additionalContext = json.additionalContext;
-            reason = json.reason;
-          }
-        } catch {
-          // not JSON; that's ok
-        }
-
-        resolve({
-          exitCode,
-          durationMs,
-          timedOut: false,
-          decision,
-          input,
-          additionalContext,
-          reason: reason || stderr.trim() || undefined,
-        });
-      });
+      child.on("exit", (code) => finishWith(code));
+      child.on("close", (code) => finishWith(code));
     } catch (err) {
-      clearTimeout(timeout);
-      resolve({
+      finish({
         exitCode: null,
-        durationMs: Date.now() - startMs,
+        durationMs: elapsed(),
         timedOut: false,
         error: err instanceof Error ? err.message : String(err),
       });

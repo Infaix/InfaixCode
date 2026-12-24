@@ -22,6 +22,7 @@ mod map_view;
 mod http;
 mod image_view;
 mod docks;
+mod learn_view;
 mod local_view;
 mod lsp;
 mod menubar;
@@ -264,6 +265,7 @@ struct Shell {
     keys: keys_view::Keys,
     order: order_view::Order,
     local: local_view::Local,
+    learn: learn_view::Learn,
     /// How full a conversation gets before older messages are summarised, 0 to 1.
     compact_at: f64,
     /// What the open model list is for.
@@ -327,6 +329,8 @@ struct Shell {
     pick: usize,
     /// The last line is an answer still being written.
     live: bool,
+    /// Stored events are being replayed into lines: nothing may move the open chat.
+    replaying: bool,
     transcript_scroll: ScrollHandle,
     sessions: Option<Vec<(String, String)>>,
     hidden: HashSet<String>,
@@ -423,9 +427,14 @@ impl Shell {
         }
     }
 
+    /// Whether a new line moves the chat to its end: your own line does, an answer does when the reader is already
+    /// there, and a replay of stored events never does.
+    fn follows(&self, who: Who) -> bool {
+        !self.replaying && (who == Who::You || self.at_end())
+    }
+
     fn push_line(&mut self, who: Who, text: String) -> &mut Line {
-        // Follow new text only while the reader is at the end. Their own message always scrolls.
-        if who == Who::You || self.at_end() {
+        if self.follows(who) {
             self.transcript_scroll.scroll_to_bottom();
         }
         if who == Who::You {
@@ -553,6 +562,7 @@ impl Shell {
 
     fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.tick_local();
+        self.tick_learn();
         let mut changed = self.drain_workspace(cx) | self.drain_updates(cx) | self.drain_team() | self.drain_studio(window, cx);
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
@@ -666,36 +676,7 @@ impl Shell {
                     self.diff_of = None;
                     self.picture = Some(picture);
                 }
-                Msg::SendFailed { session, err } => {
-                    self.starting = false;
-                    // 409 means that session really is busy with another turn.
-                    if let Some(session) = session.filter(|_| !err.ends_with("(409)")) {
-                        self.running.remove(&session);
-                    }
-                    self.set_status("send failed");
-                    // Take back the message that was shown early, and return its text unless you typed on.
-                    let mut back_in_box = false;
-                    let mut unsent: Option<String> = None;
-                    if let Some((line, text)) = self.pending.take() {
-                        self.lines.retain(|l| l.id != line);
-                        back_in_box = self.composer.read(cx).text().trim().is_empty();
-                        unsent = Some(text.clone());
-                        if back_in_box {
-                            // Once in the box it counts as typed, so words the agent wrote lose their "@" and "/" first.
-                            let text = if self.typed.contains(&text) { text } else { agent_edits::harmless(&text) };
-                            self.composer.update(cx, |input, cx| input.set_text(&text, cx));
-                        }
-                    }
-                    let resting = err.contains("can be asked right now");
-                    let err = if resting { err.trim_end_matches(" (503)").to_string() } else { err };
-                    self.fail_note(format!("Message not sent.{} {err}", if back_in_box { " It is back in the box." } else { "" }));
-                    if resting && let Some(line) = self.lines.last() {
-                        // "Try again now" wakes every model and sends the words that did not go out.
-                        let say = unsent.filter(|text| !text.trim().is_empty()).unwrap_or_else(|| order_view::CONTINUE.into());
-                        self.order.stuck = Some(order_view::Stuck::unsent(line.id, say));
-                        self.load_order();
-                    }
-                }
+                Msg::SendFailed { session, err } => self.send_failed(session, err, cx),
                 Msg::Transcript { session, events, ahead } => self.take_transcript(session, events, ahead),
                 Msg::Models(rows) => {
                     self.load_errors.remove("models");
@@ -733,6 +714,7 @@ impl Shell {
                 }
                 Msg::Event(event) => match event.get("type").and_then(Value::as_str) {
                     Some(kind @ ("flow.updated" | "team.updated")) => self.team_event(kind, &event["payload"], cx),
+                    Some(kind @ ("learn.updated" | "jobs.updated" | "skill.offer")) => self.learn_event(kind, &event),
                     Some("mcp.updated") => self.servers = event["payload"]["servers"].as_array().cloned(),
                     _ => self.ingest(&event, false),
                 },
@@ -835,11 +817,13 @@ impl Shell {
         if kind == "stream.state" {
             let ok = event.pointer("/payload/ok").and_then(Value::as_bool).unwrap_or(false);
             let detail = event.pointer("/payload/detail").and_then(Value::as_str).unwrap_or("").to_string();
-            if !ok {
+            if !replay && !ok {
                 self.toast(format!("Live updates paused: {detail}"), Tone::Danger);
             }
             return;
         }
+        // Replayed stored events only build lines: the guards below keep live-only state alone, and `lines_from`
+        // in flow.rs saves and restores what the shared event code touches (order, question).
         if kind == "session.deleted" {
             if !replay && let Some(id) = event.pointer("/payload/id").and_then(Value::as_str) {
                 self.chat_gone(id.to_string(), None);
@@ -847,7 +831,7 @@ impl Shell {
             return;
         }
         if kind == "mission.updated" {
-            if let Some(mission) = event.pointer("/payload/mission") {
+            if !replay && let Some(mission) = event.pointer("/payload/mission") {
                 let row = worker::mission_row(mission);
                 match self.missions.iter_mut().find(|m| m.id == row.id) {
                     Some(slot) => *slot = row,
@@ -885,13 +869,10 @@ impl Shell {
         let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         match kind {
             "message.user" => {
-                // A stored message being replayed belongs to its own chat: leave the open chat's state alone.
-                if !replay {
-                    self.question = None;
-                    self.order.stuck = None;
-                    self.order.in_use = payload.get("auto").and_then(Value::as_bool).unwrap_or(false);
-                }
+                self.question = None;
                 self.live = false;
+                self.order.stuck = None;
+                self.order.in_use = payload.get("auto").and_then(Value::as_bool).unwrap_or(false);
                 // Already on screen since you pressed Send: the engine's copy confirms it.
                 let mine = if replay { None } else { self.pending.take() };
                 match mine.and_then(|(id, _)| self.lines.iter_mut().find(|line| line.id == id)) {
@@ -904,7 +885,7 @@ impl Shell {
             }
             "message.assistant.delta" => {
                 let piece = text("text");
-                let follow = self.at_end();
+                let follow = self.follows(Who::Agent);
                 match self.lines.last_mut() {
                     Some(line) if self.live && line.who == Who::Agent => {
                         line.text.push_str(&piece);
@@ -941,7 +922,7 @@ impl Shell {
                 self.live = false;
                 let size = |key: &str| payload.get(key).and_then(Value::as_f64).unwrap_or(0.);
                 self.push_line(Who::Note, format!("Older messages were summarised to make room: about {:.0} instead of {:.0} tokens.", size("after"), size("before")));
-                if let Some((used, _)) = &mut self.context {
+                if !replay && let Some((used, _)) = &mut self.context {
                     *used = size("after").min(*used);
                 }
             }
@@ -963,7 +944,7 @@ impl Shell {
                     }
                 }
             }
-            "context.usage" => {
+            "context.usage" if !replay => {
                 let number = |key: &str| payload.get(key).and_then(Value::as_f64);
                 self.context = number("used").zip(number("limit"));
             }
@@ -1012,7 +993,7 @@ impl Shell {
                 }
             }
             "approval.decided" => self.close_ask(&text("id")),
-            "question.asked" if !replay => {
+            "question.asked" => {
                 let options = event.pointer("/payload/options").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
                 self.question = Some((text("question"), options));
             }
@@ -1084,6 +1065,37 @@ impl Shell {
 
     fn selected_model(&self) -> Option<String> {
         self.models.get(self.model_idx).map(|row| row.route.clone())
+    }
+
+    fn send_failed(&mut self, session: Option<String>, err: String, cx: &mut Context<Self>) {
+        self.starting = false;
+        // 409 means that session really is busy with another turn.
+        if let Some(session) = session.filter(|_| !err.ends_with("(409)")) {
+            self.running.remove(&session);
+        }
+        self.set_status("send failed");
+        // Take back the message that was shown early, and return its text unless you typed on.
+        let mut back_in_box = false;
+        let mut unsent: Option<String> = None;
+        if let Some((line, text)) = self.pending.take() {
+            self.lines.retain(|l| l.id != line);
+            back_in_box = self.composer.read(cx).text().trim().is_empty();
+            unsent = Some(text.clone());
+            if back_in_box {
+                // Once in the box it counts as typed, so words the agent wrote lose their "@" and "/" first.
+                let text = if self.typed.contains(&text) { text } else { agent_edits::harmless(&text) };
+                self.composer.update(cx, |input, cx| input.set_text(&text, cx));
+            }
+        }
+        let resting = err.contains("can be asked right now");
+        let err = if resting { err.trim_end_matches(" (503)").to_string() } else { err };
+        self.fail_note(format!("Message not sent.{} {err}", if back_in_box { " It is back in the box." } else { "" }));
+        if resting && let Some(line) = self.lines.last() {
+            // "Try again now" wakes every model and sends the words that did not go out.
+            let say = unsent.filter(|text| !text.trim().is_empty()).unwrap_or_else(|| order_view::CONTINUE.into());
+            self.order.stuck = Some(order_view::Stuck::unsent(line.id, say));
+            self.load_order();
+        }
     }
 
     /// Sends words as they are. Commands and "@" names count only when the person typed them: an answer that the
@@ -1953,8 +1965,8 @@ impl Shell {
         let mut stack = div()
             .id("toasts")
             .absolute()
-            // Above the message box, so a toast never covers Send or Stop.
-            .bottom(px(140.))
+            // Above the message box and the questions over it, so a toast never covers their buttons.
+            .bottom(px(140. + self.learn_height()))
             .right(px(16.))
             .w(px(340.))
             .h(px(if count == 0 { 0.0 } else { stack_h }))
@@ -2578,6 +2590,7 @@ fn main() {
                         keys: keys_view::Keys::new(cx),
                         order: Default::default(),
                         local: local_view::Local::new(cx),
+                        learn: learn_view::Learn::new(cx),
                         compact_at: 0.85,
                         picking: Default::default(),
                         model_scroll: Default::default(),
@@ -2625,6 +2638,7 @@ fn main() {
                         model_free: false,
                         pick: 0,
                         live: false,
+                        replaying: false,
                         transcript_scroll: ScrollHandle::new(),
                         sessions: Some(cache.sessions).filter(|rows| !rows.is_empty()),
                         hidden: HashSet::new(),
@@ -2751,6 +2765,7 @@ mod tests {
             keys: keys_view::Keys::new(cx),
             order: order_view::Order::default(),
             local: local_view::Local::new(cx),
+            learn: learn_view::Learn::new(cx),
             compact_at: 0.85,
             picking: Default::default(),
             model_scroll: Default::default(),
@@ -2798,6 +2813,7 @@ mod tests {
             model_free: false,
             pick: 0,
             live: false,
+            replaying: false,
             transcript_scroll: ScrollHandle::new(),
             sessions: None,
             hidden: HashSet::new(),
@@ -2865,18 +2881,26 @@ mod tests {
             let stuck = order_view::Stuck::unsent(7, "Fix the tests".into());
             shell.order.stuck = Some(stuck.clone());
             shell.question = Some(("Which one?".into(), vec!["a".into(), "b".into()]));
+            shell.context = Some((5000.0, 10_000.0));
             let mine = Line { id: 1, who: Who::You, text: "hello".into(), title: String::new(), call: String::new(), ok: None, blocks: None };
             shell.lines = vec![mine];
-            // Another chat, sent on a picked model, with a question and a failed turn in it.
+            // Another chat, sent on a picked model, with a question, a compacted context, a mission and a failed turn.
             let events = vec![
                 user_event("other", "hello there", false),
                 json!({ "type": "question.asked", "sessionId": "other", "payload": { "question": "Pick one", "options": ["x"] } }),
+                json!({ "type": "context.compacted", "sessionId": "other", "payload": { "before": 6000, "after": 20 } }),
+                json!({ "type": "context.usage", "sessionId": "other", "payload": { "used": 99, "limit": 100 } }),
+                json!({ "type": "mission.updated", "sessionId": "other", "payload": { "mission": { "id": "m1", "sessionId": "other", "goal": "Ship it" } } }),
+                json!({ "type": "stream.state", "sessionId": "other", "payload": { "ok": false, "detail": "lost" } }),
                 json!({ "type": "agent.settled", "sessionId": "other", "payload": { "ok": false, "error": "stopped", "model": "p/m1", "why": "down" } }),
             ];
             shell.take_transcript("other".into(), events, true);
             assert!(shell.order.in_use, "a prefetch must not clear Automatic on the open chat");
             assert_eq!(shell.order.stuck.as_ref(), Some(&stuck), "the stuck button stays");
             assert_eq!(shell.question, Some(("Which one?".into(), vec!["a".into(), "b".into()])), "the pending question stays");
+            assert_eq!(shell.context, Some((5000.0, 10_000.0)), "the context meter of the open chat stays");
+            assert!(shell.missions.is_empty(), "missions of another chat are not added here");
+            assert!(shell.toasts.is_empty(), "a prefetched stream error does not toast here");
             assert_eq!(shell.lines.len(), 1, "the lines on screen stay");
             let kept = shell.transcripts.get("other").expect("the other chat is kept for its click");
             assert!(kept.iter().any(|line| line.who == Who::You && line.text == "hello there"));
@@ -2885,6 +2909,24 @@ mod tests {
             shell.order.stuck = None;
             shell.take_transcript("auto-chat".into(), vec![user_event("auto-chat", "hi", true)], true);
             assert!(!shell.order.in_use, "a prefetch must not turn Automatic on either");
+            assert!(!shell.replaying, "the replay flag is put back");
+        });
+    }
+
+    #[gpui::test]
+    fn a_replay_never_moves_the_open_chat_to_the_end(cx: &mut TestAppContext) {
+        let (shell, _cmds) = test_shell(cx);
+        shell.update(cx, |shell, _| {
+            shell.tab = Tab::Chat;
+            shell.session = Some("open".into());
+            shell.replaying = true;
+            assert!(!shell.follows(Who::You) && !shell.follows(Who::Agent), "a replay never scrolls the open chat");
+            shell.replaying = false;
+            assert!(shell.follows(Who::You), "your own line moves the chat to its end");
+            shell.take_transcript("other".into(), vec![user_event("other", "hello there", false)], true);
+            assert!(!shell.replaying, "the replay flag is put back");
+            let kept = shell.transcripts.get("other").expect("the other chat is kept for its click");
+            assert!(kept.iter().any(|line| line.who == Who::You && line.text == "hello there"));
         });
     }
 
@@ -2970,6 +3012,84 @@ mod tests {
             assert!(shell.order.stuck.is_none());
             assert!(shell.lines.iter().any(|line| line.who == Who::You && line.text == order_view::CONTINUE));
             assert!(shell.pending.as_ref().is_some_and(|(_, text)| text == order_view::CONTINUE));
+        });
+    }
+
+    #[gpui::test]
+    fn a_refused_send_is_sent_again_after_try_again_now(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.tab = Tab::Chat;
+            shell.session = Some("s1".into());
+            shell.models = vec![order_view::auto_row(), model_row("p/m1", "M1")];
+            shell.order.in_use = true;
+            shell.typed.insert("Fix the tests".into());
+            assert!(shell.send_text("Fix the tests".into(), cx));
+            // Like submit_message: the box is empty while the message is on its way.
+            shell.composer.update(cx, |input, cx| input.set_text("", cx));
+            shell.send_failed(Some("s1".into()), "No model in your order can be asked right now.\nAll models are resting. (503)".into(), cx);
+        });
+        shell.update(cx, |shell, cx| {
+            let stuck = shell.order.stuck.as_ref().expect("the note offers Try again now");
+            assert_eq!((stuck.route.as_str(), stuck.say.as_str(), stuck.unsent), (order_view::AUTO, "Fix the tests", true));
+            assert_eq!(shell.composer.read(cx).text(), "Fix the tests", "the refused message is back in the box");
+            assert!(shell.lines.iter().any(|line| line.who == Who::Note && line.text.starts_with("Message not sent.")));
+            assert!(!shell.lines.iter().any(|line| line.who == Who::You), "the early line was taken back");
+            assert!(!shell.starting && !shell.running.contains("s1"));
+        });
+        while cmds.try_recv().is_ok() {}
+        shell.update(cx, |shell, cx| shell.go_on(order_view::AUTO.into(), cx));
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::Side { path, .. }) if path == "/v1/models/order/wake"));
+        shell.update(cx, |shell, cx| shell.order_answer("order-woken", Ok(json!({})), cx));
+        let mut sent = None;
+        while let Ok(cmd) = cmds.try_recv() {
+            if let Cmd::Send { text, model, .. } = cmd {
+                sent = Some((text, model));
+            }
+        }
+        assert_eq!(sent, Some(("Fix the tests".into(), "auto".into())), "the refused message itself goes out again");
+        shell.update(cx, |shell, cx| {
+            assert!(shell.order.stuck.is_none());
+            assert_eq!(shell.composer.read(cx).text(), "", "the words leave the box with the message");
+            assert!(shell.lines.iter().any(|line| line.who == Who::You && line.text == "Fix the tests"));
+            assert!(!shell.lines.iter().any(|line| line.who == Who::Note && line.text.starts_with("Message not sent.")), "the old note is replaced by the message");
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_turn_on_automatic_is_sent_again_after_try_again_now(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        shell.update(cx, |shell, _| {
+            shell.tab = Tab::Chat;
+            shell.session = Some("s1".into());
+            shell.models = vec![order_view::auto_row(), model_row("p/m1", "M1")];
+            shell.order.in_use = true;
+            shell.push_line(Who::You, "Fix the tests".into());
+            shell.ingest(
+                &json!({ "type": "agent.settled", "sessionId": "s1", "payload": { "ok": false, "error": "OpenCode Go reached its limit.", "model": "p/m1", "why": "used_up" } }),
+                false,
+            );
+            let note = shell.lines.last().expect("a note about the failed turn");
+            assert!(note.who == Who::Note, "a note about the failed turn");
+            assert_eq!(note.text, "This turn failed. OpenCode Go reached its limit.");
+            let stuck = shell.order.stuck.as_ref().expect("the note offers Try again now");
+            assert_eq!((stuck.line, stuck.route.as_str(), stuck.say.as_str(), stuck.unsent), (note.id, order_view::AUTO, order_view::CONTINUE, false));
+        });
+        while cmds.try_recv().is_ok() {}
+        shell.update(cx, |shell, cx| shell.go_on(order_view::AUTO.into(), cx));
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::Side { path, .. }) if path == "/v1/models/order/wake"));
+        shell.update(cx, |shell, cx| shell.order_answer("order-woken", Ok(json!({})), cx));
+        let mut sent = None;
+        while let Ok(cmd) = cmds.try_recv() {
+            if let Cmd::Send { text, model, .. } = cmd {
+                sent = Some((text, model));
+            }
+        }
+        assert_eq!(sent, Some((order_view::CONTINUE.into(), "auto".into())));
+        shell.update(cx, |shell, _| {
+            assert!(shell.order.stuck.is_none());
+            assert!(shell.lines.iter().any(|line| line.who == Who::Note && line.text.starts_with("This turn failed.")), "the note about the failed turn stays");
+            assert!(shell.lines.iter().any(|line| line.who == Who::You && line.text == order_view::CONTINUE));
         });
     }
 

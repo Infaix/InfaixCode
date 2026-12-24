@@ -557,6 +557,7 @@ impl Shell {
                     .when(fresh, |el| el.child(self.model_carousel(t, cx)))
                     .child(body)
                     .children(self.approval_bar(t, cx))
+                    .children(self.learn_bar(t, cx))
                     .when(!self.chats.rivals.is_empty(), |el| {
                         el.child(div().flex_none().px(px(16.)).pt(px(6.)).flex().justify_center().text_size(px(12.)).text_color(t.muted).child(format!("{} models answer, and each one counts towards your spending. While comparing they only read, so they cannot change the same files.", self.chats.rivals.len() + 1)))
                     })

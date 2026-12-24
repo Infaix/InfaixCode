@@ -275,7 +275,17 @@ function globWorkspace(root: string, pattern: string): ToolResult {
   return { ok: true, output: inside.join("\n") + note };
 }
 
-function runBash(command: string, timeoutMs: number, cwd: string, signal: AbortSignal): Promise<ToolResult> {
+/** Kept of a command's output for saving. More than this is a log file, not an answer. */
+const MAX_SAVED = 4 * 1024 * 1024;
+export const SAVED_NOTE = "[Full output saved as ";
+
+export function savedNote(id: string): string {
+  return `${SAVED_NOTE}${id}. Read the part you need with read_output, by line or by a word to look for.]`;
+}
+
+function runBash(command: string, timeoutMs: number, ctx: ToolContext): Promise<ToolResult> {
+  const cwd = ctx.projectRoot;
+  const signal = ctx.signal ?? new AbortController().signal;
   return new Promise((resolve) => {
     const shell = shellCommand(command);
     const child = spawn(shell.file, shell.args, { cwd, windowsHide: true, windowsVerbatimArguments: shell.windowsVerbatimArguments, stdio: ["ignore", "pipe", "pipe"] });
@@ -284,7 +294,14 @@ function runBash(command: string, timeoutMs: number, cwd: string, signal: AbortS
     // Decode as text streams, so a character split across two chunks survives.
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
-    const combined = () => [stdout.text(), stderr.text()].filter(Boolean).join("\n");
+    let whole = "";
+    const keep = (chunk: string) => {
+      if (ctx.saveOutput && whole.length < MAX_SAVED) whole += chunk;
+    };
+    const combined = () => {
+      const saved = stdout.cut || stderr.cut ? ctx.saveOutput?.(whole) : undefined;
+      return [stdout.text(), stderr.text(), saved ? savedNote(saved) : ""].filter(Boolean).join("\n");
+    };
     let settled = false;
     const finish = (result: ToolResult) => {
       if (settled) return;
@@ -295,7 +312,7 @@ function runBash(command: string, timeoutMs: number, cwd: string, signal: AbortS
     };
     const timer = setTimeout(() => {
       killTree(child);
-      finish({ ok: false, output: `command timed out after ${timeoutMs} ms\n${combined()}` });
+      finish({ ok: false, output: `command timed out after ${timeoutMs} ms${ctx.startBackground ? ". If it is meant to keep running, start it with background: true" : ""}\n${combined()}` });
     }, timeoutMs);
     const onAbort = () => {
       killTree(child);
@@ -303,10 +320,17 @@ function runBash(command: string, timeoutMs: number, cwd: string, signal: AbortS
     };
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) onAbort();
-    child.stdout?.on("data", (chunk: string) => stdout.push(chunk));
-    child.stderr?.on("data", (chunk: string) => stderr.push(chunk));
+    child.stdout?.on("data", (chunk: string) => {
+      stdout.push(chunk);
+      keep(chunk);
+    });
+    child.stderr?.on("data", (chunk: string) => {
+      stderr.push(chunk);
+      keep(chunk);
+    });
     child.on("error", (err) => finish({ ok: false, output: `spawn failed: ${err.message}` }));
     child.on("close", (code) => {
+      if (settled) return;
       finish({ ok: code === 0, output: `exit ${code}\n${combined()}` });
     });
   });
@@ -326,10 +350,23 @@ function canonicalName(name: string, known: Map<string, unknown>): string {
   return known.has(guess) ? guess : name;
 }
 
+function withBackground(spec: ToolSpec): ToolSpec {
+  const parameters = spec.function.parameters as { properties: Record<string, unknown> };
+  return {
+    ...spec,
+    function: {
+      ...spec.function,
+      description: `${spec.function.description} For something that keeps running, such as a dev server or a watcher, set background to true: it keeps running after your reply.`,
+      parameters: { ...parameters, properties: { ...parameters.properties, background: { type: "boolean" } } },
+    },
+  };
+}
+
 export function createToolHost(ctx: ToolContext): ToolHost {
   const emit = (type: string, payload: unknown) => ctx.emit(createEvent(type, payload, { sessionId: ctx.sessionId }));
   const extra = new Map((ctx.extraTools ?? []).map((tool) => [tool.spec.function.name, tool]));
-  const allSpecs = [...specs, exitPlanSpec, ...[...extra.values()].map((tool) => tool.spec)];
+  const own = specs.map((spec) => (spec.function.name === "bash" && ctx.startBackground ? withBackground(spec) : spec));
+  const allSpecs = [...own, exitPlanSpec, ...[...extra.values()].map((tool) => tool.spec)];
   const schemas = new Map(allSpecs.map((spec) => [spec.function.name, spec.function.parameters]));
   const offered = allSpecs.filter(
     (spec) => (spec !== exitPlanSpec || ctx.mode === "plan") && (!ctx.allowedTools || ctx.allowedTools.includes(spec.function.name)),
@@ -383,8 +420,9 @@ export function createToolHost(ctx: ToolContext): ToolHost {
   async function perform(call: ToolCallRequest, abs: string): Promise<ToolResult> {
     if (call.name === "bash") {
       const timeoutMs = Math.min(Math.max(Number(call.arguments.timeoutMs ?? 120_000), 1_000), 600_000);
+      if (call.arguments.background === true && ctx.startBackground) return ctx.startBackground(asString(call.arguments.command));
       // shortcut: commands run unsandboxed in the project cwd; wrap with sandbox-runtime when available.
-      return runBash(asString(call.arguments.command), timeoutMs, ctx.projectRoot, ctx.signal ?? new AbortController().signal);
+      return runBash(asString(call.arguments.command), timeoutMs, ctx);
     }
     if (call.name === "web_fetch") {
       return webFetch({ url: asString(call.arguments.url), maxBytes: Number(call.arguments.maxBytes) || undefined }, { signal: ctx.signal });
@@ -456,7 +494,7 @@ export function createToolHost(ctx: ToolContext): ToolHost {
               url: visibleText(request.url),
               query: visibleText(request.query),
               change: visibleText(changePreview(call.name, call.arguments, properties)),
-              reason: visibleText(verdict.reason),
+              reason: visibleText(call.name === "bash" && call.arguments.background === true ? `${verdict.reason}. It keeps running after the answer, until you or the agent stop it` : verdict.reason),
             })
           : false;
         if (!approved) {

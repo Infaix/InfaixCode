@@ -728,6 +728,7 @@ impl Shell {
             )
             .child(if self.chats.open { self.past_agents(t, cx) } else { self.transcript(t, true, cx) })
             .children(self.approval_bar(t, cx))
+            .children(self.learn_bar(t, cx))
             .children(self.copy_bar(t, cx))
             .when(waiting > 0 && self.session.is_some(), |el| {
                 el.child(

@@ -1,8 +1,11 @@
+import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 import { createEvent, ulid } from "#contracts";
 import type { RunRequest } from "#contracts";
 import { ModelError, buildSystemPrompt, compactHistory, runAgent, runHooks } from "#runtime";
 import type { AgentRunOptions, ApprovalRequest, ExtraTool, HookConfig, HookEvent, ToolHookOutcome } from "#runtime";
+import { redactSecrets } from "#security";
 import { writeBlob } from "#store";
 
 // Worker process: one agent run, JSONL over stdio (Doc 03 §5.2). Never receives provider keys or the engine token.
@@ -53,6 +56,21 @@ rl.on("line", (line) => {
     void start(message as unknown as RunRequest);
   }
 });
+
+/** Long output goes to a file with keys taken out. Not being able to save it must not fail the tool. */
+function saveOutput(dir: string, text: string): string | undefined {
+  const id = `out_${ulid().slice(-12).toLowerCase()}`;
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // At most 40 for a chat, the newest ones: a command that repeats must not fill the disk.
+    const old = fs.readdirSync(dir).map((name) => ({ file: path.join(dir, name), at: fs.statSync(path.join(dir, name)).mtimeMs }));
+    for (const { file } of old.sort((a, b) => b.at - a.at).slice(39)) fs.rmSync(file, { force: true });
+    fs.writeFileSync(path.join(dir, `${id}.txt`), redactSecrets(text), { mode: 0o600, flag: "wx" });
+    return id;
+  } catch {
+    return undefined;
+  }
+}
 
 async function start(req: RunRequest): Promise<void> {
   activeController = new AbortController();
@@ -155,6 +173,15 @@ async function start(req: RunRequest): Promise<void> {
     compactThreshold: req.compactAt,
     fallbacks: req.fallbacks,
     allowedTools: req.tools,
+    startBackground: req.background
+      ? (command) =>
+          new Promise((resolve) => {
+            const id = ulid();
+            pendingTasks.set(id, resolve);
+            send({ type: "job.request", id, command });
+          })
+      : undefined,
+    saveOutput: req.outputDir ? (text) => saveOutput(req.outputDir!, text) : undefined,
     extraTools,
     beforeMutation: req.checkpoint
       ? (absPath) => {

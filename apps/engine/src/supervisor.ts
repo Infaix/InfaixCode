@@ -19,6 +19,8 @@ export interface SupervisorDeps {
   /** Run a subagent for a worker's task tool call (HF-08). */
   /** Calls a tool server. Never rejects. */
   callTool?: (server: string, tool: string, args: unknown, request: RunRequest) => Promise<{ ok: boolean; output: string }>;
+  /** Takes over a command the user allowed to run in the background. */
+  startJob?: (request: RunRequest, command: string) => { ok: boolean; output: string };
   runTask?: (parent: RunRequest, task: { subagent: string; prompt: string }) => Promise<{ ok: boolean; output: string }>;
   /** Notification hook point: the agent is waiting on the user (HF-07). */
   onApprovalRequested?: (request: RunRequest, approval: unknown) => void;
@@ -26,7 +28,7 @@ export interface SupervisorDeps {
   onModel?: (model: string, failure?: Failure) => void;
 }
 
-export type RunOutcome = { ok: boolean; text?: string; error?: string; aborted?: boolean; model?: string; why?: Why; retryAt?: string };
+export type RunOutcome = { ok: boolean; text?: string; error?: string; aborted?: boolean; /** Ended at the step limit, not because it was done. */ cut?: boolean; model?: string; why?: Why; retryAt?: string };
 
 interface RunState {
   sessionId: string;
@@ -220,7 +222,7 @@ function handleLine(
     closeApprovals(deps, request.sessionId, root, String(message.id));
     return;
   }
-  if (message.type === "task.request" || message.type === "mcp.request") {
+  if (message.type === "task.request" || message.type === "mcp.request" || message.type === "job.request") {
     const { id } = message;
     const reply = (ok: boolean, output: string) => {
       try {
@@ -230,6 +232,14 @@ function handleLine(
         // worker gone
       }
     };
+    if (message.type === "job.request") {
+      try {
+        const started = request.background ? deps.startJob?.(request, String(message.command)) : undefined;
+        return reply(started?.ok ?? false, started?.output ?? "commands cannot run in the background here");
+      } catch (err) {
+        return reply(false, err instanceof Error ? err.message : String(err));
+      }
+    }
     if (message.type === "mcp.request") {
       // Only what this run was offered.
       const tool = request.mcpTools?.find((other) => other.name === message.name);
@@ -249,7 +259,7 @@ function handleLine(
     return;
   }
   if (message.type === "done") {
-    finish({ ok: true, text: message.result.text, aborted: message.result.aborted });
+    finish({ ok: true, text: message.result.text, aborted: message.result.aborted, cut: message.result.stopReason === "max_turns" });
     return;
   }
   if (message.type === "error") {

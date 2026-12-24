@@ -10,7 +10,7 @@ import type { AgentUsage, ChatMessage, GateTurn, RawToolCall } from "./gate-clie
 import { RepeatGuard } from "./guardrails.ts";
 import { headTail } from "./output.ts";
 import { parseToolArguments } from "./tool-args.ts";
-import { createToolHost } from "./tools.ts";
+import { SAVED_NOTE, createToolHost, savedNote } from "./tools.ts";
 import type { AgentRunOptions, ToolHost, ToolResult } from "./types.ts";
 
 export type { AgentUsage } from "./gate-client.ts";
@@ -40,8 +40,10 @@ export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
 /** Manual /compact: summarise the whole stored history except the last exchange. */
 export async function compactHistory(opts: AgentRunOptions, focus?: string): Promise<{ summary: string; costUsd: number }> {
   const messages: ChatMessage[] = [{ role: "system", content: opts.systemPrompt }];
-  for (const item of opts.history) messages.push({ role: item.role, content: item.content });
-  return compactInPlace(opts, messages, { focus, keepLast: 2 });
+  messages.push(...opts.history);
+  // The last exchange is your last message and everything the agent did about it.
+  const last = messages.findLastIndex((message) => message.role === "user");
+  return compactInPlace(opts, messages, { focus, keepLast: Math.max(2, messages.length - last) });
 }
 
 /** Summarise older messages through the gate (metered like any request, OD-10) and replace them in place. */
@@ -73,10 +75,10 @@ async function compactInPlace(
           before: result.before,
           after: result.after,
           summary: result.summary,
-          // Plain user/assistant turns kept verbatim, so a replayed history matches what the model saw.
+          // What the model still sees word for word, tool calls and results included, so the next message starts from the same.
           kept: result.messages
-            .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && !m.content.startsWith("[Conversation summary]"))
-            .map((m) => ({ role: m.role, content: m.content })),
+            .filter((m) => m.role !== "system" && !m.content?.startsWith("[Conversation summary]"))
+            .map((m) => ({ ...m, content: m.content === null ? null : headTail(m.content, m.role === "tool" ? 4_000 : 64_000) })),
         },
         ctx,
       ),
@@ -148,7 +150,7 @@ class AgentRun {
     this.host = createToolHost(opts);
     this.messages = [
       { role: "system", content: opts.systemPrompt },
-      ...opts.history.map((item) => ({ role: item.role, content: item.content })),
+      ...opts.history,
       { role: "user", content: opts.text },
     ];
     this.total = emptyUsage(opts.model);
@@ -384,8 +386,16 @@ class AgentRun {
       ? { ok: false, output: refusal }
       : await this.host.run({ id: call.id, name: call.name, arguments: call.args });
     const note = refusal ? undefined : this.guard.observe(call.name, call.args, result);
-    const output = headTail(result.output, this.toolOutputMax);
-    this.emit("tool.finished", { id: call.id, name: call.name, ok: result.ok, output: headTail(result.output, 8_000) });
+    let output = headTail(result.output, this.toolOutputMax);
+    let logged = headTail(result.output, 8_000);
+    if (output !== result.output && !result.output.includes(SAVED_NOTE)) {
+      const saved = this.opts.saveOutput?.(result.output);
+      if (saved) {
+        output += `\n${savedNote(saved)}`;
+        logged += `\n${savedNote(saved)}`;
+      }
+    }
+    this.emit("tool.finished", { id: call.id, name: call.name, ok: result.ok, output: logged });
     return note ? `${output}\n\n${note}` : output;
   }
 
