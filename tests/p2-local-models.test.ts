@@ -3,7 +3,7 @@ import { after, before, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { Server } from "node:http";
-import { PICKS, ROOM, download, isVariant, localRoom, localView, lookUp, readRepo, readyLocal, stopDownload } from "../apps/gate/src/local.ts";
+import { PICKS, ROOM, appEnv, download, isVariant, localRoom, localView, lookUp, readRepo, readyLocal, stopDownload } from "../apps/gate/src/local.ts";
 import { evaluateEligibility } from "../apps/gate/src/eligibility.ts";
 import { isLocalProvider, listModels } from "../apps/gate/src/providers.ts";
 import { addProvider, listProviders, openGateDb } from "../apps/gate/src/registry.ts";
@@ -22,6 +22,14 @@ let pull: (res: import("node:http").ServerResponse) => void = (res) => void res.
 const lm = () => ({ kind: "lmstudio", baseUrl: `${at}/v1` });
 const ol = () => ({ kind: "ollama", baseUrl: `${at}/v1` });
 const go = new AbortController().signal;
+
+describe("starting an app", () => {
+  it("hands it no token or key of ours, and keeps what it needs", () => {
+    const kept = { Path: "p", USERPROFILE: "u", ProgramData: "d", OLLAMA_MODELS: "m", CUDA_VISIBLE_DEVICES: "0", HTTPS_PROXY: "h" };
+    const secret = { INFAIX_GATE_ADMIN_TOKEN: "x", INFAIX_HOME: "x", NVIDIA_API_KEY: "x", openrouter_api_key: "x", GITHUB_TOKEN: "x", DB_PASSWORD: "x", AWS_SECRET_ACCESS_KEY: "x" };
+    assert.deepEqual(appEnv({ ...kept, ...secret }), kept);
+  });
+});
 
 before(async () => {
   server = createServer((req, res) => {

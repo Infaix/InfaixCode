@@ -54,6 +54,8 @@ const adminToken =
   process.env.INFAIX_GATE_ADMIN_TOKEN ??
   readJson<{ token?: string }>(gateAdminTokenPath())?.token ??
   randomToken(32);
+// Read once: no program the gate starts may find it here.
+delete process.env.INFAIX_GATE_ADMIN_TOKEN;
 
 ensureDir(dataPath("run"));
 writeJson(gateAdminTokenPath(), { token: adminToken }, { mode: 0o600 });

@@ -270,6 +270,11 @@ export async function localView(db: DatabaseSync) {
   };
 }
 
+/** What an app we start gets from our environment: its own settings and the system's, never our tokens or anyone's keys. */
+export function appEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !/^INFAIX_|KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH/i.test(name)));
+}
+
 /** Starts the app when it is installed but not running, and adds it. The caller reads its models. */
 export async function connectLocal(db: DatabaseSync, kind: LocalKind): Promise<string> {
   const { baseUrl, id } = addressOf(db, kind);
@@ -278,7 +283,7 @@ export async function connectLocal(db: DatabaseSync, kind: LocalKind): Promise<s
     const program = localProgram(kind);
     if (!program) throw new ApiError(ErrorCodes.NOT_FOUND, `${name} is not on this computer yet`, 404);
     // Stays when this app closes, like one you started yourself.
-    const child = spawn(program, kind === "ollama" ? ["serve"] : ["server", "start"], { detached: true, stdio: "ignore", windowsHide: true });
+    const child = spawn(program, kind === "ollama" ? ["serve"] : ["server", "start"], { env: appEnv(), detached: true, stdio: "ignore", windowsHide: true });
     child.on("error", () => undefined);
     child.unref();
     if (!(await waitFor(async () => (await namesIn(kind, baseUrl)) !== undefined, 40_000, 700))) {

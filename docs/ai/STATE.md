@@ -40,6 +40,12 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
+### 2026-12-24 — desktop: prefetch keeps the open chat, "Try again now" retries (review fix 4)
+- `apps/desktop-gpui/src/flow.rs`: `lines_from` sets aside the open chat's `question`, `order.in_use` and `order.stuck` while it replays stored events, and puts them back. `take_transcript` for the open chat sets `order.in_use` from the last `message.user` of its stored events, so opening a chat shows Automatic again when its last message used it.
+- `apps/desktop-gpui/src/main.rs`: `ingest` during replay does not change `question`, `order.in_use` or `order.stuck`. A refused send keeps its words in `Stuck::unsent`; a failed turn keeps `CONTINUE` in `Stuck::after`.
+- `apps/desktop-gpui/src/order_view.rs`, `keys_view.rs`: "Try again now" wakes every model and, when the wake succeeds, sends the kept words on Automatic and takes them out of the message box if they were there. A failed wake, or a send the engine cannot take, keeps the button (words go back in the box when it is empty). "Go on with X" sends the kept words and also keeps the button when the send fails. `send_text` returns whether it sent.
+- Tests: `cargo test --manifest-path apps/desktop-gpui/Cargo.toml --offline` → 82 pass, 0 fail. New: `tests::a_prefetch_leaves_the_open_chats_order_and_question_alone`, `tests::opening_a_chat_sets_the_order_from_its_last_message`, `tests::try_again_now_sends_the_unsent_message_once_the_models_are_awake`, `tests::a_failed_wake_keeps_the_button_and_a_failed_turn_goes_on`, `tests::a_retry_the_engine_cannot_take_keeps_the_button_and_puts_the_words_in_the_box`, `order_view::tests::reads_whether_the_last_message_used_the_order`. The build used `CARGO_TARGET_DIR` on C:. The app was not opened to try this by hand.
+
 ### 2026-12-24 (night) — an engine older than its code (Claude)
 - The engine and gate outlive the window, so after an update the app could keep talking to old code for days. On connecting, the desktop app compares the start of both (the time of `run/engine.json` and `run/gate.json`) with the newest `.ts` in `apps/engine/src`, `apps/gate/src` and `packages/*/src`, and shows **Restart engine** in the top bar.
 - `apps/updater`: new command `stop [--force]`, sharing `stopEngine` with `finish`. A working agent is a refusal, also with `--force`. An engine from before `/v1/shutdown` (23 December) answers 404 and cannot say whether an agent works, so the app asks first and only then forces it.
