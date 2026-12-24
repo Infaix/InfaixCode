@@ -66,6 +66,8 @@ export interface Settings {
   ecc: boolean;
   /** Automatic: the models to use, best first. */
   modelOrder: string[];
+  /** How full a conversation may get, 0 to 1, before older parts are summarised. */
+  compactAt: number;
 }
 
 export const defaultSettings: Settings = {
@@ -75,6 +77,7 @@ export const defaultSettings: Settings = {
   instructions: true,
   ecc: true,
   modelOrder: [],
+  compactAt: 0.85,
 };
 
 export interface RunRequest {
@@ -97,6 +100,8 @@ export interface RunRequest {
   /** Trusted hook config only (HF-07); the engine strips untrusted repo hooks. */
   hooks?: Record<string, Array<{ matcher?: string; command: string; timeoutMs?: number }>>;
   contextLimit?: number;
+  /** The user's choice of when to summarise. */
+  compactAt?: number;
   /** Checkpoint for this turn (HF-05): worker snapshots files into blobDir before mutating. */
   checkpoint?: { id: string; blobDir: string };
   /** Manual /compact (HF-04): summarise history, no agent turn. */

@@ -2,7 +2,8 @@ import { ApiError, ErrorCodes } from "#contracts";
 import { redactSecrets } from "#security";
 import { readCompletionStream } from "./stream.ts";
 import type { StreamHooks } from "./stream.ts";
-import { failureOf } from "./failure.ts";
+import { failureOf, failureOfError } from "./failure.ts";
+import { isVariant, lmModels, lmRoom, runsElsewhere, tidyVariants } from "./local.ts";
 import type { Fill } from "./validate.ts";
 
 export interface ProviderModel {
@@ -25,6 +26,7 @@ export interface AccountContext {
 export const DEFAULT_BASE_URLS: Record<string, string> = {
   echo: "",
   ollama: "http://127.0.0.1:11434/v1",
+  lmstudio: "http://127.0.0.1:1234/v1",
   openrouter: "https://openrouter.ai/api/v1",
   deepseek: "https://api.deepseek.com/v1",
   nvidia: "https://integrate.api.nvidia.com/v1",
@@ -165,19 +167,36 @@ export async function listModels(kind: string, account: AccountContext): Promise
   if (kind === "ollama") {
     const root = account.baseUrl.replace(/\/v1\/?$/, "");
     const data = await getJson(`${root}/api/tags`, {});
-    const models = (data.models ?? []) as Array<{ name?: string }>;
+    const models = (data.models ?? []) as Array<{ name?: string; remote_host?: unknown; remote_model?: unknown }>;
     // Out on the internet an "Ollama" is somebody else's computer: not free, not local, so it needs a grant like any other.
-    const near = isNearby(account.baseUrl);
+    const nearby = isNearby(account.baseUrl);
+    if (nearby) void tidyVariants(account.baseUrl, models.map((row) => String(row.name ?? "")));
     return models
-      .filter((model) => typeof model.name === "string")
-      .map((model) => ({
-        model: model.name as string,
-        priceIn: near ? 0 : null,
-        priceOut: near ? 0 : null,
-        free: near,
-        classification: near ? "local" : "unclassified",
-        local,
-      }));
+      .filter((model) => typeof model.name === "string" && !isVariant(model.name))
+      .map((model) => {
+        const near = nearby && !runsElsewhere(model);
+        return {
+          model: model.name as string,
+          priceIn: near ? 0 : null,
+          priceOut: near ? 0 : null,
+          free: near,
+          classification: near ? "local" : "unclassified",
+          local: local && near,
+        };
+      });
+  }
+  if (kind === "lmstudio") {
+    // As with Ollama: at home it is yours and free, out on the internet it is somebody else's.
+    const near = isNearby(account.baseUrl);
+    return (await lmModels(account.baseUrl)).map((row) => ({
+      model: row.key,
+      priceIn: near ? 0 : null,
+      priceOut: near ? 0 : null,
+      free: near,
+      classification: near ? "local" : "unclassified",
+      contextTokens: lmRoom(row),
+      local,
+    }));
   }
   if (kind === "openrouter") {
     const data = await getJson(`${baseUrlFor("openrouter", account)}/models`, bearerHeaders(account.apiKey));
@@ -506,8 +525,8 @@ export function parseCompletion(text: string): Record<string, unknown> {
     // reported below
   }
   if (!json || typeof json !== "object" || json.error || !Array.isArray(json.choices)) {
-    const error = json?.error as { code?: unknown } | undefined;
-    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider sent no completion: ${text.slice(0, 400)}`, 502, { answered: !error, ...(error ? failureOf(Number(error.code), text) : {}) });
+    const error = json?.error as unknown;
+    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider sent no completion: ${text.slice(0, 400)}`, 502, { answered: !error, ...(error ? failureOfError(error, text) : {}) });
   }
   return json;
 }
@@ -613,9 +632,22 @@ export async function chat(
       continue;
     }
     if (response.ok && hooks && response.body && (response.headers.get("content-type") ?? "").includes("text/event-stream")) {
-      return { json: await readCompletionStream(response.body as unknown as AsyncIterable<Uint8Array>, hooks) };
+      try {
+        return { json: await readCompletionStream(response.body as unknown as AsyncIterable<Uint8Array>, hooks) };
+      } catch (err) {
+        // The connection broke while the reply was coming. The model is the reason, and the provider may still bill.
+        if (signal.aborted || err instanceof ApiError) throw err;
+        throw new ApiError(ErrorCodes.PROVIDER_ERROR, `the provider's reply broke off: ${err instanceof Error ? err.message : String(err)}`, 502, { why: "down", answered: true });
+      }
     }
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      // A 200 reply whose body broke off: the model is the reason, and the provider may still bill.
+      if (signal.aborted || !response.ok) throw err;
+      throw new ApiError(ErrorCodes.PROVIDER_ERROR, `the provider's reply broke off: ${err instanceof Error ? err.message : String(err)}`, 502, { why: "down", answered: true });
+    }
     if (askForUsage && (response.status === 400 || response.status === 422) && /stream_options|include_usage/.test(text)) {
       // An older server that does not know this option. It refused the request, so nothing was billed.
       askForUsage = false;

@@ -22,6 +22,7 @@ mod map_view;
 mod http;
 mod image_view;
 mod docks;
+mod local_view;
 mod lsp;
 mod menubar;
 mod panels;
@@ -262,6 +263,9 @@ struct Shell {
     chats: chats::Chats,
     keys: keys_view::Keys,
     order: order_view::Order,
+    local: local_view::Local,
+    /// How full a conversation gets before older messages are summarised, 0 to 1.
+    compact_at: f64,
     /// What the open model list is for.
     picking: chats::PickFor,
     model_scroll: gpui::UniformListScrollHandle,
@@ -548,13 +552,21 @@ impl Shell {
     // ---------- engine messages ----------
 
     fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.tick_local();
         let mut changed = self.drain_workspace(cx) | self.drain_updates(cx) | self.drain_team() | self.drain_studio(window, cx);
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
+                Msg::OldEngine => {
+                    self.updates.old_engine = true;
+                    // What it could not answer is explained by its age.
+                    self.toasts.retain(|toast| toast.tone != Tone::Danger);
+                    self.toast("The engine is still running an older version. Restart it from the top bar to get what is new.", Tone::Info);
+                }
                 Msg::Ready { port } => {
                     self.port = port;
                     self.engine = Engine::Ready;
+                    self.updates.old_engine = false;
                     self.chats.asked_running = false;
                     self.send_cmd(Cmd::Skills { root: self.project_root.clone() });
                     self.send_cmd(Cmd::Missions);
@@ -571,6 +583,7 @@ impl Shell {
                     self.send_cmd(Cmd::Sessions);
                     self.send_cmd(Cmd::Models);
                     self.load_order();
+                    self.send_cmd(Cmd::Side { method: "GET", path: "/v1/settings".into(), body: Value::Null, what: "settings".into() });
                     self.send_cmd(Cmd::Usage);
                     self.send_cmd(Cmd::Files { root: self.project_root.clone(), dir: String::new() });
                     if matches!(self.tab, Tab::Cowork | Tab::Map | Tab::Settings) {
@@ -598,7 +611,7 @@ impl Shell {
                 }
                 Msg::ChatGone { id, err } => self.chat_gone(id, err),
                 Msg::Rival { route, session, err } => self.rival_started(route, session, err),
-                Msg::Side { what, answer } => self.side_answer(what, answer),
+                Msg::Side { what, answer } => self.side_answer(what, answer, cx),
                 Msg::SessionReady { session } => {
                     self.starting = false;
                     self.running.insert(session.clone());
@@ -662,9 +675,11 @@ impl Shell {
                     self.set_status("send failed");
                     // Take back the message that was shown early, and return its text unless you typed on.
                     let mut back_in_box = false;
+                    let mut unsent: Option<String> = None;
                     if let Some((line, text)) = self.pending.take() {
                         self.lines.retain(|l| l.id != line);
                         back_in_box = self.composer.read(cx).text().trim().is_empty();
+                        unsent = Some(text.clone());
                         if back_in_box {
                             // Once in the box it counts as typed, so words the agent wrote lose their "@" and "/" first.
                             let text = if self.typed.contains(&text) { text } else { agent_edits::harmless(&text) };
@@ -675,7 +690,9 @@ impl Shell {
                     let err = if resting { err.trim_end_matches(" (503)").to_string() } else { err };
                     self.fail_note(format!("Message not sent.{} {err}", if back_in_box { " It is back in the box." } else { "" }));
                     if resting && let Some(line) = self.lines.last() {
-                        self.order.stuck = Some((line.id, order_view::AUTO.into()));
+                        // "Try again now" wakes every model and sends the words that did not go out.
+                        let say = unsent.filter(|text| !text.trim().is_empty()).unwrap_or_else(|| order_view::CONTINUE.into());
+                        self.order.stuck = Some(order_view::Stuck::unsent(line.id, say));
                         self.load_order();
                     }
                 }
@@ -868,10 +885,13 @@ impl Shell {
         let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         match kind {
             "message.user" => {
-                self.question = None;
+                // A stored message being replayed belongs to its own chat: leave the open chat's state alone.
+                if !replay {
+                    self.question = None;
+                    self.order.stuck = None;
+                    self.order.in_use = payload.get("auto").and_then(Value::as_bool).unwrap_or(false);
+                }
                 self.live = false;
-                self.order.stuck = None;
-                self.order.in_use = payload.get("auto").and_then(Value::as_bool).unwrap_or(false);
                 // Already on screen since you pressed Send: the engine's copy confirms it.
                 let mine = if replay { None } else { self.pending.take() };
                 match mine.and_then(|(id, _)| self.lines.iter_mut().find(|line| line.id == id)) {
@@ -916,6 +936,17 @@ impl Shell {
                     }
                     _ => {}
                 }
+            }
+            "context.compacted" => {
+                self.live = false;
+                let size = |key: &str| payload.get(key).and_then(Value::as_f64).unwrap_or(0.);
+                self.push_line(Who::Note, format!("Older messages were summarised to make room: about {:.0} instead of {:.0} tokens.", size("after"), size("before")));
+                if let Some((used, _)) = &mut self.context {
+                    *used = size("after").min(*used);
+                }
+            }
+            "context.compact_failed" => {
+                self.push_line(Who::Note, "Older messages could not be summarised this time. The agent goes on and tries again later.".into());
             }
             "model.switched" => {
                 self.live = false;
@@ -981,7 +1012,7 @@ impl Shell {
                 }
             }
             "approval.decided" => self.close_ask(&text("id")),
-            "question.asked" => {
+            "question.asked" if !replay => {
                 let options = event.pointer("/payload/options").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
                 self.question = Some((text("question"), options));
             }
@@ -1004,7 +1035,7 @@ impl Shell {
                     let (model, reason) = (text("model"), text("why"));
                     if !reason.is_empty() && reason != "your_limit" && let Some(line) = self.lines.last() {
                         let next = if self.order.in_use { Some(order_view::AUTO.to_string()) } else { order_view::next_after(&self.order.steps, &model) };
-                        self.order.stuck = next.map(|next| (line.id, next));
+                        self.order.stuck = next.map(|route| order_view::Stuck::after(line.id, route));
                         self.load_order();
                     }
                 }
@@ -1057,20 +1088,20 @@ impl Shell {
 
     /// Sends words as they are. Commands and "@" names count only when the person typed them: an answer that the
     /// agent offered must not be able to run a command or attach the terminal.
-    fn send_text(&mut self, text: String, cx: &App) {
+    fn send_text(&mut self, text: String, cx: &App) -> bool {
         let typed = self.typed.contains(&text);
         if !matches!(self.engine, Engine::Ready) {
             self.toast("The engine is not ready yet. Your message is still in the box.", Tone::Danger);
-            return;
+            return false;
         }
         if self.busy() {
             self.toast("A turn is still running. Your message is still in the box.", Tone::Info);
-            return;
+            return false;
         }
         // Never fall back to another model in silence.
         let Some(model) = self.selected_model() else {
             self.toast("No model is loaded yet. Your message is still in the box.", Tone::Danger);
-            return;
+            return false;
         };
         let command = text.split_whitespace().next().filter(|word| typed && self.commands.iter().any(|(name, _)| name == word)).map(str::to_string);
         self.starting = true;
@@ -1080,7 +1111,7 @@ impl Shell {
         if let Some(name) = command {
             let args = text[name.len()..].trim().to_string();
             self.send_cmd(Cmd::Command { session: self.session.clone(), root: self.project_root.clone(), name, args, mode: self.prefs.mode.clone() });
-            return;
+            return true;
         }
         self.used_model(&model);
         self.settle_carousel(true);
@@ -1109,6 +1140,7 @@ impl Shell {
             // Several models in one folder must not write over each other.
             mode: if comparing { "plan".into() } else { self.prefs.mode.clone() },
         });
+        true
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1139,6 +1171,11 @@ impl Shell {
         }
         if self.name_input.focus_handle(cx).is_focused(window) {
             self.save_name(cx);
+            cx.notify();
+            return;
+        }
+        if self.local.query.focus_handle(cx).is_focused(window) {
+            self.look_up_model(cx);
             cx.notify();
             return;
         }
@@ -2540,6 +2577,8 @@ fn main() {
                         chats: chats::Chats::new(cx),
                         keys: keys_view::Keys::new(cx),
                         order: Default::default(),
+                        local: local_view::Local::new(cx),
+                        compact_at: 0.85,
                         picking: Default::default(),
                         model_scroll: Default::default(),
                         syncing: false,
@@ -2669,4 +2708,290 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use std::sync::mpsc::channel;
+
+    fn model_row(route: &str, label: &str) -> ModelRow {
+        ModelRow { route: route.into(), label: label.into(), free: false, context: None, price_in: None, price_out: None }
+    }
+
+    fn user_event(session: &str, text: &str, auto: bool) -> Value {
+        let mut payload = json!({ "text": text });
+        if auto {
+            payload["auto"] = json!(true);
+        }
+        json!({ "type": "message.user", "sessionId": session, "payload": payload })
+    }
+
+    /// A shell with no engine behind it. Commands land in the receiver, so a test sees what would be sent.
+    fn shell_for_test(cx: &mut Context<Shell>, cmd: Sender<Cmd>, rx: Receiver<Msg>) -> Shell {
+        let text = |hint: &str, cx: &mut Context<Shell>| cx.new(|cx| TextInput::new(hint, cx));
+        Shell {
+            skin: Skin::Hermes,
+            custom: None,
+            studio: studio::Studio::new(".".into(), cx),
+            section: "profile",
+            wipe: None,
+            reduced: true,
+            tab: Tab::Chat,
+            palette: false,
+            composer: cx.new(|cx| TextInput::multiline("Ask about this folder", 8, cx)),
+            new_file_input: text("New file", cx),
+            space: workspace::Workspace::new(cx),
+            updates: updates::Updates::new(),
+            crew: flow_view::Crew::new(cx),
+            map: map_view::Map::new(cx),
+            activity: activity::Activity::default(),
+            chats: chats::Chats::new(cx),
+            keys: keys_view::Keys::new(cx),
+            order: order_view::Order::default(),
+            local: local_view::Local::new(cx),
+            compact_at: 0.85,
+            picking: Default::default(),
+            model_scroll: Default::default(),
+            syncing: false,
+            pointer: (0., 0.),
+            servers: None,
+            quitting: false,
+            context: None,
+            focus: cx.focus_handle(),
+            cmd,
+            rx,
+            engine: Engine::Ready,
+            project_root: ".".into(),
+            session: None,
+            starting: false,
+            running: HashSet::new(),
+            stopping: false,
+            pending: None,
+            transcripts: HashMap::new(),
+            refreshing: false,
+            hover_row: None,
+            back: Vec::new(),
+            peeking: false,
+            peek_x: Tween::new(0.0, 160),
+            tab_shift: Tween::new(1.0, 160),
+            tab_from: 1.0,
+            sheet_y: Tween::new(0.0, 200),
+            sheet_grab: None,
+            sheet_closing: false,
+            refocus: false,
+            menu_query: text("Search actions", cx),
+            commands: Vec::new(),
+            ecc: None,
+            picture: None,
+            provider: None,
+            aim_last: None,
+            aim_wait: None,
+            lines: Vec::new(),
+            open_tools: HashSet::new(),
+            load_errors: HashMap::new(),
+            model_open: false,
+            model_drop: false,
+            drop_closed: None,
+            model_query: text("Search models", cx),
+            model_free: false,
+            pick: 0,
+            live: false,
+            transcript_scroll: ScrollHandle::new(),
+            sessions: None,
+            hidden: HashSet::new(),
+            collapsing: HashMap::new(),
+            swipe: None,
+            files: None,
+            quick_results: Vec::new(),
+            quick_sent: String::new(),
+            models: Vec::new(),
+            model_idx: 0,
+            carousel: Tween::new(0.0, 320),
+            status: String::new(),
+            status_at: Instant::now(),
+            toasts: Vec::new(),
+            stack_spread: Tween::new(0.0, 200),
+            team_spread: Tween::new(0.0, 260),
+            cards: Vec::new(),
+            next_id: 0,
+            approval: None,
+            question: None,
+            typed: HashSet::new(),
+            usage_report: None,
+            asks: Vec::new(),
+            today_tokens: Tween::new(0.0, 900),
+            today_cost: Tween::new(0.0, 900),
+            logos: LOGOS.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()))),
+            prefs: Prefs::default(),
+            voice: Voice::new(),
+            voice_state: VoiceState::Off,
+            voice_last: String::new(),
+            skills: None,
+            pinned: Vec::new(),
+            skills_open: false,
+            skill_query: text("Search skills", cx),
+            skill_page: 0,
+            skill_source: None,
+            missions: Vec::new(),
+            check_input: text("Check command", cx),
+            rounds: 4,
+            trusted: None,
+            changes: None,
+            diff_of: None,
+            diff_ops: None,
+            quick_open: false,
+            quick_input: text("Type part of a file name", cx),
+            name_input: text("Your name", cx),
+            port: 0,
+        }
+    }
+
+    fn test_shell(cx: &mut TestAppContext) -> (Entity<Shell>, Receiver<Cmd>) {
+        let (cmd, cmds) = channel::<Cmd>();
+        let (_msgs, rx) = channel::<Msg>();
+        let shell = cx.update(|cx| cx.new(|cx| shell_for_test(cx, cmd, rx)));
+        (shell, cmds)
+    }
+
+    #[gpui::test]
+    fn a_prefetch_leaves_the_open_chats_order_and_question_alone(cx: &mut TestAppContext) {
+        let (shell, _cmds) = test_shell(cx);
+        shell.update(cx, |shell, _| {
+            shell.tab = Tab::Chat;
+            shell.session = Some("open".into());
+            shell.order.in_use = true;
+            let stuck = order_view::Stuck::unsent(7, "Fix the tests".into());
+            shell.order.stuck = Some(stuck.clone());
+            shell.question = Some(("Which one?".into(), vec!["a".into(), "b".into()]));
+            let mine = Line { id: 1, who: Who::You, text: "hello".into(), title: String::new(), call: String::new(), ok: None, blocks: None };
+            shell.lines = vec![mine];
+            // Another chat, sent on a picked model, with a question and a failed turn in it.
+            let events = vec![
+                user_event("other", "hello there", false),
+                json!({ "type": "question.asked", "sessionId": "other", "payload": { "question": "Pick one", "options": ["x"] } }),
+                json!({ "type": "agent.settled", "sessionId": "other", "payload": { "ok": false, "error": "stopped", "model": "p/m1", "why": "down" } }),
+            ];
+            shell.take_transcript("other".into(), events, true);
+            assert!(shell.order.in_use, "a prefetch must not clear Automatic on the open chat");
+            assert_eq!(shell.order.stuck.as_ref(), Some(&stuck), "the stuck button stays");
+            assert_eq!(shell.question, Some(("Which one?".into(), vec!["a".into(), "b".into()])), "the pending question stays");
+            assert_eq!(shell.lines.len(), 1, "the lines on screen stay");
+            let kept = shell.transcripts.get("other").expect("the other chat is kept for its click");
+            assert!(kept.iter().any(|line| line.who == Who::You && line.text == "hello there"));
+            // And the other way round: Automatic in the prefetched chat does not turn it on here.
+            shell.order.in_use = false;
+            shell.order.stuck = None;
+            shell.take_transcript("auto-chat".into(), vec![user_event("auto-chat", "hi", true)], true);
+            assert!(!shell.order.in_use, "a prefetch must not turn Automatic on either");
+        });
+    }
+
+    #[gpui::test]
+    fn opening_a_chat_sets_the_order_from_its_last_message(cx: &mut TestAppContext) {
+        let (shell, _cmds) = test_shell(cx);
+        shell.update(cx, |shell, _| {
+            shell.tab = Tab::Chat;
+            shell.session = Some("open".into());
+            shell.models = vec![order_view::auto_row(), model_row("p/m1", "M1")];
+            shell.model_idx = 1;
+            shell.take_transcript("open".into(), vec![user_event("open", "first", true), user_event("open", "second", false)], false);
+            assert!(!shell.order.in_use, "the last message went out on a picked model");
+            shell.take_transcript("open".into(), vec![user_event("open", "first", false), user_event("open", "second", true)], false);
+            assert!(shell.order.in_use, "the last message went out on Automatic");
+            assert_eq!(shell.selected_model().as_deref(), Some(order_view::AUTO), "the model list shows Automatic again");
+        });
+    }
+
+    #[gpui::test]
+    fn try_again_now_sends_the_unsent_message_once_the_models_are_awake(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.tab = Tab::Chat;
+            shell.session = Some("s1".into());
+            shell.models = vec![order_view::auto_row(), model_row("p/m1", "M1")];
+            shell.model_idx = 1;
+            shell.order.in_use = true;
+            shell.order.stuck = Some(order_view::Stuck::unsent(9, "Fix the tests".into()));
+            // The refused message went back into the box.
+            shell.composer.update(cx, |input, cx| input.set_text("Fix the tests", cx));
+            shell.go_on(order_view::AUTO.into(), cx);
+        });
+        match cmds.try_recv() {
+            Ok(Cmd::Side { method, path, what, .. }) => assert_eq!((method, path.as_str(), what.as_str()), ("POST", "/v1/models/order/wake", "order-woken")),
+            _ => panic!("Try again now must ask every model again first"),
+        }
+        assert!(cmds.try_recv().is_err(), "no message goes out before the models are awake");
+        shell.update(cx, |shell, cx| {
+            assert!(shell.order.stuck.as_ref().is_some_and(|stuck| stuck.waking), "the button waits for the wake");
+            shell.order_answer("order-woken", Ok(json!({})), cx);
+        });
+        let mut sent = None;
+        while let Ok(cmd) = cmds.try_recv() {
+            if let Cmd::Send { text, model, .. } = cmd {
+                sent = Some((text, model));
+            }
+        }
+        let (text, model) = sent.expect("the failed message was sent again");
+        assert_eq!((text.as_str(), model.as_str()), ("Fix the tests", "auto"), "the same message goes out on Automatic");
+        shell.update(cx, |shell, cx| {
+            assert!(shell.order.stuck.is_none(), "the button is gone once the message is on its way");
+            assert_eq!(shell.composer.read(cx).text(), "", "the words left the box with the message");
+            assert!(shell.lines.iter().any(|line| line.who == Who::You && line.text == "Fix the tests"));
+            assert!(shell.starting && shell.pending.is_some());
+            assert_eq!(shell.selected_model().as_deref(), Some(order_view::AUTO));
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_wake_keeps_the_button_and_a_failed_turn_goes_on(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.tab = Tab::Chat;
+            shell.session = Some("s1".into());
+            shell.models = vec![order_view::auto_row(), model_row("p/m1", "M1")];
+            shell.order.in_use = true;
+            shell.order.stuck = Some(order_view::Stuck::after(4, order_view::AUTO.into()));
+            shell.go_on(order_view::AUTO.into(), cx);
+        });
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::Side { path, .. }) if path == "/v1/models/order/wake"));
+        shell.update(cx, |shell, cx| shell.order_answer("order-woken", Err("offline (502)".into()), cx));
+        shell.update(cx, |shell, _| {
+            let stuck = shell.order.stuck.as_ref().expect("the button stays after a failed wake");
+            assert!(!stuck.waking, "it can be used again");
+            assert_eq!(stuck.say, order_view::CONTINUE);
+        });
+        assert!(cmds.try_recv().is_err(), "nothing was sent");
+        shell.update(cx, |shell, cx| shell.go_on(order_view::AUTO.into(), cx));
+        assert!(matches!(cmds.try_recv(), Ok(Cmd::Side { path, .. }) if path == "/v1/models/order/wake"), "the second click asks every model again");
+        shell.update(cx, |shell, cx| shell.order_answer("order-woken", Ok(json!({})), cx));
+        shell.update(cx, |shell, _| {
+            assert!(shell.order.stuck.is_none());
+            assert!(shell.lines.iter().any(|line| line.who == Who::You && line.text == order_view::CONTINUE));
+            assert!(shell.pending.as_ref().is_some_and(|(_, text)| text == order_view::CONTINUE));
+        });
+    }
+
+    #[gpui::test]
+    fn a_retry_the_engine_cannot_take_keeps_the_button_and_puts_the_words_in_the_box(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.tab = Tab::Chat;
+            shell.session = Some("s1".into());
+            shell.models = vec![order_view::auto_row(), model_row("p/m1", "M1")];
+            shell.order.in_use = true;
+            shell.starting = true; // a turn is still running
+            shell.order.stuck = Some(order_view::Stuck::unsent(9, "Fix the tests".into()));
+            shell.go_on(order_view::AUTO.into(), cx);
+        });
+        let _ = cmds.try_recv();
+        shell.update(cx, |shell, cx| shell.order_answer("order-woken", Ok(json!({})), cx));
+        shell.update(cx, |shell, cx| {
+            assert!(shell.order.stuck.is_some(), "nothing was sent, so the button stays");
+            assert_eq!(shell.composer.read(cx).text(), "Fix the tests", "the words wait in the box");
+            assert!(shell.starting);
+            assert!(!shell.lines.iter().any(|line| line.who == Who::You));
+        });
+    }
 }

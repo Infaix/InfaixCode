@@ -724,22 +724,7 @@ impl Shell {
                     })),
                     )
                     .child(div().flex_1())
-                    .when_some(self.context, |el, (used, limit)| {
-                        let part = (used / limit.max(1.)).clamp(0., 1.) as f32;
-                        let color = if part > 0.85 { t.danger } else { t.accent };
-                        el.child(
-                            div()
-                                .id("context")
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .text_size(px(12.))
-                                .text_color(t.muted)
-                                .tooltip(tip(t, &format!("This conversation uses {used:.0} of {limit:.0} tokens. Older parts are summarised before it fills up.")))
-                                .child(div().w(px(46.)).child(widgets::progress_bar(t, part, color)))
-                                .child(format!("{:.0}%", part * 100.)),
-                        )
-                    }),
+                    .children(self.context_meter(t, cx)),
             )
             .child(if self.chats.open { self.past_agents(t, cx) } else { self.transcript(t, true, cx) })
             .children(self.approval_bar(t, cx))

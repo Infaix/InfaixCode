@@ -292,6 +292,8 @@ impl Shell {
     fn lines_from(&mut self, events: &[Value]) -> Vec<Line> {
         let shown = std::mem::take(&mut self.lines);
         let (live, approval, status) = (std::mem::take(&mut self.live), self.approval.take(), self.status.clone());
+        // Replay runs through the code for live events: the open chat's order and pending question stay as they are.
+        let (question, in_use, stuck) = (self.question.take(), self.order.in_use, self.order.stuck.take());
         for event in events {
             let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
             if kind != "todo.updated" && !kind.starts_with("approval.") {
@@ -302,6 +304,9 @@ impl Shell {
         self.live = live;
         self.approval = approval;
         self.status = status;
+        self.question = question;
+        self.order.in_use = in_use;
+        self.order.stuck = stuck;
         std::mem::replace(&mut self.lines, shown)
     }
 
@@ -322,6 +327,8 @@ impl Shell {
             self.lines = fresh;
             self.transcript_scroll.scroll_to_bottom();
         }
+        // The chat you open uses Automatic again when its last message did.
+        self.order.in_use = order_view::Order::last_sent_auto(&events);
         self.model_of_agent();
         for event in &events {
             let kind = event.get("type").and_then(Value::as_str).unwrap_or("");

@@ -1,6 +1,6 @@
 // Reads a provider's streamed completion: hands text on as it arrives and assembles the whole reply for accounting.
 import { ApiError, ErrorCodes } from "#contracts";
-import { failureOf } from "./failure.ts";
+import { failureOfError } from "./failure.ts";
 
 export interface StreamHooks {
   onText: (text: string) => void;
@@ -30,7 +30,7 @@ export class CompletionAssembler {
   add(chunk: Record<string, unknown>): string {
     if (chunk.error) {
       const error = chunk.error as { message?: unknown };
-      throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider failed mid-reply: ${typeof error.message === "string" ? error.message : JSON.stringify(chunk.error).slice(0, 400)}`, 502, failureOf(Number((error as { code?: unknown }).code), JSON.stringify(chunk.error)));
+      throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider failed mid-reply: ${typeof error.message === "string" ? error.message : JSON.stringify(chunk.error).slice(0, 400)}`, 502, failureOfError(chunk.error, JSON.stringify(chunk.error)));
     }
     if (chunk.usage && typeof chunk.usage === "object") this.usage = chunk.usage as Record<string, unknown>;
     const choice = (Array.isArray(chunk.choices) ? chunk.choices[0] : undefined) as Record<string, unknown> | undefined;
@@ -111,6 +111,6 @@ export async function readCompletionStream(body: AsyncIterable<Uint8Array>, hook
     if (done) break;
   }
   if (buffer && !done) readLine(buffer);
-  if (!done && !reply.complete) throw new ApiError(ErrorCodes.PROVIDER_ERROR, "the provider's reply stopped before it was complete", 502);
+  if (!done && !reply.complete) throw new ApiError(ErrorCodes.PROVIDER_ERROR, "the provider's reply stopped before it was complete", 502, { why: "down", answered: true });
   return reply.result();
 }

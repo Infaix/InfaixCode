@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import type { ChildProcess, StdioOptions } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export interface SpawnOptions {
@@ -36,6 +37,14 @@ export function shellCommand(command: string): { file: string; args: string[]; w
     return { file: process.env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${command}"`], windowsVerbatimArguments: true };
   }
   return { file: "/bin/sh", args: ["-c", command], windowsVerbatimArguments: false };
+}
+
+/** The command of a local model app: on PATH, or where its installer puts it (apps on a Mac start with a short PATH). */
+export function localProgram(kind: "lmstudio" | "ollama"): string | undefined {
+  const home = os.homedir();
+  if (kind === "lmstudio") return findProgram("lms", [process.env.PATH ?? process.env.Path ?? "", path.join(home, ".lmstudio", "bin")].join(path.delimiter));
+  const usual = isWindows() ? [path.join(process.env.LOCALAPPDATA ?? home, "Programs", "Ollama")] : ["/opt/homebrew/bin", "/usr/local/bin", "/Applications/Ollama.app/Contents/Resources"];
+  return findProgram("ollama", [process.env.PATH ?? process.env.Path ?? "", ...usual].join(path.delimiter));
 }
 
 /**

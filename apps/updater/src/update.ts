@@ -304,10 +304,11 @@ function recorded(name: string): { pid?: number; port?: number; token?: string }
   }
 }
 
-const WORKING = "The new version is ready, but an agent is still working. Let it finish or stop it, then close InfaixCode and open it again.";
-
-/** Stops the engine and gate of this InfaixCode home, then takes a backup. The next app start runs the new version. */
-export async function finish(label: string, report: Report): Promise<string> {
+/**
+ * Stops the engine and gate of this InfaixCode home. An engine from before it could be asked to stop answers "old" and
+ * keeps running, because it cannot say whether an agent is working; `force` ends that one anyway.
+ */
+export async function stopEngine(report: Report, force = false): Promise<"stopped" | "working" | "refused" | "old"> {
   report("stop", "Stopping the engine");
   const engine = recorded("engine.json");
   const gate = recorded("gate.json");
@@ -322,12 +323,21 @@ export async function finish(label: string, report: Report): Promise<string> {
       // It may close before it answers. One that is still there did not agree.
       if (await answers(engine.port, "infaix-engine")) status = -1;
     }
-    if (status === 409) throw new Error(WORKING);
-    if (status !== 0 && status !== 200) throw new Error("The new version is ready, but the engine did not agree to stop. Close InfaixCode and its engine, then open it again.");
+    if (status === 409) return "working";
+    if (status === 404 && !force) return "old";
+    if (status !== 0 && status !== 200 && status !== 404) return "refused";
     // A recorded id is only trusted while that engine answers: the number may belong to another program by now.
     await stopProcess(engine.pid);
   }
   if (gateUp) await stopProcess(gate.pid);
+  return "stopped";
+}
+
+/** Stops the engine and gate of this InfaixCode home, then takes a backup. The next app start runs the new version. */
+export async function finish(label: string, report: Report): Promise<string> {
+  const answer = await stopEngine(report);
+  if (answer === "working") throw new Error("The new version is ready, but an agent is still working. Let it finish or stop it, then close InfaixCode and open it again.");
+  if (answer !== "stopped") throw new Error("The new version is ready, but the engine did not agree to stop. Close InfaixCode and its engine, then open it again.");
   report("backup", "Backing up your data");
   return backup(label);
 }

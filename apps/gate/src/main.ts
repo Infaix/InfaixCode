@@ -22,6 +22,8 @@ import { checkBudget, settleUnfinished, recordUsage, release, reserve, increment
 import { resolveProviderKey, resolveRowKey } from "./credentials.ts";
 import { PROVIDER_KIND, checkKey, clampMaxTokens, forwardBody, parseFill, parseGrant } from "./validate.ts";
 import { AutoSync } from "./autosync.ts";
+import { connectLocal, download, isLocalKind, localRoom, localView, lookUp, readyLocal, stopDownload } from "./local.ts";
+import type { LocalKind } from "./local.ts";
 import { Pace, planAllowed, setProviderPlan } from "./plan.ts";
 import { listCatalog, removeProviderKey, requireOwnKey, saveProviderKey, storeKey } from "./accounts.ts";
 import {
@@ -251,6 +253,24 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     sendJson(res, 200, { ok: true });
     return;
   }
+  if (action === "local") {
+    const what = segments[2];
+    const body = method === "POST" ? await readBody(req) : {};
+    if (method === "GET" && !what) return sendJson(res, 200, await localView(db));
+    if (method === "POST" && what === "connect" && isLocalKind(String(body.kind))) {
+      return sendJson(res, 200, { ok: true, models: await syncProvider(await connectLocal(db, String(body.kind) as LocalKind)) });
+    }
+    if (method === "POST" && what === "look") return sendJson(res, 200, await lookUp(String(body.name ?? "")));
+    if (method === "POST" && what === "download") {
+      // The new model shows up in the list by itself.
+      const finished = (kind: LocalKind) => void connectLocal(db, kind).then(syncProvider).catch(() => undefined);
+      return sendJson(res, 202, await download(db, { kind: String(body.kind), pick: body.pick, repo: body.repo, quant: body.quant }, finished));
+    }
+    if (method === "DELETE" && what) {
+      stopDownload(what);
+      return sendJson(res, 200, { ok: true });
+    }
+  }
   if (action === "models" && method === "GET") {
     sendJson(res, 200, listModelRows(db));
     return;
@@ -276,9 +296,13 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     const parentSessionId = typeof body.parentSessionId === "string" ? body.parentSessionId : undefined;
     createRouteToken(db, String(body.sessionId), token, budgetUsd, parentSessionId);
     // The engine sizes the conversation to this; absent means unknown.
-    const contextTokens = typeof body.model === "string" ? contextTokensFor(db, body.model) : undefined;
+    const room = async (model: string) => {
+      const row = resolveRoute(db, model);
+      return (row && (await localRoom(row.kind, row.base_url, row.model))) || contextTokensFor(db, model);
+    };
+    const contextTokens = typeof body.model === "string" ? await room(body.model) : undefined;
     const others = Array.isArray(body.others) ? body.others.filter((model): model is string => typeof model === "string") : [];
-    sendJson(res, 201, { token, contextTokens, otherTokens: others.map((model) => contextTokensFor(db, model) ?? null) });
+    sendJson(res, 201, { token, contextTokens, otherTokens: await Promise.all(others.map(async (model) => (await room(model)) ?? null)) });
     return;
   }
   if (action === "routes" && method === "DELETE" && segments[2]) {
@@ -452,6 +476,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
       if (Date.now() - lastWrite > 5_000) write(": working\n\n");
     },
   };
+  let localDone = () => undefined as void;
   try {
     const account = { kind: route.kind, baseUrl: route.base_url, apiKey: key.value };
     // Before every attempt, so repeats count too.
@@ -461,9 +486,12 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
       if (wait > 0) await sleep(wait, controller.signal);
     };
     if (fill) await pace?.();
+    // A local model may have to be loaded first. Suggestions are short, so they take it as it is.
+    const ready = fill ? undefined : await readyLocal(account, route.model, controller.signal);
+    if (ready) localDone = ready.done;
     const result = fill
       ? await fillIn(route.kind, account, route.model, fill, maxTokens, controller.signal)
-      : await chat(route.kind, account, forwardBody(body, route.model, maxTokens), controller.signal, routeToken.session_id, body.stream ? hooks : undefined, pace);
+      : await chat(route.kind, account, forwardBody(body, ready?.model ?? route.model, maxTokens), controller.signal, routeToken.session_id, body.stream ? hooks : undefined, pace);
     const usage = (result.json.usage ?? {}) as Record<string, unknown>;
     const inputTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || Math.ceil(promptChars / 4);
     const outputTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || estimateOutputTokens(result.json);
@@ -529,6 +557,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     }
     throw err;
   } finally {
+    localDone();
     res.off("close", onClose);
   }
 }

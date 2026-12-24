@@ -7,10 +7,11 @@ use widgets::{control, radio, step_button, toggle};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Key, name, what it is for, and more words the search finds it by.
-const SECTIONS: [(&str, &str, &str, &str); 17] = [
+const SECTIONS: [(&str, &str, &str, &str); 18] = [
     ("profile", "Profile", "How you appear in the app", "name avatar initials"),
-    ("apikeys", "API keys", "Connect the services your models come from", "provider nvidia openrouter openai deepseek opencode ollama token paste account"),
-    ("models", "Models", "Your default and your favourites", "provider default star"),
+    ("apikeys", "API keys", "Connect the services your models come from", "provider nvidia openrouter openai deepseek opencode token paste account"),
+    ("local", "Local models", "Free models that run on this computer", "ollama lm studio lmstudio gguf hugging face download offline iteracoder"),
+    ("models", "Models", "Your default and your favourites", "provider default star automatic order compact summarise context"),
     ("appearance", "Appearance", "Theme, motion and text size", "dark light system colour color font"),
     ("editor", "Editor", "How code looks and behaves", "font tab indent spaces line numbers minimap brackets guides language server"),
     ("files", "Files", "Saving and tidying", "auto save trim whitespace newline"),
@@ -146,7 +147,7 @@ impl Shell {
             .child(self.switch_row(t, "Suggest code while typing", "Sends the code around your cursor to the model below each time you pause. Up to $0.25 a day, inside your daily limit.", self.prefs.suggest, |p| p.suggest = !p.suggest, cx))
             .child(self.setting_row(t, "Model", "Small coding models answer fastest. Models under ollama/ run on this computer, so your code stays here and costs nothing.", div()))
             .child(models)
-            .child(div().py(px(8.)).text_size(px(12.)).text_color(t.muted).child("For a local model, install Ollama and run: ollama pull qwen2.5-coder:1.5b. Files named like keys or .env are never sent."))
+            .child(div().py(px(8.)).text_size(px(12.)).text_color(t.muted).child("For a local one, download Qwen2.5 Coder 1.5B under Local models. It needs Ollama. Files named like keys or .env are never sent."))
             .children(self.studio.quiet.clone().map(|why| div().py(px(4.)).text_size(px(12.)).text_color(t.muted).child(format!("Last answer: {why}"))))
             .into_any_element()
     }
@@ -489,6 +490,7 @@ impl Shell {
                             cx.notify();
                         }))),
                     ))
+                    .child(self.compact_setting(t, cx))
                     .child(self.order_section(t, cx))
                     .child(div().pt(px(18.)).pb(px(4.)).font_weight(FontWeight::SEMIBOLD).child("Favourites"))
                     .when(self.prefs.favourites.is_empty(), |el| el.child(div().text_size(px(13.)).text_color(t.muted).child("None yet. Press the star beside a model in the model list, and it stays on top there.")))
@@ -496,6 +498,7 @@ impl Shell {
                     .into_any_element()
             }
             "apikeys" => self.keys_section(t, cx),
+            "local" => self.local_section(t, cx),
             "spend" => div()
                 .flex()
                 .flex_col()

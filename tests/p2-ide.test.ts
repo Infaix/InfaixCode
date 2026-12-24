@@ -267,6 +267,7 @@ describe("suggestions ahead of the cursor", () => {
     fs.mkdirSync(gateHome);
     provider = createServer((req, res) => {
       if (req.url === "/api/tags") return res.end(JSON.stringify({ models: [{ name: "m" }, { name: "chatty" }] }));
+      if (req.url === "/api/show") return void res.writeHead(404).end("{}");
       let raw = "";
       req.on("data", (chunk) => (raw += chunk));
       req.on("end", () => {

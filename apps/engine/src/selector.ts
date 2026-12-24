@@ -5,22 +5,24 @@ import type { Why } from "#contracts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-/** Without a time from the provider. The last three only change when a list, key or plan does, which wakes them. */
-const REST_MS: Record<Exclude<Why, "your_limit">, number> = { busy: MINUTE, used_up: HOUR, down: 5 * MINUTE, key_refused: 6 * HOUR, gone: 6 * HOUR, not_allowed: 6 * HOUR };
+/** How long a model rests when the provider gave no time. The other reasons rest until a list, key or plan changes. */
+const REST_MS: Record<"busy" | "used_up" | "down", number> = { busy: MINUTE, used_up: HOUR, down: 5 * MINUTE };
+/** Reasons only a model sync, key change or plan change can fix; they have no time to come back. */
+const UNTIL_WAKE: ReadonlySet<Why> = new Set<Why>(["key_refused", "gone", "not_allowed"]);
 
 export const MAX_ORDER = 12;
 
 export interface RestingModel {
   model: string;
   why?: Why;
-  /** When it can be asked again. */
+  /** When it can be asked again. Absent when it waits for a sync, key or plan change. */
   until?: string;
   /** The same as a time of day on this computer. */
   time?: string;
 }
 
 export class Selector {
-  private resting = new Map<string, { why: Why; until: number }>();
+  private resting = new Map<string, { why: Why; until?: number }>();
   private busyInARow = new Map<string, number>();
 
   /** The models that can be asked now, in the user's order. */
@@ -31,7 +33,9 @@ export class Selector {
   state(order: string[], now = Date.now()): RestingModel[] {
     return [...new Set(order)].map((model) => {
       const rest = this.resting.get(model);
-      if (!rest || rest.until <= now) return { model };
+      if (!rest) return { model };
+      if (rest.until === undefined) return { model, why: rest.why };
+      if (rest.until <= now) return { model };
       const until = new Date(rest.until).toISOString();
       return { model, why: rest.why, until, time: timeText(until) };
     });
@@ -43,7 +47,11 @@ export class Selector {
     const inARow = why === "busy" ? (this.busyInARow.get(model) ?? 0) + 1 : 0;
     this.busyInARow.set(model, inARow);
     const said = retryAt ? Date.parse(retryAt) : NaN;
-    const until = said > now ? Math.min(said, now + 24 * HOUR) : now + (inARow >= 3 ? HOUR : REST_MS[why]);
+    const until = UNTIL_WAKE.has(why) ? undefined : said > now ? Math.min(said, now + 24 * HOUR) : now + (inARow >= 3 ? HOUR : REST_MS[why as keyof typeof REST_MS]);
+    // Two runs can report on the same model at once: the longer rest wins, and a rest with no time is the longest.
+    const old = this.resting.get(model);
+    const current = old && (old.until === undefined || old.until > now) ? old : undefined;
+    if (current && (current.until === undefined || (until !== undefined && until <= current.until))) return;
     this.resting.set(model, { why, until });
   }
 
@@ -53,7 +61,13 @@ export class Selector {
     this.busyInARow.delete(model);
   }
 
+  /** A list, key or plan changed: the models that waited for that can be asked again. Timed rests stay. */
   wake(): void {
+    for (const [model, rest] of this.resting) if (UNTIL_WAKE.has(rest.why)) this.resting.delete(model);
+  }
+
+  /** "Try again now": ask every model again, also those that said to wait. */
+  wakeAll(): void {
     this.resting.clear();
     this.busyInARow.clear();
   }

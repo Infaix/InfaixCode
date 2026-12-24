@@ -94,6 +94,8 @@ interface CompactionOptions {
   task?: string;
   summarize: (prompt: string, transcript: string) => Promise<string>;
   preCompact?: () => Promise<string | void>;
+  /** The most characters the summarising model can take at once. */
+  maxChars?: number;
 }
 
 export interface CompactionResult {
@@ -152,21 +154,6 @@ export async function compactMessages(
     };
   }
 
-  // Render the messages to compact into a transcript
-  const toCompact = messages.slice(systemEndIdx, adjustedStartIdx);
-  const transcript = toCompact
-    .map((msg) => {
-      let line = `${msg.role}: ${headTail(msg.content ?? "", 6_000)}`;
-      if (msg.tool_calls) {
-        line += ` [tools: ${JSON.stringify(msg.tool_calls).slice(0, 400)}]`;
-      }
-      if (msg.tool_call_id) {
-        line += ` [tool_call_id: ${msg.tool_call_id}]`;
-      }
-      return line;
-    })
-    .join("\n");
-
   // Build the prompt for summarization
   let prompt = COMPACTION_PROMPT;
   if (opts.focus) {
@@ -178,6 +165,31 @@ export async function compactMessages(
       prompt += `\n\nAdditional context:\n${preCompactText}`;
     }
   }
+
+  // Render the messages to compact into a transcript
+  const toCompact = messages.slice(systemEndIdx, adjustedStartIdx);
+  const render = (perMessage: number) =>
+    toCompact
+      .map((msg) => {
+        let line = `${msg.role}: ${headTail(msg.content ?? "", perMessage)}`;
+        if (msg.tool_calls) {
+          line += ` [tools: ${JSON.stringify(msg.tool_calls).slice(0, Math.min(400, perMessage))}]`;
+        }
+        if (msg.tool_call_id) {
+          line += ` [tool_call_id: ${msg.tool_call_id}]`;
+        }
+        return line;
+      })
+      .join("\n");
+  // The model that writes the summary has a limit too, and can be much smaller than the one that filled the
+  // conversation. Shorten every message before dropping any.
+  const most = Math.max(2_000, (opts.maxChars ?? Infinity) - prompt.length);
+  let transcript = render(6_000);
+  for (const perMessage of [2_000, 700, 250]) {
+    if (transcript.length <= most) break;
+    transcript = render(perMessage);
+  }
+  if (transcript.length > most) transcript = headTail(transcript, most);
 
   // Call the summarizer
   let summary = (await opts.summarize(prompt, transcript)).trim();

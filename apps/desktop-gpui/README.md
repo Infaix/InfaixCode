@@ -90,6 +90,7 @@ The Update button appears in the title bar when GitHub has something new. Settin
 - It only moves forward to what GitHub has. It stops and says why when you edited a file the update changes, or have commits GitHub does not.
 - A version that does not build is undone, and the old program is put back. An update that was cut off (a crash, a power cut) is cleaned up the next time the app looks for updates.
 - One update runs at a time, and the engine is not stopped while an agent works.
+- The engine keeps running when you close the window. When it is older than the code on disk, a **Restart engine** button appears in the title bar.
 - Before the new version opens your data, sessions, settings and the spend record are copied to `~/.infaix/backups` (the last five are kept). Keys are never copied.
 
 ## Team flows
@@ -105,6 +106,10 @@ Settings, Tools turns on a browser for agents ([Playwright MCP](https://github.c
 The button in the message box opens a dropdown: favourites, recent ones, then each provider. "Compare prices" (Ctrl+Shift+M) opens the full list. An agent you open again goes on with the model it used last.
 
 **Automatic** is the first line of the dropdown. It uses the order you set in Settings, Models: when one model reaches its limit or cannot answer, the next one goes on with the same chat, and a line says so. Finished steps are not repeated. The next provider gets the whole conversation. Pay-per-use models are never used this way, and your own spending caps still stop everything. A model you picked yourself never changes on its own; the app offers "Go on with" instead.
+
+**Local models** (Settings) connects LM Studio and Ollama, starting them when they are installed but not running. It lists a few models worth trying with their download size, and takes any Hugging Face name with GGUF in it. They are free, so they can stand last in your order for when everything online is used up. The app gives them 32k tokens of room for a conversation; a model you loaded yourself in LM Studio is used as you loaded it.
+
+The small meter beside Send shows how full the conversation is. Older messages are summarised by themselves at 85% (Settings, Models), or when you press the meter.
 
 NVIDIA and OpenCode Go need one switch under Settings, API keys ("I have free access", "I pay for this plan") before their models are used. Leave "Use balance" off at OpenCode: with it on, they charge you after the limit, and the app cannot see that.
 

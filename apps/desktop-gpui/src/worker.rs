@@ -1,6 +1,6 @@
 //! Engine I/O off the UI thread. The shell sends `Cmd`s and drains `Msg`s on a timer,
 //! so a slow or hung engine never freezes the window.
-use crate::discovery::ensure_engine;
+use crate::discovery::{engine_is_old, ensure_engine};
 use crate::http::{Client, json_str};
 use crate::sse::spawn_sse;
 use serde::{Deserialize, Serialize};
@@ -144,6 +144,8 @@ pub enum Msg {
     Changes { session: String, files: Vec<ChangeRow> },
     Trusted { trusted: bool },
     TrustState(bool),
+    /// The running engine or gate started before the code on disk was last changed.
+    OldEngine,
     Done(String),
     Event(Value),
     Error(String),
@@ -161,6 +163,12 @@ pub fn start() -> (Sender<Cmd>, Receiver<Msg>) {
             }
         };
         let _ = msg_tx.send(Msg::Ready { port: discovery.port });
+        let old = msg_tx.clone();
+        thread::spawn(move || {
+            if engine_is_old() {
+                let _ = old.send(Msg::OldEngine);
+            }
+        });
         let (event_tx, event_rx) = mpsc::channel::<Value>();
         // Only what happens from now on: the lists are asked for on their own.
         spawn_sse(discovery.port, discovery.token.clone(), Some("now".into()), event_tx);

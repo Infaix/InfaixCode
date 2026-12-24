@@ -48,7 +48,7 @@ pub(crate) fn read_providers(body: &Value) -> Vec<Provider> {
         .into_iter()
         .flatten()
         // The offline test model has nothing to set up, and the custom kind needs an address, not only a key.
-        .filter(|row| !matches!(row["kind"].as_str(), None | Some("echo" | "openai-compatible")))
+        .filter(|row| !matches!(row["kind"].as_str(), None | Some("echo" | "openai-compatible" | "lmstudio" | "ollama")))
         .map(|row| Provider {
             kind: text(row, "kind"),
             name: text(row, "name"),
@@ -136,7 +136,7 @@ impl Shell {
     }
 
     /// Answers to requests that run beside the others.
-    pub(crate) fn side_answer(&mut self, what: String, answer: Result<Value, String>) {
+    pub(crate) fn side_answer(&mut self, what: String, answer: Result<Value, String>, cx: &mut Context<Self>) {
         let (what, kind) = what.split_once(' ').map(|(what, kind)| (what.to_string(), kind.to_string())).unwrap_or((what, String::new()));
         self.keys.busy.remove(&kind);
         match (what.as_str(), answer) {
@@ -144,7 +144,14 @@ impl Shell {
                 self.load_errors.remove("keys");
                 self.keys.list = Some(read_providers(&body));
             }
-            ("order" | "order-tried" | "order-woken", answer) => self.order_answer(&what, answer),
+            ("order" | "order-tried" | "order-woken", answer) => self.order_answer(&what, answer, cx),
+            (local, answer) if local == "local" || local.starts_with("local-") => self.local_answer(local, answer),
+            ("settings", Ok(body)) => self.compact_at = body["compactAt"].as_f64().unwrap_or(self.compact_at),
+            ("settings", Err(err)) => self.toast(format!("The setting was not saved: {err}"), Tone::Danger),
+            ("compacted", Err(err)) => {
+                self.starting = false;
+                self.fail_note(format!("The conversation was not summarised. {err}"));
+            }
             ("plans", Ok(body)) => {
                 let row = |row: &Value| Some((row["kind"].as_str()?.to_string(), (row["id"].as_str()?.to_string(), row["plan"].as_bool().unwrap_or(false))));
                 self.keys.plans = body.as_array().into_iter().flatten().filter(|row| row["planAllowed"].as_bool() == Some(true)).filter_map(row).collect();
@@ -262,6 +269,15 @@ impl Shell {
             .flex()
             .flex_col()
             .child(list)
+            .child(self.setting_row(
+                t,
+                "Models on this computer",
+                "LM Studio and Ollama need no key.",
+                ghost(t, "go-local", "Local models").on_click(cx.listener(|this, _, _, cx| {
+                    this.section = "local";
+                    cx.notify();
+                })),
+            ))
             .child(self.setting_row(
                 t,
                 "Where keys are kept",

@@ -73,7 +73,9 @@ export function emptyUsage(model: string): AgentUsage {
 function applyChunk(turn: GateTurn, chunk: Record<string, unknown>): void {
   if (chunk.error) {
     const error = chunk.error as { message?: unknown; details?: Failure };
-    throw new GateError(502, typeof error === "object" && typeof error.message === "string" ? error.message : JSON.stringify(chunk.error), error?.details ?? {});
+    // No details at all means the reply could not finish; an empty object is the gate saying the request itself was wrong.
+    const failure: Failure = error && typeof error === "object" && error.details ? error.details : { why: "down" };
+    throw new GateError(502, typeof error === "object" && typeof error.message === "string" ? error.message : JSON.stringify(chunk.error), failure);
   }
   const choice = ((chunk.choices ?? []) as Array<Record<string, unknown>>)[0] ?? {};
   if (typeof choice.finish_reason === "string") turn.finishReason = choice.finish_reason;
@@ -129,7 +131,14 @@ export async function callGate(
   const turn: GateTurn = { content: "", toolCalls: [], usage: emptyUsage(opts.model) };
   const contentType = response.headers.get("content-type") ?? "";
   if (!contentType.includes("text/event-stream") || !response.body) {
-    applyChunk(turn, (await response.json()) as Record<string, unknown>);
+    let json: Record<string, unknown>;
+    try {
+      json = (await response.json()) as Record<string, unknown>;
+    } catch {
+      // The body of the reply broke off or was unreadable: another model may go on.
+      throw new GateError(502, "the reply stopped before it was complete", { why: "down" });
+    }
+    applyChunk(turn, json);
     if (turn.content) onText(turn.content);
     turn.toolCalls = turn.toolCalls.filter(Boolean);
     return turn;
@@ -154,14 +163,20 @@ export async function callGate(
   };
   const decoder = new TextDecoder();
   let buffer = "";
-  for await (const value of response.body as unknown as AsyncIterable<Uint8Array>) {
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    lines.forEach(readLine);
+  try {
+    for await (const value of response.body as unknown as AsyncIterable<Uint8Array>) {
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      lines.forEach(readLine);
+    }
+  } catch (err) {
+    // The gate or the provider dropped the connection mid-reply: the model could not finish, so the next one may go on.
+    if (err instanceof GateError) throw err;
+    throw new GateError(502, "the reply stopped before it was complete", { why: "down" });
   }
   if (buffer) readLine(buffer);
-  if (!finished && !turn.finishReason) throw new GateError(502, "the reply stopped before it was complete");
+  if (!finished && !turn.finishReason) throw new GateError(502, "the reply stopped before it was complete", { why: "down" });
   turn.toolCalls = turn.toolCalls.filter(Boolean);
   return turn;
 }

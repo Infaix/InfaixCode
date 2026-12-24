@@ -299,6 +299,7 @@ describe("gate replies", () => {
     let reached = false;
     const provider = createServer((req, res) => {
       if (req.url === "/api/tags") return res.end(JSON.stringify({ models: [{ name: "m" }] }));
+      if (req.url === "/api/show") return void res.writeHead(404).end("{}");
       req.resume();
       if (hang) return void (res.on("close", () => (cancelled = true)), (reached = true));
       res.end(JSON.stringify(say("cut", "length")));

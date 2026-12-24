@@ -56,6 +56,70 @@ describe("the loop and the next model", () => {
     assert.deepEqual(asked, ["x/big"]);
   });
 
+  it("goes on when a stream ends before its finish marker", async () => {
+    const asked: string[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      const model = JSON.parse(String(init.body)).model;
+      asked.push(model);
+      const lines = model === "x/big" ? [{ choices: [{ delta: {} }] }] : [{ choices: [{ delta: { content: "ok" } }] }, { choices: [{ delta: {}, finish_reason: "stop" }] }, "[DONE]"];
+      return new Response(lines.map((line) => `data: ${typeof line === "string" ? line : JSON.stringify(line)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+    const events: any[] = [];
+    const result = await run({ fallbacks: [{ model: "x/small" }] }, events);
+    assert.equal(result.text, "ok");
+    assert.deepEqual(asked, ["x/big", "x/small"]);
+    const switched = events.find((event) => event.type === "model.switched")?.payload;
+    assert.deepEqual([switched.from, switched.to, switched.why], ["x/big", "x/small", "down"]);
+  });
+
+  it("names the model and why when the reply's body breaks off while it is read", async () => {
+    for (const [type, first] of [
+      ["text/event-stream", `data: ${JSON.stringify({ choices: [{ delta: { content: "half an ans" } }] })}\n\n`],
+      ["application/json", '{"choices":[{"message":{"content":"half'],
+    ] as const) {
+      let sent = false;
+      globalThis.fetch = (async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (sent) return controller.error(new Error("terminated"));
+              sent = true;
+              controller.enqueue(new TextEncoder().encode(first));
+            },
+          }),
+          { headers: { "content-type": type } },
+        )) as typeof fetch;
+      await assert.rejects(run({}), (err: any) => err.model === "x/big" && err.failure.why === "down");
+    }
+  });
+
+  it("keeps the gate's empty reason for a request error, and does not switch", async () => {
+    const asked: string[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      asked.push(JSON.parse(String(init.body)).model);
+      const lines = [{ choices: [{ delta: { content: "part" } }] }, { error: { message: "This model's maximum context length is 8192 tokens", details: {} } }];
+      return new Response(lines.map((line) => `data: ${JSON.stringify(line)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+    await assert.rejects(run({ fallbacks: [{ model: "x/small" }] }), (err: any) => err.why === undefined && err.status === 502);
+    assert.deepEqual(asked, ["x/big"]);
+  });
+
+  it("calls an error chunk with no details down, so the next model goes on", async () => {
+    const asked: string[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      const model = JSON.parse(String(init.body)).model;
+      asked.push(model);
+      if (model === "x/big") return new Response(`data: ${JSON.stringify({ error: { message: "upstream exploded" } })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+      return say("ok");
+    }) as typeof fetch;
+    const events: any[] = [];
+    const result = await run({ fallbacks: [{ model: "x/small" }] }, events);
+    assert.equal(result.text, "ok");
+    assert.deepEqual(asked, ["x/big", "x/small"]);
+    const switched = events.find((event) => event.type === "model.switched")?.payload;
+    assert.deepEqual([switched.from, switched.to, switched.why], ["x/big", "x/small", "down"]);
+  });
+
   it("tells what the provider said without the wrapping", () => {
     const wrapped = `gate 502: ${JSON.stringify({ error: { code: "PROVIDER_ERROR", message: `provider returned 429: ${JSON.stringify({ error: { message: "Monthly usage limit reached" } })}` } })}`;
     assert.equal(ownWords(wrapped), "Monthly usage limit reached");

@@ -28,7 +28,7 @@ export class ApiError extends Error {
 /** Why a model did not answer. All but `your_limit` leave room for another model; none means the request itself was at fault. */
 export type Why = "busy" | "used_up" | "key_refused" | "gone" | "down" | "not_allowed" | "your_limit";
 
-const PROVIDERS: Record<string, string> = { "opencode-go": "OpenCode Go", openrouter: "OpenRouter", nvidia: "NVIDIA", deepseek: "DeepSeek", openai: "OpenAI", ollama: "Ollama", experiential: "Experiential Labs" };
+const PROVIDERS: Record<string, string> = { "opencode-go": "OpenCode Go", openrouter: "OpenRouter", nvidia: "NVIDIA", deepseek: "DeepSeek", openai: "OpenAI", ollama: "Ollama", lmstudio: "LM Studio", experiential: "Experiential Labs" };
 
 /** "nvidia/meta/llama" as a person would say it. */
 export function modelText(route: string): string {

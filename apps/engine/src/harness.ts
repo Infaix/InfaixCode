@@ -408,7 +408,7 @@ export interface HarnessRouteContext {
   readBody: (req: IncomingMessage) => Promise<Record<string, unknown>>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
   /** Start a compaction-only run for a session; resolves when accepted. */
-  startCompaction: (sessionId: string, focus?: string) => Promise<void>;
+  startCompaction: (sessionId: string, focus?: string, model?: string) => Promise<void>;
   /** Start a normal agent turn (custom commands). */
   startTurn: (sessionId: string, input: { text: string; model?: unknown; allowedTools?: unknown }) => Promise<void>;
   getSettings: () => Settings;
@@ -507,7 +507,7 @@ export async function handleHarnessRoute(
   if (action === "compact" && req.method === "POST") {
     if (getRun(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
     const body = await ctx.readBody(req);
-    await ctx.startCompaction(sessionId, typeof body.focus === "string" ? body.focus : undefined);
+    await ctx.startCompaction(sessionId, typeof body.focus === "string" ? body.focus : undefined, typeof body.model === "string" && body.model ? body.model : undefined);
     sendJson(res, 202, { sessionId, accepted: true });
     return true;
   }

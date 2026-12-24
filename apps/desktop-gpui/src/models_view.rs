@@ -20,6 +20,7 @@ pub(crate) fn provider_name(kind: &str) -> String {
         "openrouter" => "OpenRouter",
         "opencode-go" => "OpenCode Go",
         "ollama" => "Ollama",
+        "lmstudio" => "LM Studio",
         "deepseek" => "DeepSeek",
         "openai" => "OpenAI",
         "experiential" => "Experiential Labs",

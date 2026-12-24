@@ -4,6 +4,35 @@ use super::*;
 /// The model name that stands for the whole order.
 pub(crate) const AUTO: &str = "auto";
 
+/// Words that ask the agent to go on after its last turn did not finish.
+pub(crate) const CONTINUE: &str = "Continue from where you stopped.";
+
+/// A failed turn, or a message that was not sent: the note under it that offers a way on, the model to go on with,
+/// and the words to send when the button is used.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Stuck {
+    /// The id of the note under the failed turn.
+    pub line: u64,
+    /// A model route, or `AUTO` to ask the whole order again.
+    pub route: String,
+    /// The message that was not sent, or `CONTINUE`.
+    pub say: String,
+    /// `AUTO`: the wake is on its way; the words go out when it succeeds.
+    pub waking: bool,
+}
+
+impl Stuck {
+    /// A turn a model could not answer. With `AUTO`, every model is asked again before the agent goes on.
+    pub(crate) fn after(line: u64, route: String) -> Self {
+        Stuck { line, route, say: CONTINUE.into(), waking: false }
+    }
+
+    /// A message the engine did not take because every model was resting. "Try again now" sends it again.
+    pub(crate) fn unsent(line: u64, say: String) -> Self {
+        Stuck { line, route: AUTO.into(), say, waking: false }
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Debug)]
 pub(crate) struct Step {
     pub route: String,
@@ -19,8 +48,34 @@ pub(crate) struct Order {
     pub said: Option<(bool, String)>,
     /// The last message of this agent went out on Automatic.
     pub in_use: bool,
-    /// After a model could not answer: the note about it, and the model to go on with. AUTO asks the whole order again.
-    pub stuck: Option<(u64, String)>,
+    /// After a model could not answer: the note about it and the way on. AUTO asks the whole order again.
+    pub stuck: Option<Stuck>,
+}
+
+impl Order {
+    /// Whether the last message in a stored transcript went out on Automatic. A chat you open uses the order if
+    /// its last message did.
+    pub(crate) fn last_sent_auto(events: &[Value]) -> bool {
+        events
+            .iter()
+            .rev()
+            .find(|event| event.get("type").and_then(Value::as_str) == Some("message.user"))
+            .and_then(|event| event.pointer("/payload/auto"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// The wake for "Try again now" succeeded: the button is taken, with the words to send now. A wake that belongs
+    /// to no button on screen any more sends nothing.
+    pub(crate) fn woken(&mut self) -> Option<Stuck> {
+        if !self.stuck.as_ref().is_some_and(|stuck| stuck.route == AUTO && stuck.waking) {
+            return None;
+        }
+        self.stuck.take().map(|mut stuck| {
+            stuck.waking = false;
+            stuck
+        })
+    }
 }
 
 pub(crate) fn auto_row() -> ModelRow {
@@ -82,7 +137,7 @@ impl Shell {
         }
     }
 
-    pub(crate) fn order_answer(&mut self, what: &str, answer: Result<Value, String>) {
+    pub(crate) fn order_answer(&mut self, what: &str, answer: Result<Value, String>, cx: &mut Context<Self>) {
         match (what, answer) {
             ("order", Ok(body)) => self.order.steps = read_order(&body),
             ("order", Err(err)) => self.toast(format!("The order was not read or saved: {err}"), Tone::Danger),
@@ -101,28 +156,72 @@ impl Shell {
             }
             ("order-woken", Ok(_)) => {
                 self.load_order();
-                self.toast("Every model in your order can be asked again. Send your message once more.", Tone::Ok);
+                let Some(stuck) = self.order.woken() else { return };
+                // Every model can be asked again: send the words the button kept, once.
+                if let Some(at) = self.models.iter().position(|row| row.route == AUTO) {
+                    self.select_model(at);
+                }
+                self.take_from_box(&stuck.say, cx);
+                if !self.send_text(stuck.say.clone(), cx) {
+                    // Nothing was sent: the button stays, and the words with it.
+                    self.put_words(&stuck.say, cx);
+                    self.order.stuck = Some(stuck);
+                }
+            }
+            ("order-woken", Err(err)) => {
+                // Nothing was sent: the button stays for another try.
+                if let Some(stuck) = self.order.stuck.as_mut() {
+                    stuck.waking = false;
+                }
+                self.toast(format!("The models could not be asked again: {err}"), Tone::Danger);
             }
             _ => {}
         }
     }
 
-    /// Goes on after a model could not answer, with the model on the button.
-    pub(crate) fn go_on(&mut self, route: String, cx: &App) {
-        self.order.stuck = None;
+    /// Goes on after a model could not answer, with the model on the button. For AUTO, every model is asked again
+    /// first, and the answer to that sends the words the button kept.
+    pub(crate) fn go_on(&mut self, route: String, cx: &mut Context<Self>) {
         if route == AUTO {
+            let Some(stuck) = self.order.stuck.as_mut().filter(|stuck| stuck.route == AUTO) else { return };
+            if stuck.waking {
+                return;
+            }
+            stuck.waking = true;
             return self.send_cmd(Cmd::Side { method: "POST", path: "/v1/models/order/wake".into(), body: json!({}), what: "order-woken".into() });
         }
         let Some(at) = self.models.iter().position(|row| row.route == route) else {
             return self.toast("That model is no longer on the list. Choose another one.", Tone::Danger);
         };
+        let Some(stuck) = self.order.stuck.take_if(|stuck| stuck.route == route) else { return };
         self.select_model(at);
-        self.send_text("Continue from where you stopped.".into(), cx);
+        if !self.send_text(stuck.say.clone(), cx) {
+            // Nothing was sent: the button stays, and the words with it.
+            self.put_words(&stuck.say, cx);
+            self.order.stuck = Some(stuck);
+        }
+    }
+
+    /// Puts words in the message box when it is empty, marked as not typed by hand when they were not.
+    fn put_words(&mut self, words: &str, cx: &mut Context<Self>) {
+        if !self.composer.read(cx).text().trim().is_empty() {
+            return;
+        }
+        let words = if self.typed.contains(words) { words.to_string() } else { agent_edits::harmless(words) };
+        self.composer.update(cx, |input, cx| input.set_text(&words, cx));
+    }
+
+    /// Takes the words out of the message box when they are the ones that are about to be sent again.
+    fn take_from_box(&mut self, words: &str, cx: &mut Context<Self>) {
+        let kept = self.composer.read(cx).text().trim().to_string();
+        if !kept.is_empty() && (kept == words.trim() || kept == agent_edits::harmless(words).trim()) {
+            self.composer.update(cx, |input, cx| input.set_text("", cx));
+        }
     }
 
     pub(crate) fn stuck_button(&self, t: &Theme, line: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (_, route) = self.order.stuck.as_ref().filter(|(at, _)| *at == line)?;
-        let route = route.clone();
+        let stuck = self.order.stuck.as_ref().filter(|stuck| stuck.line == line)?;
+        let route = stuck.route.clone();
         let text = if route == AUTO { "Try again now".to_string() } else { format!("Go on with {}", self.model_name(&route)) };
         Some(
             ghost(t, "go-on", text)
@@ -200,7 +299,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Step, moved, next_after, read_order};
+    use super::{Order, Step, moved, next_after, read_order};
     use serde_json::json;
 
     fn steps(rows: &[(&str, &str)]) -> Vec<Step> {
@@ -227,5 +326,21 @@ mod tests {
         let list = steps(&[("a", ""), ("b", ""), ("c", "")]);
         assert_eq!(moved(&list, 2, -1), ["a", "c", "b"]);
         assert_eq!(moved(&list, 0, -1), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn reads_whether_the_last_message_used_the_order() {
+        let event = |kind: &str, auto: Option<bool>| {
+            let payload = match auto {
+                Some(auto) => json!({ "text": "hi", "auto": auto }),
+                None => json!({ "text": "hi" }),
+            };
+            json!({ "type": kind, "payload": payload })
+        };
+        assert!(Order::last_sent_auto(&[event("message.user", Some(true))]));
+        assert!(!Order::last_sent_auto(&[event("message.user", None)]));
+        assert!(Order::last_sent_auto(&[event("message.user", None), event("agent.settled", None), event("message.user", Some(true))]), "the last message counts");
+        assert!(!Order::last_sent_auto(&[event("message.user", Some(true)), event("message.user", None)]));
+        assert!(!Order::last_sent_auto(&[event("agent.settled", None)]), "no message yet");
     }
 }

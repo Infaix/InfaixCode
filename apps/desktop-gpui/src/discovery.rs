@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A slow disk or a virus scan can hold up the first start for a good while.
 const ENGINE_WAIT: Duration = Duration::from_secs(75);
@@ -163,6 +163,39 @@ fn spawn_engine(repo_root: &Path) -> Result<std::process::Child, String> {
     }
 }
 
+/// The newest change to the code that the engine and gate load once, when they start.
+fn newest_code(repo: &Path) -> Option<SystemTime> {
+    let mut dirs = vec![repo.join("apps/engine/src"), repo.join("apps/gate/src")];
+    dirs.extend(fs::read_dir(repo.join("packages")).into_iter().flatten().flatten().map(|entry| entry.path().join("src")));
+    let mut newest = None;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|end| end == "ts") {
+                newest = newest.max(meta.modified().ok());
+            }
+        }
+    }
+    newest
+}
+
+/// Do the engine or gate run older code than what is on disk? Both write their file when they start.
+fn older_than_code(run: &Path, repo: &Path) -> bool {
+    // A USB stick keeps times to two seconds. A time in the future is a wrong clock, not a new version.
+    let Some(code) = newest_code(repo).filter(|time| *time <= SystemTime::now()) else { return false };
+    ["engine.json", "gate.json"]
+        .iter()
+        .filter_map(|name| fs::metadata(run.join(name)).ok()?.modified().ok())
+        .any(|started| code.duration_since(started).is_ok_and(|gap| gap > Duration::from_secs(2)))
+}
+
+pub fn engine_is_old() -> bool {
+    find_repo_root().is_some_and(|repo| older_than_code(&infaix_home().join("run"), &repo))
+}
+
 pub fn ensure_engine() -> Result<Discovery, String> {
     if let Some(existing) = read_discovery() {
         if health_ok(existing.port) {
@@ -198,5 +231,30 @@ mod tests {
     fn discovery_path_ends_with_engine_json() {
         let path = discovery_path();
         assert!(path.ends_with("engine.json"));
+    }
+
+    #[test]
+    fn notices_an_engine_or_gate_older_than_the_code() {
+        let dir = env::temp_dir().join(format!("infaix-old-{}", std::process::id()));
+        let (run, repo) = (dir.join("run"), dir.join("repo"));
+        let now = SystemTime::now();
+        let put = |path: PathBuf, age: u64| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let file = fs::File::create(path).unwrap();
+            file.set_modified(now - Duration::from_secs(age)).unwrap();
+        };
+        put(repo.join("apps/engine/src/main.ts"), 100);
+        put(repo.join("packages/runtime/src/deep/loop.ts"), 60);
+        put(repo.join("packages/runtime/src/notes.md"), 0);
+        assert!(!older_than_code(&run, &repo), "nothing has started yet");
+        put(run.join("engine.json"), 50);
+        put(run.join("gate.json"), 50);
+        assert!(!older_than_code(&run, &repo));
+        put(run.join("gate.json"), 80);
+        assert!(older_than_code(&run, &repo), "the gate missed a change");
+        put(run.join("gate.json"), 50);
+        put(run.join("engine.json"), 80);
+        assert!(older_than_code(&run, &repo), "the engine missed a change");
+        let _ = fs::remove_dir_all(dir);
     }
 }

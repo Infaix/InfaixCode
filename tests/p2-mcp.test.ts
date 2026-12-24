@@ -71,6 +71,7 @@ describe("tool servers", () => {
     // A stand-in model that asks for the tool, then repeats what the tool said.
     const model = http.createServer((req, res) => {
       if (req.url === "/api/tags") return void res.end(JSON.stringify({ models: [{ name: "m" }] }));
+      if (req.url === "/api/show") return void res.writeHead(404).end("{}");
       let raw = "";
       req.on("data", (d) => (raw += d)).on("end", () => {
         const body = JSON.parse(raw);

@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { apply, backup, check, finish } from "../apps/updater/src/update.ts";
+import { apply, backup, check, finish, stopEngine } from "../apps/updater/src/update.ts";
 import type { Build } from "../apps/updater/src/update.ts";
 import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
 
@@ -164,6 +164,29 @@ describe("updater", () => {
       answer = 500;
       await assert.rejects(finish("test", quiet), /did not agree/);
       assert.equal(child.exitCode, null);
+    } finally {
+      killTree(child);
+      engine.closeAllConnections();
+      engine.close();
+    }
+  });
+
+  it("ends an engine too old to be asked only when told to, and never one that says an agent works", async () => {
+    let answer = 404;
+    const engine = http.createServer((req, res) => res.writeHead(req.url === "/v1/shutdown" ? answer : 200).end('{"service":"infaix-engine"}')).listen(0, "127.0.0.1");
+    await once(engine, "listening");
+    const child = spawnNode(fileURLToPath(new URL("./fixtures/idle.mjs", import.meta.url)), { stdio: "ignore" });
+    try {
+      put(process.env.INFAIX_HOME!, "run/engine.json", JSON.stringify({ port: (engine.address() as { port: number }).port, pid: child.pid }));
+      assert.equal(await stopEngine(quiet), "old");
+      answer = 409;
+      assert.equal(await stopEngine(quiet, true), "working");
+      answer = 500;
+      assert.equal(await stopEngine(quiet, true), "refused");
+      assert.equal(child.exitCode ?? child.signalCode, null);
+      answer = 404;
+      assert.equal(await stopEngine(quiet, true), "stopped");
+      assert.ok(await waitFor(() => child.exitCode !== null || child.signalCode !== null, 5000, 50));
     } finally {
       killTree(child);
       engine.closeAllConnections();

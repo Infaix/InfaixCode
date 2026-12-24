@@ -60,6 +60,7 @@ Cedric asked for an OpenCode-like layout with a massive INFAIXCODE in the logo's
 - **Side strip:** Editor, Chat, Cowork on the left edge, in words. The editor is the app; the other two stand beside it. Cedric asked for Cursor's arrangement with these two added.
 - **Title bar:** 40 px, part of the app: logo, menus, folder, panel buttons, profile and window buttons in one row, so no height goes to an empty system bar. The free space between them drags the window.
 - **Automatic** stands above every model, with the order right below it. A change of model is one quiet line in the chat, not a toast, because it still matters when you read back.
+- **Downloads** show their progress in the row that was pressed. Nothing moves, so no other button ends up under the pointer.
 - **Lists of chats and models** put what you marked first (pins, stars), then what you used last. Deleting is a small × with Undo instead of a question, because it happens often.
 - **Menu bar and panels:** File to Help on top, as in other editors, so nobody has to learn where things are. Every panel can move to another edge and be resized, because people's screens differ.
 - **Agent changes in the code:** green ground for added lines, a red line where something was removed, and the count in words, so colour is not the only sign. One filled button, Keep. The rest are outlined.

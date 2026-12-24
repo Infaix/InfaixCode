@@ -36,6 +36,7 @@ before(async () => {
   fs.mkdirSync(project);
   provider = createServer((req, res) => {
     if (req.url === "/api/tags") return res.end(JSON.stringify({ models: ["a", "b", "c"].map((name) => ({ name })) }));
+    if (req.url === "/api/show") return void res.writeHead(404).end("{}");
     if (req.url?.endsWith("/models")) return res.end(JSON.stringify({ data: [{ id: "nv" }] }));
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
@@ -126,7 +127,31 @@ describe("carrying on with the next model", () => {
     assert.deepEqual([wrong.switched.length, wrong.end.ok], [0, false]);
   });
 
-  it("stops when part of the reply was already shown", async () => {
+  it("rests a refused key until a sync, and a timed rest survives a sync", async () => {
+    models.b = (res) => say(res, "ok");
+    // A key the provider refuses has no time to come back; a model sync wakes it.
+    models.a = no(401, "bad key");
+    const refused = await turn("auto");
+    let { order } = (await api("GET", "/v1/models/order")).data;
+    assert.deepEqual([refused.end.ok, refused.switched[0]?.why, order[0].why, order[0].until, order[0].time], [true, "key_refused", "key_refused", undefined, undefined]);
+    await api("POST", "/v1/models/sync", {});
+    ({ order } = (await api("GET", "/v1/models/order")).data);
+    assert.equal(order[0].why, undefined);
+
+    // "Used up" rests for an hour; a sync does not touch it, "try again now" does.
+    models.a = no(402, "no credit left");
+    const usedUp = await turn("auto");
+    ({ order } = (await api("GET", "/v1/models/order")).data);
+    assert.deepEqual([usedUp.end.ok, usedUp.switched[0]?.why, order[0].why, typeof order[0].until, typeof order[0].time], [true, "used_up", "used_up", "string", "string"]);
+    await api("POST", "/v1/models/sync", {});
+    ({ order } = (await api("GET", "/v1/models/order")).data);
+    assert.equal(order[0].why, "used_up");
+    await api("POST", "/v1/models/order/wake", {});
+    ({ order } = (await api("GET", "/v1/models/order")).data);
+    assert.equal(order[0].why, undefined);
+  });
+
+  it("stops when part of the reply was already shown, and names and rests the model that broke off", async () => {
     models.a = (res) => {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(sse({ choices: [{ delta: { content: "Half an ans" } }] }));
@@ -135,6 +160,67 @@ describe("carrying on with the next model", () => {
     models.b = (res) => say(res, "ok");
     const { switched, end } = await turn("auto");
     assert.deepEqual([switched.length, end.ok, names().includes("b")], [0, false, false]);
+    assert.deepEqual([end.model, end.why], ["ollama/a", "down"]);
+    assert.match(end.error, /^The answer broke off in the middle\./);
+    const { order } = (await api("GET", "/v1/models/order")).data;
+    assert.deepEqual([order[0].why, order[1].why], ["down", undefined]);
+  });
+
+  it("goes on with the next model when the stream drops before any text", async () => {
+    models.a = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(": thinking\n\n");
+      setTimeout(() => res.destroy(), 50);
+    };
+    models.b = (res) => say(res, "All done.");
+    const { switched, end } = await turn("auto");
+    assert.deepEqual([end.ok, end.text, switched.length, switched[0]?.from, switched[0]?.to, switched[0]?.why], [true, "All done.", 1, "ollama/a", "ollama/b", "down"]);
+    const { order } = (await api("GET", "/v1/models/order")).data;
+    assert.deepEqual([order[0].why, order[1].why], ["down", undefined]);
+  });
+
+  it("goes on when a provider that does not stream gets cut off in the body", async () => {
+    models.a = (res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"choices":[{"message":{"content":"half');
+      setTimeout(() => res.destroy(), 50);
+    };
+    models.b = (res) => say(res, "All done.");
+    const { switched, end } = await turn("auto");
+    assert.deepEqual([end.ok, end.text, switched[0]?.why], [true, "All done.", "down"]);
+    const { order } = (await api("GET", "/v1/models/order")).data;
+    assert.deepEqual([order[0].why, order[1].why], ["down", undefined]);
+  });
+
+  it("reads the reason from a provider's string error code or type, and calls an unknown error down", async () => {
+    // A 200 reply with an error object instead of choices: the code is words, not a number.
+    models.a = (res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "insufficient_quota", message: "You exceeded your current quota" } }));
+    };
+    models.b = (res) => say(res, "All done.");
+    const quota = await turn("auto");
+    assert.deepEqual([quota.end.ok, quota.end.text, quota.switched.length, quota.switched[0]?.from, quota.switched[0]?.to, quota.switched[0]?.why], [true, "All done.", 1, "ollama/a", "ollama/b", "used_up"]);
+
+    // An error chunk whose type is words, before any text.
+    await api("POST", "/v1/models/order/wake", {});
+    models.a = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(sse({ error: { type: "rate_limit_exceeded", message: "Rate limit reached for requests" } }));
+    };
+    const busy = await turn("auto");
+    assert.deepEqual([busy.end.ok, busy.switched.length, busy.switched[0]?.why], [true, 1, "busy"]);
+
+    // An error chunk with no code or type at all after part of the reply was shown.
+    await api("POST", "/v1/models/order/wake", {});
+    models.a = (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(sse({ choices: [{ delta: { content: "Half an ans" } }] }));
+      res.end(sse({ error: { message: "upstream exploded" } }));
+    };
+    const unknown = await turn("auto");
+    assert.deepEqual([unknown.switched.length, unknown.end.ok, unknown.end.model, unknown.end.why], [0, false, "ollama/a", "down"]);
+    assert.match(unknown.end.error, /^The answer broke off in the middle\./);
   });
 
   it("a model picked by hand never changes, and says who failed", async () => {

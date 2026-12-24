@@ -152,6 +152,7 @@ async function start(req: RunRequest): Promise<void> {
     emit,
     requestApproval,
     contextLimit: req.contextLimit,
+    compactThreshold: req.compactAt,
     fallbacks: req.fallbacks,
     allowedTools: req.tools,
     extraTools,

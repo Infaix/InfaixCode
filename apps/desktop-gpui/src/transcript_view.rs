@@ -707,6 +707,7 @@ impl Shell {
                                 )
                             })
                             .child(div().flex_1())
+                            .when(!compact, |el| el.children(self.context_meter(t, cx)))
                             .when(self.tab == Tab::Chat, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child("Shift+Enter for a new line")))
                             .child(if busy {
                                 primary(t, "stop", if self.stopping { "Stopping" } else { "Stop" }, !self.stopping)

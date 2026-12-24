@@ -48,13 +48,15 @@ export async function compactHistory(opts: AgentRunOptions, focus?: string): Pro
 async function compactInPlace(
   opts: AgentRunOptions,
   messages: ChatMessage[],
-  extra: { focus?: string; keepLast?: number; task?: string },
+  extra: { focus?: string; keepLast?: number; task?: string; limit?: number },
 ): Promise<{ summary: string; costUsd: number }> {
   let costUsd = 0;
   const ctx = { sessionId: opts.sessionId, agentId: opts.agentId };
   const result = await compactMessages(messages, {
     ...extra,
     preCompact: opts.preCompact,
+    // Three characters a token, because code and other languages take more tokens than plain English.
+    maxChars: Math.max(4_000, ((extra.limit ?? opts.contextLimit ?? 32_000) - OUTPUT_TOKENS - 1_500) * 3),
     summarize: async (prompt, transcript) => {
       const turn = await callGate(opts, [{ role: "system", content: prompt }, { role: "user", content: transcript }], [], OUTPUT_TOKENS);
       costUsd += turn.usage.costUsd;
@@ -334,7 +336,7 @@ class AgentRun {
     }
     if (!force && this.messages.length < this.nextCompactionAt) return;
     try {
-      const { summary, costUsd } = await compactInPlace(this.opts, this.messages, { task: this.opts.text });
+      const { summary, costUsd } = await compactInPlace(this.opts, this.messages, { task: this.opts.text, limit: this.limit });
       this.total.costUsd += costUsd;
       if (summary) this.measured = undefined;
       this.nextCompactionAt = this.messages.length + (summary ? 2 : 6);

@@ -26,12 +26,15 @@ pub(crate) struct Updates {
     pub state: Update,
     program: Option<PathBuf>,
     lines: Option<Receiver<Update>>,
+    /// The engine started before its code was last changed.
+    pub old_engine: bool,
+    stopping: Option<Receiver<Result<String, String>>>,
 }
 
 impl Updates {
     pub fn new() -> Self {
         // Read now: once the new version is in place, this path is the new program.
-        Self { state: Update::Unknown, program: std::env::current_exe().ok(), lines: None }
+        Self { state: Update::Unknown, program: std::env::current_exe().ok(), lines: None, old_engine: false, stopping: None }
     }
 }
 
@@ -70,16 +73,30 @@ fn worker_text(row: &Value, key: &str) -> String {
     row.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+fn updater(args: &[&str]) -> Result<Command, String> {
+    let repo = find_repo_root().ok_or("the InfaixCode folder was not found")?;
+    let mut program = Command::new(node());
+    program.arg("apps/updater/src/main.ts").args(args).current_dir(repo).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut program, 0x0800_0000); // no console window
+    Ok(program)
+}
+
+/// How stopping the engine went, from the updater's last line.
+fn read_stop(output: &str) -> Result<String, String> {
+    let last: Value = output.lines().last().and_then(|line| serde_json::from_str(line).ok()).unwrap_or(Value::Null);
+    match (last["result"].as_str(), last["error"].as_str()) {
+        (Some(result), _) => Ok(result.to_string()),
+        (None, Some(err)) => Err(err.to_string()),
+        _ => Err("the updater stopped before it was done".into()),
+    }
+}
+
 fn run(command: &'static str) -> Receiver<Update> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let start = || -> Result<(), String> {
-            let repo = find_repo_root().ok_or("the InfaixCode folder was not found")?;
-            let mut program = Command::new(node());
-            program.args(["apps/updater/src/main.ts", command]).current_dir(repo).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-            #[cfg(windows)]
-            std::os::windows::process::CommandExt::creation_flags(&mut program, 0x0800_0000); // no console window
-            let mut child = program.spawn().map_err(|err| format!("the updater did not start: {err}"))?;
+            let mut child = updater(&[command])?.spawn().map_err(|err| format!("the updater did not start: {err}"))?;
             let mut last = Update::Unknown;
             for line in BufReader::new(child.stdout.take().ok_or("the updater gave no output")?).lines().map_while(Result::ok) {
                 if let Some(next) = read_line(&line, &last) {
@@ -127,7 +144,47 @@ impl Shell {
         }
     }
 
+    /// Stops the engine and gate, then starts them from the code on disk. The app stays open.
+    pub(crate) fn stop_old_engine(&mut self, force: bool) {
+        if self.updates.stopping.is_some() {
+            return;
+        }
+        if !self.running.is_empty() {
+            self.toast("An agent is still working. Stop it or let it finish, then restart the engine.", Tone::Info);
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let args: &[&str] = if force { &["stop", "--force"] } else { &["stop"] };
+            let done = updater(args)
+                .and_then(|mut program| program.output().map_err(|err| format!("the updater did not start: {err}")))
+                .and_then(|output| read_stop(&String::from_utf8_lossy(&output.stdout)));
+            let _ = tx.send(done);
+        });
+        self.updates.stopping = Some(rx);
+    }
+
+    fn drain_stop(&mut self) -> bool {
+        let Some(answer) = self.updates.stopping.as_ref().and_then(|rx| rx.try_recv().ok()) else { return false };
+        self.updates.stopping = None;
+        match answer.as_deref() {
+            Ok("stopped") => {
+                self.updates.old_engine = false;
+                self.restart_engine();
+            }
+            Ok("old") => self.studio.confirm = Some(("Restart the engine?".into(), "old-engine", Value::Null)),
+            Ok("working") => self.toast("An agent or a check is still working. Let it finish, then restart the engine.", Tone::Info),
+            Ok(_) => self.toast("The engine did not agree to stop. Nothing was changed.", Tone::Danger),
+            Err(err) => self.toast(format!("The engine was not restarted: {err}"), Tone::Danger),
+        }
+        true
+    }
+
     pub(crate) fn drain_updates(&mut self, cx: &mut Context<Self>) -> bool {
+        self.drain_stop() | self.drain_update_lines(cx)
+    }
+
+    fn drain_update_lines(&mut self, cx: &mut Context<Self>) -> bool {
         let news: Vec<Update> = self.updates.lines.iter().flat_map(|lines| lines.try_iter()).collect();
         let Some(last) = news.into_iter().last() else { return false };
         if let Update::Failed(err) = &last {
@@ -146,6 +203,24 @@ impl Shell {
 
     /// Only there when it has something to do.
     pub(crate) fn update_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let installing = matches!(self.updates.state, Update::Working(_) | Update::Ready | Update::Restarting);
+        if self.updates.stopping.is_some() {
+            return Some(div().text_size(px(12.)).text_color(t.muted).child("Restarting the engine").into_any_element());
+        }
+        // An update that is under way restarts the engine itself.
+        if self.updates.old_engine && !installing {
+            return Some(
+                ghost(t, "old-engine", "Restart engine")
+                    .border_color(t.accent)
+                    .text_color(t.accent)
+                    .tooltip(tip(t, "The engine still runs an older version. Your chats and settings stay."))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stop_old_engine(false);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
         Some(match &self.updates.state {
             Update::Available(titles) => ghost(t, "update", "Update")
                 .border_color(t.accent)
@@ -230,7 +305,14 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Update, read_line};
+    use super::{Update, read_line, read_stop};
+
+    #[test]
+    fn reads_how_stopping_the_engine_went() {
+        assert_eq!(read_stop("{\"step\":\"stop\"}\n{\"result\":\"old\"}\n"), Ok("old".into()));
+        assert_eq!(read_stop("{\"error\":\"busy\"}"), Err("busy".into()));
+        assert!(read_stop("").is_err());
+    }
 
     #[test]
     fn reads_what_the_updater_prints() {

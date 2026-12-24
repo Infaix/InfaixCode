@@ -474,7 +474,7 @@ async function startWithRoute(
   const route = await createRoute(state, sessionId, model);
   let started = false;
   try {
-    started = startRun(depsFor(state), { ...build(route), contextLimit: route.contextLimit, fallbacks: route.fallbacks }, onFinish);
+    started = startRun(depsFor(state), { ...build(route), contextLimit: route.contextLimit, fallbacks: route.fallbacks, compactAt: getSettings(state.db).compactAt }, onFinish);
   } finally {
     if (!started) await depsFor(state).revokeRoute(route.token).catch(() => undefined);
   }
@@ -770,14 +770,14 @@ export function createHandler(state: EngineState) {
         sendJson,
         startTurn: (sessionId: string, input: TurnInput) => startTurn(state, sessionId, input),
         getSettings: () => getSettings(state.db),
-        startCompaction: async (sessionId: string, focus?: string) => {
+        startCompaction: async (sessionId: string, focus?: string, wanted?: string) => {
           const session = getSession(state.db, sessionId);
           const project = session?.projectId ? getProject(state.db, session.projectId) : undefined;
           const projectRoot = project?.rootPath ?? process.cwd();
           const settings = getSettings(state.db);
           const prepared = prepareRun(projectRoot, settings);
           if (getRun(sessionId) || startingTurns.has(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
-          const model = prepared.model ?? settings.model;
+          const model = wanted ?? prepared.model ?? settings.model;
           // Reserved like a message, so that one sent at the same moment is refused before it is stored.
           startingTurns.add(sessionId);
           await startWithRoute(state, sessionId, model, ({ token: routeToken, model }) => ({
@@ -970,7 +970,7 @@ export function createHandler(state: EngineState) {
         return;
       }
       if (pathname === "/v1/models/order/wake" && req.method === "POST") {
-        selectorFor(state).wake();
+        selectorFor(state).wakeAll();
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -1001,6 +1001,14 @@ export function createHandler(state: EngineState) {
         return;
       }
 
+      const localMatch = /^\/v1\/local(?:\/([\w-]+))?$/.exec(pathname);
+      if (localMatch && ["GET", "POST", "DELETE"].includes(req.method ?? "")) {
+        const body = req.method === "POST" ? JSON.stringify(await readBody(req)) : undefined;
+        const result = await gateAdmin(state, `/local${localMatch[1] ? `/${localMatch[1]}` : ""}`, { method: req.method, body });
+        if (localMatch[1] === "connect") selectorFor(state).wake();
+        sendJson(res, 200, result);
+        return;
+      }
       if (pathname === "/v1/providers/catalog" && req.method === "GET") {
         sendJson(res, 200, await gateAdmin(state, "/catalog"));
         return;
@@ -1071,6 +1079,7 @@ export function createHandler(state: EngineState) {
         if (typeof body.maxTurns === "number") patch.maxTurns = Math.min(Math.max(Math.floor(body.maxTurns), 1), 50);
         if (typeof body.instructions === "boolean") patch.instructions = body.instructions;
         if (typeof body.ecc === "boolean") patch.ecc = body.ecc;
+        if (typeof body.compactAt === "number" && body.compactAt >= 0.4 && body.compactAt <= 0.95) patch.compactAt = body.compactAt;
         sendJson(res, 200, putSettings(state.db, patch));
         return;
       }

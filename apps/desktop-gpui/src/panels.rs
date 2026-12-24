@@ -489,6 +489,7 @@ impl Shell {
         let (verb, more) = match *op {
             "discard" => ("Discard", "A copy is kept, and Undo brings it back."),
             "delete-branch" => ("Delete branch", ""),
+            "old-engine" => ("Restart anyway", "It is too old to say whether an agent is working. One that is gets cut off. Your chats and settings stay."),
             "publish" => ("Publish", "This uploads every commit of this folder to your GitHub account."),
             _ => ("Go ahead", ""),
         };
@@ -512,7 +513,7 @@ impl Shell {
                     })))
                     .child(primary(t, "confirm-yes", verb, true).on_click(cx.listener(|this, _, _, cx| {
                         if let Some((_, op, body)) = this.studio.confirm.take() {
-                            this.git(op, body);
+                            if op == "old-engine" { this.stop_old_engine(true) } else { this.git(op, body) }
                         }
                         cx.notify();
                     }))),

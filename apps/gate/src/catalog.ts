@@ -44,6 +44,14 @@ export const FEATURED_PROVIDERS: CatalogKind[] = [
     experimental: false,
   },
   {
+    kind: "lmstudio",
+    name: "LM Studio",
+    docsUrl: "https://lmstudio.ai/download",
+    keyHint: "",
+    needsKey: false,
+    experimental: false,
+  },
+  {
     kind: "ollama",
     name: "Ollama",
     docsUrl: "https://ollama.com",
