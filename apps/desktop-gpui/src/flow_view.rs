@@ -76,6 +76,7 @@ pub(crate) struct StepRun {
     pub status: String,
     pub session_id: Option<String>,
     pub output: String,
+    pub started_at: String,
 }
 
 #[derive(Clone, Deserialize, Default, Debug)]
@@ -93,10 +94,10 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    fn open(&self) -> bool {
+    pub(crate) fn open(&self) -> bool {
         matches!(self.status.as_str(), "running" | "asking")
     }
-    fn title(&self, step: &str) -> String {
+    pub(crate) fn title(&self, step: &str) -> String {
         self.flow.steps.iter().find(|other| other.id == step).map(|step| step.title.clone()).unwrap_or_else(|| "Step".into())
     }
 }
@@ -107,6 +108,15 @@ struct Loaded {
     teammates: Vec<Mate>,
     flows: Vec<Flow>,
     runs: Vec<Run>,
+    talks: Vec<room_view::Talk>,
+}
+
+/// The pages of Cowork.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Place {
+    Flows,
+    Room,
+    Loop,
 }
 
 #[derive(Clone, PartialEq)]
@@ -126,6 +136,8 @@ pub(crate) struct Fields {
     pub mate_memory: Entity<TextInput>,
     pub note: Entity<TextInput>,
     pub time: Entity<TextInput>,
+    /// The message box of the room.
+    pub say: Entity<TextInput>,
 }
 
 impl Fields {
@@ -140,6 +152,7 @@ impl Fields {
             mate_memory: cx.new(|cx| TextInput::multiline("Nothing remembered yet", 7, cx)),
             note: cx.new(|cx| TextInput::multiline("Add a note for the next step (optional)", 4, cx)),
             time: cx.new(|cx| TextInput::new("09:30", cx)),
+            say: cx.new(|cx| TextInput::multiline("Ask or tell this teammate something. Shift+Enter for a new line", 6, cx)),
         };
         for field in fields.all() {
             cx.observe(field, |this: &mut Shell, _, cx| {
@@ -151,8 +164,8 @@ impl Fields {
         fields
     }
 
-    pub fn all(&self) -> [&Entity<TextInput>; 9] {
-        [&self.flow_name, &self.task, &self.step_title, &self.step_text, &self.mate_name, &self.mate_job, &self.mate_memory, &self.note, &self.time]
+    pub fn all(&self) -> [&Entity<TextInput>; 10] {
+        [&self.flow_name, &self.task, &self.step_title, &self.step_text, &self.mate_name, &self.mate_job, &self.mate_memory, &self.note, &self.time, &self.say]
     }
 }
 
@@ -163,8 +176,18 @@ pub(crate) struct Crew {
     pub runs: Vec<Run>,
     pub flow: Option<String>,
     pub pick: Pick,
-    /// The goal loop instead of flows.
-    pub loop_view: bool,
+    pub talks: Vec<room_view::Talk>,
+    pub place: Place,
+    /// Who the message in the room goes to.
+    pub to: Option<String>,
+    pub room_scroll: ScrollHandle,
+    /// Ready-made flows, and whether they are on screen for a new one.
+    pub templates: Vec<Value>,
+    pub gallery: bool,
+    /// An earlier run, in place of the last one.
+    pub run_pick: Option<String>,
+    /// Dollars and tokens by run.
+    pub costs: HashMap<String, (f64, f64)>,
     /// What still has to be sent, and since when nothing changed.
     pub unsaved: Option<(Pick, Instant)>,
     /// Step being moved: id, and where on it the pointer is.
@@ -187,7 +210,14 @@ impl Crew {
             runs: Vec::new(),
             flow: None,
             pick: Pick::Nothing,
-            loop_view: false,
+            talks: Vec::new(),
+            place: Place::Flows,
+            to: None,
+            room_scroll: ScrollHandle::new(),
+            templates: Vec::new(),
+            gallery: false,
+            run_pick: None,
+            costs: HashMap::new(),
             unsaved: None,
             moving: None,
             joining: None,
@@ -208,7 +238,14 @@ impl Crew {
     }
 
     fn run(&self) -> Option<&Run> {
-        self.runs.iter().find(|run| Some(&run.flow_id) == self.flow.as_ref())
+        let mine = |run: &&Run| Some(&run.flow_id) == self.flow.as_ref();
+        // What runs now matters more than what you were reading.
+        let picked = self.runs.iter().filter(mine).find(|run| Some(&run.id) == self.run_pick.as_ref());
+        self.runs.iter().filter(mine).find(|run| run.open()).or(picked).or_else(|| self.runs.iter().find(mine))
+    }
+
+    pub(crate) fn flow_name(&self, id: &str) -> String {
+        self.flows.iter().find(|flow| flow.id == id).map(|flow| flow.name.clone()).unwrap_or_else(|| "a deleted flow".into())
     }
 
     fn mate_name(&self, id: Option<&String>) -> String {
@@ -216,7 +253,7 @@ impl Crew {
     }
 }
 
-fn status_look(t: &Theme, status: &str) -> (&'static str, gpui::Rgba) {
+pub(crate) fn status_look(t: &Theme, status: &str) -> (&'static str, gpui::Rgba) {
     match status {
         "running" => ("working", t.accent),
         "waiting" => ("waiting", t.muted),
@@ -268,6 +305,7 @@ fn free_spot(steps: &[Step]) -> (f32, f32) {
     steps.iter().max_by(|a, b| a.y.total_cmp(&b.y)).map(|low| (low.x, low.y + NODE_H + 46.)).unwrap_or((60., 40.))
 }
 
+#[cfg(test)]
 /// A team that builds, reviews and checks, with a way back when something is wrong.
 fn starter(ids: [&str; 2]) -> (Vec<Step>, Vec<Join>) {
     let step = |id: &str, kind: &str, title: &str, x, y, mate: Option<&str>, text: &str| Step {
@@ -293,17 +331,38 @@ fn starter(ids: [&str; 2]) -> (Vec<Step>, Vec<Join>) {
 }
 
 impl Shell {
-    fn api(&mut self, method: &'static str, path: String, body: Value, what: &'static str) {
+    pub(crate) fn api(&mut self, method: &'static str, path: String, body: Value, what: &'static str) {
         self.send_cmd(Cmd::Api { method, path, body, what });
     }
 
     pub(crate) fn load_team(&mut self) {
         self.api("GET", "/v1/team".into(), Value::Null, "team");
+        if self.crew.templates.is_empty() {
+            self.send_cmd(Cmd::Side { method: "GET", path: "/v1/flow-templates".into(), body: Value::Null, what: "templates".into() });
+        }
+    }
+
+    /// Asks what the run on screen has cost, once it is over.
+    pub(crate) fn want_cost(&mut self) {
+        let Some(id) = self.crew.run().filter(|run| !run.open() && !self.crew.costs.contains_key(&run.id)).map(|run| run.id.clone()) else { return };
+        self.send_cmd(Cmd::Side { method: "GET", path: format!("/v1/flow-runs/{id}/cost"), body: Value::Null, what: "cost".into() });
+    }
+
+    pub(crate) fn set_mate_model(&mut self, id: &str, route: String) {
+        if let Some(mate) = self.crew.mates.iter_mut().find(|mate| mate.id == id) {
+            mate.model = Some(route);
+            self.touch(Pick::Mate(id.to_string()));
+        }
     }
 
     fn mine(&self, flow: &Flow) -> bool {
+        self.here(&flow.project_root)
+    }
+
+    /// Whether a path is the folder that is open.
+    pub(crate) fn here(&self, root: &str) -> bool {
         let plain = |path: &str| path.replace('\\', "/").trim_end_matches('/').to_string();
-        plain(&flow.project_root).eq_ignore_ascii_case(&plain(&self.project_root))
+        plain(root).eq_ignore_ascii_case(&plain(&self.project_root))
     }
 
     /// Answers of the engine to the requests made here.
@@ -314,7 +373,9 @@ impl Shell {
                     self.crew.loaded = true;
                     self.load_errors.remove("team");
                     self.crew.runs = data.runs;
+                    self.crew.talks = data.talks;
                     self.take_team(data.teammates, data.flows, cx);
+                    self.want_cost();
                 }
             }
             "mate" => {
@@ -328,19 +389,9 @@ impl Shell {
                 if let Some(id) = body.get("id").and_then(Value::as_str) {
                     self.crew.flow = Some(id.to_string());
                     self.crew.pick = Pick::Nothing;
+                    self.crew.gallery = false;
+                    self.crew.run_pick = None;
                     self.load_team();
-                }
-            }
-            "starter-builder" => {
-                let builder = body.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                self.starter_builder = Some(builder);
-                self.api("POST", "/v1/teammates".into(), json!({ "name": "Reviewer", "job": "Reads changes with fresh eyes and finds what is wrong: bugs, missing cases, unclear code. Changes nothing.", "mode": "plan" }), "starter-reviewer");
-            }
-            "starter-reviewer" => {
-                let reviewer = body.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                if let Some(builder) = self.starter_builder.take() {
-                    let (steps, lines) = starter([&builder, &reviewer]);
-                    self.api("POST", "/v1/flows".into(), json!({ "projectRoot": self.project_root, "name": "Build and review", "steps": steps, "lines": lines }), "flow");
                 }
             }
             "asked" => {
@@ -383,6 +434,7 @@ impl Shell {
     pub(crate) fn team_event(&mut self, kind: &str, payload: &Value, cx: &mut Context<Self>) {
         if kind == "team.updated" {
             if let Ok(data) = serde_json::from_value::<Loaded>(payload.clone()) {
+                self.crew.talks = data.talks;
                 self.take_team(data.teammates, data.flows, cx);
             }
             return;
@@ -400,13 +452,17 @@ impl Shell {
         }
         match self.crew.runs.iter_mut().find(|other| other.id == run.id) {
             Some(slot) => *slot = run,
-            None => self.crew.runs.insert(0, run),
+            None => {
+                self.crew.run_pick = None;
+                self.crew.runs.insert(0, run);
+            }
         }
+        self.want_cost();
     }
 
     // ---------- editing ----------
 
-    fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
+    pub(crate) fn pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
         self.flush_team();
         self.crew.pick = pick;
         self.crew.joining = None;
@@ -484,7 +540,7 @@ impl Shell {
     }
 
     /// Sends what changed. Called when typing pauses, and before anything that relies on it.
-    fn flush_team(&mut self) {
+    pub(crate) fn flush_team(&mut self) {
         let Some((what, _)) = self.crew.unsaved.take() else { return };
         match what {
             Pick::Mate(id) => {
@@ -579,7 +635,7 @@ impl Shell {
             .child(div().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(field.clone()))
     }
 
-    fn chip(&self, t: &Theme, id: String, name: impl Into<SharedString>, on: bool) -> gpui::Stateful<gpui::Div> {
+    pub(crate) fn chip(&self, t: &Theme, id: String, name: impl Into<SharedString>, on: bool) -> gpui::Stateful<gpui::Div> {
         ghost(t, SharedString::from(id), name)
             .px(px(8.))
             .py(px(3.))
@@ -588,7 +644,7 @@ impl Shell {
             .when(on, |el| el.border_color(t.accent).bg(alpha(t.accent, 0.14)))
     }
 
-    fn team_rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn team_rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let row = |id: String, name: String, active: bool| {
             let hover = t.panel;
             control(t, SharedString::from(id), name)
@@ -623,6 +679,8 @@ impl Shell {
                             .child(div().text_size(px(11.)).text_color(if busy { t.accent } else { t.muted }).truncate().child(if busy { "working".to_string() } else { mate.job.clone() })),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.crew.to = Some(id.clone());
+                        this.crew.place = Place::Flows;
                         this.pick(Pick::Mate(id.clone()), cx);
                         cx.notify();
                     })),
@@ -639,9 +697,7 @@ impl Shell {
                     .when(flow.schedule.is_some(), |el| el.child(div().text_size(px(11.)).text_color(t.muted).child("timed")))
                     .child(div().text_size(px(11.)).text_color(color).child(text))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.flush_team();
-                        this.crew.flow = Some(id.clone());
-                        this.pick(Pick::Nothing, cx);
+                        this.show_flow(id.clone(), cx);
                         cx.notify();
                     })),
             );
@@ -665,7 +721,9 @@ impl Shell {
             .child(mates)
             .child(head("Flows").child(small("add-flow", "New flow").on_click(cx.listener(|this, _, _, cx| {
                 this.flush_team();
-                this.api("POST", "/v1/flows".into(), json!({ "projectRoot": this.project_root, "name": "New flow" }), "flow");
+                this.crew.place = Place::Flows;
+                this.crew.gallery = true;
+                this.pick(Pick::Nothing, cx);
                 cx.notify();
             }))))
             .child(flows)
@@ -959,6 +1017,11 @@ impl Shell {
         if let Some(row) = self.models.get(self.model_idx).filter(|row| mate.model.as_deref() != Some(row.route.as_str())) {
             models = models.child(set(self.chip(t, "mate-model-now".into(), format!("Use {}", row.label), false).tooltip(tip(t, "The model chosen in the message box")), |mate, value| mate.model = Some(value), row.route.clone(), cx));
         }
+        let choose = mate.id.clone();
+        models = models.child(self.chip(t, "mate-model-more".into(), "Choose another", false).on_click(cx.listener(move |this, _, window, cx| {
+            this.open_models_for(chats::PickFor::Mate(choose.clone()), window, cx);
+            cx.notify();
+        })));
         let (ask, gone) = (mate.id.clone(), mate.id.clone());
         div()
             .flex()
@@ -1055,22 +1118,23 @@ impl Shell {
                     }))
                 }
                 None => primary(t, "flow-run", "Run", !flow.steps.is_empty()).on_click(cx.listener(|this, _, _, cx| {
+                    this.crew.run_pick = None;
                     this.start_flow(cx);
                     cx.notify();
                 })),
+            })
+            .child(div().flex_1())
+            .child({
+                let id = flow.id.clone();
+                ghost(t, "flow-copy", "Make a copy").on_click(cx.listener(move |this, _, _, cx| {
+                    this.flush_team();
+                    this.api("POST", format!("/v1/flows/{id}/copy"), json!({}), "flow");
+                    cx.notify();
+                }))
             }),
         );
         let Some(run) = run else {
-            let gone = flow.id.clone();
-            return out
-                .child(self.schedule_editor(t, flow, cx))
-                .child(ghost(t, "flow-remove", "Delete flow").text_color(t.danger).self_start().on_click(cx.listener(move |this, _, _, cx| {
-                    this.crew.unsaved = None;
-                    this.crew.flow = None;
-                    this.api("DELETE", format!("/v1/flows/{gone}"), Value::Null, "removed");
-                    cx.notify();
-                })))
-                .into_any_element();
+            return out.child(self.schedule_editor(t, flow, cx)).child(self.delete_flow(t, flow, cx)).into_any_element();
         };
         let (text, color) = status_look(t, &run.status);
         out = out.child(
@@ -1082,12 +1146,15 @@ impl Shell {
                 .border_t_1()
                 .border_color(t.line)
                 .pt(px(12.))
-                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(if busy { "This run" } else { "Last run" }))
+                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(if busy { "This run".to_string() } else { format!("Run from {}", room_view::since(&run.started_at)) }))
                 .when(run.scheduled, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child("started by its schedule")))
                 .child(tag(t, text, color)),
         );
         if let Some(reason) = &run.reason {
             out = out.child(div().text_size(px(12.)).text_color(t.muted).child(reason.clone()));
+        }
+        if let Some((cost, tokens)) = self.crew.costs.get(&run.id) {
+            out = out.child(div().text_size(px(12.)).text_color(t.muted).child(format!("${cost:.4} and {tokens:.0} tokens, from the gate's records")));
         }
         for step in &run.steps {
             let (text, color) = status_look(t, &step.status);
@@ -1149,7 +1216,7 @@ impl Shell {
             })));
         }
         if !busy {
-            out = out.child(self.schedule_editor(t, flow, cx));
+            out = out.children(self.run_list(t, flow, &run.id, cx)).child(self.schedule_editor(t, flow, cx)).child(self.delete_flow(t, flow, cx));
         }
         out.into_any_element()
     }
@@ -1158,7 +1225,7 @@ impl Shell {
         if !self.crew.loaded {
             return div().size_full().p(px(20.)).child(self.load_state(t, "team", "Loading your team.", cx)).into_any_element();
         }
-        let flow = self.crew.current();
+        let flow = self.crew.current().filter(|_| !self.crew.gallery);
         let add = |id: &'static str, name: &'static str, hint: &'static str, kind: &'static str, cx: &mut Context<Self>| {
             ghost(t, id, name).px(px(8.)).py(px(3.)).text_size(px(12.)).tooltip(tip(t, hint)).on_click(cx.listener(move |this, _, _, cx| {
                 this.add_step(kind, cx);
@@ -1190,29 +1257,7 @@ impl Shell {
                 )
                 .child(self.flow_canvas(t, flow, cx))
                 .into_any_element(),
-            None => div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(10.))
-                .child(div().font_family(DISPLAY).text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("Let a team work on it together"))
-                .child(div().max_w(px(460.)).text_center().text_color(t.muted).child("Give teammates a job, then join steps into a flow. Results move along the lines, and a failed check can send work back."))
-                .child(primary(t, "starter", "Start with a builder and a reviewer", matches!(self.engine, Engine::Ready)).on_click(cx.listener(|this, _, _, cx| {
-                    let has = |this: &Self, name: &str| this.crew.mates.iter().find(|mate| mate.name == name).map(|mate| mate.id.clone());
-                    match (has(this, "Builder"), has(this, "Reviewer")) {
-                        (Some(builder), Some(reviewer)) => {
-                            let (steps, lines) = starter([&builder, &reviewer]);
-                            this.api("POST", "/v1/flows".into(), json!({ "projectRoot": this.project_root, "name": "Build and review", "steps": steps, "lines": lines }), "flow");
-                        }
-                        (Some(builder), None) => this.team_answer("starter-builder", json!({ "id": builder }), cx),
-                        _ => this.api("POST", "/v1/teammates".into(), json!({ "name": "Builder", "job": "Writes the code. Reads what is there first, makes the smallest change that works, and tests it.", "mode": "accept-edits" }), "starter-builder"),
-                    }
-                    cx.notify();
-                })))
-                .child(div().text_size(px(12.)).text_color(t.muted).child("The builder may edit files in this folder without asking. Commands still ask you."))
-                .into_any_element(),
+            None => self.flow_gallery(t, cx),
         };
         let side = match (&self.crew.pick, flow) {
             (Pick::Mate(id), _) => self.crew.mates.iter().find(|mate| mate.id == *id).map(|mate| ("Teammate", self.mate_editor(t, mate, cx))),
@@ -1248,8 +1293,64 @@ impl Shell {
     }
 
     /// The two ways to work here, and whether folders run without a sandbox.
+    /// Earlier runs of a flow: look at one again, or delete it.
+    fn run_list(&self, t: &Theme, flow: &Flow, shown: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let runs: Vec<&Run> = self.crew.runs.iter().filter(|run| run.flow_id == flow.id).take(12).collect();
+        if runs.len() < 2 {
+            return None;
+        }
+        let mut list = div().flex().flex_col().pt(px(12.)).border_t_1().border_color(t.line).child(div().pb(px(4.)).font_weight(FontWeight::SEMIBOLD).child("Earlier runs"));
+        for run in runs {
+            let (text, color) = status_look(t, &run.status);
+            let (open, gone, hover) = (run.id.clone(), run.id.clone(), t.panel);
+            let about = run.input.lines().next().filter(|line| !line.trim().is_empty()).unwrap_or("No task given").to_string();
+            list = list.child(
+                control(t, SharedString::from(format!("old-run-{open}")), format!("Show the run from {}", room_view::since(&run.started_at)))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(6.))
+                    .py(px(5.))
+                    .rounded(px(3.))
+                    .text_size(px(12.))
+                    .when(run.id == shown, |el| el.bg(t.panel_2))
+                    .hover(move |style| style.bg(hover))
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(color))
+                    .child(div().flex_1().min_w_0().truncate().child(about))
+                    .child(div().flex_none().text_color(t.muted).child(format!("{text}, {}", room_view::since(&run.started_at))))
+                    .child(control(t, SharedString::from(format!("run-gone-{gone}")), "Delete this run").px(px(5.)).text_color(t.muted).child("×").on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.crew.runs.retain(|run| run.id != gone);
+                        this.api("DELETE", format!("/v1/flow-runs/{gone}"), Value::Null, "removed");
+                        this.want_cost();
+                        cx.notify();
+                    })))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.crew.run_pick = Some(open.clone());
+                        this.want_cost();
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(list.into_any_element())
+    }
+
+    fn delete_flow(&self, t: &Theme, flow: &Flow, cx: &mut Context<Self>) -> AnyElement {
+        let gone = flow.id.clone();
+        ghost(t, "flow-remove", "Delete flow")
+            .text_color(t.danger)
+            .self_start()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.crew.unsaved = None;
+                this.crew.flow = None;
+                this.api("DELETE", format!("/v1/flows/{gone}"), Value::Null, "removed");
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     pub(crate) fn cowork_switch(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let on = self.crew.loop_view;
+        let place = self.crew.place;
         div()
             .h(px(40.))
             .flex_none()
@@ -1259,12 +1360,17 @@ impl Shell {
             .px(px(14.))
             .border_b_1()
             .border_color(t.line)
-            .child(self.chip(t, "view-team".into(), "Team flows", !on).on_click(cx.listener(|this, _, _, cx| {
-                this.crew.loop_view = false;
+            .child(self.chip(t, "view-team".into(), "Flows", place == Place::Flows).on_click(cx.listener(|this, _, _, cx| {
+                this.crew.place = Place::Flows;
                 cx.notify();
             })))
-            .child(self.chip(t, "view-loop".into(), "Goal loop", on).tooltip(tip(t, "One agent keeps going until a check passes")).on_click(cx.listener(|this, _, _, cx| {
-                this.crew.loop_view = true;
+            .child(self.chip(t, "view-room".into(), "Room", place == Place::Room).tooltip(tip(t, "Everything your teammates did here, as one conversation")).on_click(cx.listener(|this, _, _, cx| {
+                this.crew.place = Place::Room;
+                this.crew.room_scroll.scroll_to_bottom();
+                cx.notify();
+            })))
+            .child(self.chip(t, "view-loop".into(), "Goal loop", place == Place::Loop).tooltip(tip(t, "One agent keeps going until a check passes")).on_click(cx.listener(|this, _, _, cx| {
+                this.crew.place = Place::Loop;
                 cx.notify();
             })))
             .child(div().flex_1())

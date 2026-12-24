@@ -40,13 +40,14 @@ pub struct Theme {
     pub ok: Rgba,
     pub danger: Rgba,
     pub code: Rgba,
-    // Syntax colours that no other token covers. Each reaches 4.5:1 on `code`.
+    // Syntax colours. Each reaches 4.5:1 on `code`.
+    pub syn_comment: Rgba,
+    pub syn_keyword: Rgba,
+    pub syn_string: Rgba,
     pub syn_number: Rgba,
     pub syn_function: Rgba,
     pub syn_type: Rgba,
     pub syn_property: Rgba,
-    /// Logo tile. The official mark sits on near-black and is never recolored.
-    pub logo_tile: Rgba,
 }
 
 pub fn theme(skin: Skin) -> Theme {
@@ -66,11 +67,13 @@ pub fn theme(skin: Skin) -> Theme {
             ok: rgb(0x7ee2b0),      // --success
             danger: rgb(0xe09999),  // --error
             code: rgb(0x0b0a10),
+            syn_comment: rgb(0x9b96a5),
+            syn_keyword: rgb(0xb36bff),
+            syn_string: rgb(0x7ee2b0),
             syn_number: rgb(0xe3b56b),
             syn_function: rgb(0x8fb4ff),
             syn_type: rgb(0xdca8f0),
             syn_property: rgb(0x9cc4cf),
-            logo_tile: rgb(0x080707),
         },
         // Light counterpart for the wipe: same purple family on a pale violet ground.
         Skin::Sky => Theme {
@@ -87,13 +90,46 @@ pub fn theme(skin: Skin) -> Theme {
             ok: rgb(0x1b7a45),
             danger: rgb(0xb42318),
             code: rgb(0xfbfaff),
+            syn_comment: rgb(0x5c566a),
+            syn_keyword: rgb(0x6d2ee0),
+            syn_string: rgb(0x1b7a45),
             syn_number: rgb(0x8a5300),
             syn_function: rgb(0x2257c4),
             syn_type: rgb(0x9a3aa8),
             syn_property: rgb(0x2b6675),
-            logo_tile: rgb(0x080707),
         },
     }
+}
+
+/// Colours of an installed theme, as the engine worked them out. None when any is missing.
+pub fn from_palette(value: &serde_json::Value) -> Option<(Theme, bool)> {
+    let get = |key: &str| {
+        let text = value.get(key)?.as_str()?.strip_prefix('#')?;
+        (text.len() == 6).then(|| u32::from_str_radix(text, 16).ok().map(rgb)).flatten()
+    };
+    let theme = Theme {
+        bg: get("bg")?,
+        bg_soft: get("bgSoft")?,
+        panel: get("panel")?,
+        panel_2: get("panel2")?,
+        line: get("line")?,
+        text: get("text")?,
+        muted: get("muted")?,
+        accent: get("accent")?,
+        fill: get("fill")?,
+        on_fill: get("onFill")?,
+        ok: get("ok")?,
+        danger: get("danger")?,
+        code: get("code")?,
+        syn_comment: get("synComment")?,
+        syn_keyword: get("synKeyword")?,
+        syn_string: get("synString")?,
+        syn_number: get("synNumber")?,
+        syn_function: get("synFunction")?,
+        syn_type: get("synType")?,
+        syn_property: get("synProperty")?,
+    };
+    Some((theme, value.get("dark")?.as_bool()?))
 }
 
 /// Same hue, scaled alpha. Used for fades instead of whole-element opacity.

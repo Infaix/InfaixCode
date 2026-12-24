@@ -76,8 +76,6 @@ impl Only {
 
 #[derive(Default)]
 pub(crate) struct Activity {
-    /// The bottom pane shows this instead of the terminal.
-    pub shown: bool,
     trace: Option<Trace>,
     checkpoints: Vec<Checkpoint>,
     /// The session the trace belongs to.
@@ -90,6 +88,13 @@ pub(crate) struct Activity {
 }
 
 /// Short words for a duration.
+/// Enough of an output to see what went wrong: its end, where the error usually is.
+pub(crate) fn last_part(text: &str) -> String {
+    const MOST: usize = 1500;
+    let skip = text.chars().count().saturating_sub(MOST);
+    if skip == 0 { text.trim().to_string() } else { format!("...{}", text.chars().skip(skip).collect::<String>().trim()) }
+}
+
 fn took(ms: u64) -> String {
     match ms {
         0..=999 => format!("{ms} ms"),
@@ -112,20 +117,14 @@ fn state_words(step: &Step) -> &'static str {
 }
 
 impl Shell {
-    pub(crate) fn show_activity(&mut self, cx: &mut Context<Self>) {
-        let hide = self.tab == Tab::Dev && self.prefs.term_open && self.activity.shown;
-        self.set_tab(Tab::Dev);
-        self.activity.shown = !hide;
-        self.prefs.term_open = !hide;
-        self.activity.stale = true;
-        self.save_prefs();
-        cx.notify();
+    pub(crate) fn show_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_view(crate::docks::View::Activity, window, cx);
     }
 
     /// Keeps the list current while it is on screen: one request at a time, and another when something happened since.
     pub(crate) fn refresh_activity(&mut self) {
         if self.activity.of != self.session {
-            self.activity = Activity { shown: self.activity.shown, only: self.activity.only, of: self.session.clone(), stale: true, ..Default::default() };
+            self.activity = Activity { only: self.activity.only, of: self.session.clone(), stale: true, ..Default::default() };
         }
         let Some(session) = self.session.clone() else { return };
         if self.activity.loading || !std::mem::take(&mut self.activity.stale) || !matches!(self.engine, Engine::Ready) {
@@ -173,36 +172,6 @@ impl Shell {
         }
     }
 
-    /// The two views of the bottom pane.
-    pub(crate) fn bottom_tabs(&self, t: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        let on = self.activity.shown;
-        let tab = |id: &'static str, name: &'static str, on: bool| {
-            control(t, id, name)
-                .role(gpui::Role::Tab)
-                .aria_selected(on)
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(3.))
-                .text_size(px(12.))
-                .text_color(if on { t.text } else { t.muted })
-                .when(on, |el| el.bg(t.panel_2))
-                .child(name)
-        };
-        div()
-            .flex()
-            .gap(px(2.))
-            .child(tab("bottom-term", "Terminal", !on).on_click(cx.listener(|this, _, window, cx| {
-                this.activity.shown = false;
-                window.focus(&this.space.term_focus.clone(), cx);
-                cx.notify();
-            })))
-            .child(tab("bottom-activity", "Activity", on).on_click(cx.listener(|this, _, _, cx| {
-                this.activity.shown = true;
-                this.activity.stale = true;
-                cx.notify();
-            })))
-    }
-
     pub(crate) fn activity_pane(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let act = &self.activity;
         let totals = act.trace.as_ref().map(|trace| trace.totals.clone()).unwrap_or_default();
@@ -225,7 +194,6 @@ impl Shell {
             .gap(px(12.))
             .px(px(14.))
             .py(px(5.))
-            .child(self.bottom_tabs(t, cx))
             .child(filters)
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).when(act.trace.is_some(), |el| el.child(sum)))
             .when(cut_short, |el| {
@@ -268,7 +236,7 @@ impl Shell {
         } else {
             div().p(px(14.)).child(self.load_state(t, "trace", "Loading activity.", cx)).into_any_element()
         };
-        div().h(px(self.prefs.term_h)).flex_none().flex().flex_col().bg(t.panel).child(head).child(body).into_any_element()
+        div().size_full().flex_none().flex().flex_col().bg(t.panel).child(head).child(body).into_any_element()
     }
 
     fn step_row(&self, t: &Theme, step: &Step, cx: &mut Context<Self>) -> AnyElement {
@@ -376,6 +344,14 @@ impl Shell {
             .gap(px(10.))
             .child(div().font_weight(FontWeight::SEMIBOLD).child(step.title.clone()))
             .child(div().text_size(px(12.)).text_color(t.muted).child(when))
+            .children(match step.state.as_str() {
+                "failed" | "denied" => {
+                    let words = format!("This step went wrong: {} {}\n{}\nFind out why, and fix it.", step.title, step.detail, last_part(step.output.as_deref().unwrap_or("")));
+                    Some(ghost(t, "step-fix", "Ask the agent to fix it").text_size(px(12.)).tooltip(tip(t, "Puts what went wrong into the message box")).on_click(cx.listener(move |this, _, window, cx| this.tell_agent(words.trim(), window, cx))))
+                }
+                "waiting" => Some(ghost(t, "step-answer", "Answer it").text_size(px(12.)).tooltip(tip(t, "Shows the whole request, with Allow and Deny")).on_click(cx.listener(|this, _, window, cx| this.show_view(View::Agent, window, cx)))),
+                _ => None,
+            })
             .when(input.is_none() && !step.detail.is_empty(), |el| el.child(div().text_size(px(13.)).child(step.detail.clone())))
             .when_some(input, |el, text| el.child(part("Asked for", "copy-input", text, cx)))
             .when_some(output, |el, text| el.child(part("Came back", "copy-output", text, cx)))

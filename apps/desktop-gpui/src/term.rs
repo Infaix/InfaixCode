@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 const SCROLLBACK: usize = 5000;
+/// Never handed to a program this app starts.
+pub const PRIVATE_ENV: [&str; 7] = ["NVIDIA_API_KEY", "OPENROUTER_API_KEY", "EXPLABS_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "INFAIX_GATE_ADMIN_TOKEN"];
 
 type Out = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -69,7 +71,7 @@ impl UserTerminal {
         if std::path::Path::new(folder).is_dir() {
             command.cwd(folder);
         }
-        for key in ["NVIDIA_API_KEY", "OPENROUTER_API_KEY", "EXPLABS_API_KEY", "OPENCODE_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "INFAIX_GATE_ADMIN_TOKEN"] {
+        for key in PRIVATE_ENV {
             command.env_remove(key);
         }
         let child = pair.slave.spawn_command(command).map_err(|err| err.to_string())?;
@@ -151,6 +153,12 @@ impl UserTerminal {
         self.scroll(i32::MIN / 2);
         self.send(&bytes);
         true
+    }
+
+    /// Types a command and presses Enter.
+    pub fn run(&self, command: &str) {
+        self.send(command.replace(['\r', '\n'], " ").as_bytes());
+        self.send(b"\r");
     }
 
     pub fn paste(&self, text: &str) {

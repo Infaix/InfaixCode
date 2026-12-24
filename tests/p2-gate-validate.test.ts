@@ -51,6 +51,10 @@ it("DeepSeek: key only to the official origin, reasoning_content dropped, bounde
     chat("deepseek", { kind: "deepseek", baseUrl: "https://evil.example/v1", apiKey: "k" }, { model: "deepseek-chat", messages: [] }, new AbortController().signal),
     /only sent to https:\/\/api\.deepseek\.com/,
   );
+  await assert.rejects(
+    chat("openrouter", { kind: "openrouter", baseUrl: "https://openrouter.ai.evil.example/api/v1", apiKey: "k" }, { model: "a/b", messages: [] }, new AbortController().signal),
+    /only sent to https:\/\/openrouter\.ai;/,
+  );
   const body = deepseekBody({ messages: [{ role: "assistant", content: "a", reasoning_content: "secret thoughts" }, { role: "user", content: "b" }] });
   assert.deepEqual(body.messages, [{ role: "assistant", content: "a" }, { role: "user", content: "b" }]);
   assert.equal(retryDelayMs(0, null), RETRY.initialMs);

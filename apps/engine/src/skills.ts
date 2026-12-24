@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { infaixHome } from "#platform";
-import { ECC_DIR } from "./ecc.ts";
+import { ECC_DIR, eccAgents, eccCommands } from "./ecc.ts";
 
 export const BUILTIN_SKILLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills");
 const MAX_BODY = 24_000;
@@ -79,6 +79,41 @@ function builtinSkills(dir: string): Map<string, SkillInfo> {
     builtinCache.set(dir, found);
   }
   return found;
+}
+
+let warmed: Promise<void> | undefined;
+
+/**
+ * Reads the several hundred built-in files without holding up other requests, then fills the lists from what the
+ * system now has in memory. Whoever needs the lists waits for this first; on a slow disk it can take a while.
+ */
+export function builtinsReady(): Promise<void> {
+  warmed ??= (async () => {
+    const files: string[] = [];
+    const roots = [path.join(BUILTIN_SKILLS_DIR, "official"), path.join(BUILTIN_SKILLS_DIR, "third-party"), path.join(ECC_DIR, "skills")];
+    for (const root of roots) {
+      const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => []);
+      files.push(...entries.filter((entry) => entry.isDirectory()).map((entry) => path.join(root, entry.name, "SKILL.md")));
+    }
+    for (const kind of ["agents", "commands"]) {
+      const names = await fs.promises.readdir(path.join(ECC_DIR, kind)).catch(() => []);
+      files.push(...names.map((name) => path.join(ECC_DIR, kind, name)));
+    }
+    let next = 0;
+    const reader = async () => {
+      while (next < files.length) await fs.promises.readFile(files[next++]).catch(() => undefined);
+    };
+    await Promise.all(Array.from({ length: 8 }, reader));
+    for (const fill of [() => builtinSkills(BUILTIN_SKILLS_DIR), eccAgents, eccCommands]) {
+      try {
+        fill();
+      } catch {
+        // Whoever needs this list reads it again and reports what is wrong.
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  })();
+  return warmed;
 }
 
 export function listSkills(opts: { projectRoot?: string; trusted?: boolean; builtinDir?: string } = {}): SkillInfo[] {

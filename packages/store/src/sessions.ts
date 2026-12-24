@@ -113,6 +113,28 @@ export function renameSession(db: Db, id: string, title: string): void {
   db.prepare("UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?").run(title, new Date().toISOString(), id);
 }
 
+/**
+ * Deletes a session with its messages, approvals, to-dos and checkpoints. Spending records stay: they are the ledger.
+ * Returns the saved file contents that no other checkpoint needs any more.
+ */
+export function deleteSession(db: Db, id: string): string[] {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const mine = "(SELECT id FROM checkpoints WHERE session_id = ?)";
+    const blobs = db.prepare(`SELECT DISTINCT blob_sha AS sha FROM checkpoint_files WHERE blob_sha IS NOT NULL AND checkpoint_id IN ${mine}`).all(id) as Array<{ sha: string }>;
+    db.prepare(`DELETE FROM checkpoint_files WHERE checkpoint_id IN ${mine}`).run(id);
+    for (const table of ["checkpoints", "todos", "approvals", "agents", "events"]) db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(id);
+    db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
+    const used = db.prepare("SELECT 1 FROM checkpoint_files WHERE blob_sha = ? LIMIT 1");
+    const free = blobs.map((row) => row.sha).filter((sha) => !used.get(sha));
+    db.exec("COMMIT");
+    return free;
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
+}
+
 export function getSettings(db: Db): Settings {
   const row = db.prepare("SELECT value_json FROM settings WHERE key = 'settings'").get() as { value_json: string } | undefined;
   if (!row) return { ...defaultSettings };

@@ -1,6 +1,6 @@
 # STATE — read first, update last
 
-Last updated: 2026-12-23 · by: Claude (editor, team flows, tool servers, updater, CLI)
+Last updated: 2026-12-24 · by: Claude (chat deletion, model picker, API keys, team room, title bar)
 
 ## Snapshot
 
@@ -39,6 +39,33 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 - Windows process-tree cleanup mechanism undecided (OD-11); code uses `taskkill /T /F`.
 
 ## Session log (newest first, append only)
+
+### 2026-12-24 (later) — map of the code, model dropdown, app icon, more useful buttons (Claude)
+- Engine: `GET /v1/code-map` (`codemap.ts`, `codemap-worker.ts`, `coderefs.ts`) reads import lines on a worker thread with a one minute limit. Desktop: Map tab (`map_view.rs`, layout in `graph.rs`), Obsidian's look only.
+- Desktop: model dropdown over the message box, an agent goes on with its last model, app icon through `build.rs` and `infaix.rc`. New buttons on existing features: Insert, To terminal, Open file, Ask to fix it, Fix a problem, Run again, Run tests, Commit, Ask for a review, read the key file again, check the setup.
+- Slow computers: the app, both CLIs and the engine wait 60 to 75 s instead of 15 to 20 s for a start, and stop waiting when the process has ended. A failed start always offers "Start the engine again".
+- Gate, found by two haiku reviews: a provider entry put at another address before a key was saved got that key. Now `resolveRowKey` gives a key from the keys file or environment only to that kind's own address; any other entry needs the key it was added with. A key for "openai-compatible" needs its address. Ollama outside this computer and its network is no longer free and local. The key change was reviewed again; the Ollama change was not.
+- Known, not changed: NVIDIA, OpenCode and openai-compatible keys cannot be checked, so a mistyped one replaces a good one.
+- Tests: engine and gate 654, Rust CLI 5, desktop 67. Not tried by hand: typing in the dropdown, dragging dots, wheel zoom, sliders with a mouse, Mac, high DPI.
+
+### 2026-12-24 — deleting chats, model picker, API keys, team room, title bar (Claude)
+- Engine: `DELETE` and `PATCH /v1/sessions/:id`, `running` on session rows, `DELETE /v1/providers/:kind/key`, flow templates (`templates.ts`), copy a flow, delete a run, cost of a run, messages to one teammate. Deleting is refused while a run, goal loop, flow or agent copy uses the chat; spend records stay.
+- Gate: a key the provider refuses is not saved and the old one stays (`keyState`). NVIDIA and OpenCode cannot be checked for free. `fromEnv` marks keys from environment variables.
+- Desktop: `chats.rs`, `keys_view.rs`, `room_view.rs`, `title_bar.rs`; `models_view.rs` rewritten with favourites. Up to three models side by side. Transparent logo.
+- Found by clicking through and fixed: API keys kept loading when opened before the engine was up; the app replayed up to 1,000 old events at every start (old "Finished" notices, chats wrongly shown as working). `GET /v1/events?since=now` skips the past.
+- Tests: engine 648, Rust CLI 5, desktop 62. Run on a copy on C:, in parts. Clicked through on Windows with stand-in models, both themes, down to 1040 x 640. Not tried: real provider keys, paid models, Mac, high DPI, IME, dragging the window by the new bar.
+- Two haiku security reviews: deletion, keys and flows, then the key check. The second found that a provider added at another web address got the key already saved for its kind. Fixed: keys of known providers only go to their own address or a program on this computer (DeepSeek: only DeepSeek), a new address needs its own key (`requireOwnKey`), and `keyRef` is no longer accepted from requests. These last fixes have tests but no review.
+- Known, not changed: when a provider is offline or cannot be asked, a new key replaces the old one unchecked; the browser UI passes the engine token in the address of its event stream.
+
+### 2026-12-23 — editor overhaul: menus, Git, extensions, suggestions, agents in copies (Claude)
+- Desktop: the editor is the main window with Editor, Chat and Cowork on a side strip; menu bar (`menubar.rs`), panels that move and resize (`docks.rs`), Git, search, extensions, outline and problems (`panels.rs`), language servers (`lsp.rs`), 16 settings sections, multi-cursor, snippets, minimap, folding, split editors, light, dark and system theme in Settings.
+- Agent changes are kept or undone one by one in the file, "@" context, agents in a worktree of their own (`agent_edits.rs`, `apps/engine/src/copies.ts`).
+- Engine: `git.ts`, `search.ts` (search, replace, rename, file actions, all with undo), `extensions.ts`, `complete.ts` (suggestions, commit messages, rewrite), `own-tools.ts` (`ask_user`, `search_sessions`; ideas from Hermes and DeepSeek Harness), usage report. Gate: `/v1/completions` for fill in the middle, under the same caps as chat.
+- The engine read about 450 built-in files one by one on the first request and answered nobody for 11 s on a slow disk. It now reads them in the background (`builtinsReady`).
+- Security: haiku reviews of Git and files, gate and extensions, and of the fixes. Confirmed findings fixed with tests: key files in commit messages (also renamed ones), Git's folder under other Windows names, links, tasks in folders that are not trusted, passwords in remote addresses, slow patterns, half finished replaces, archive sizes, unreadable answers not counted as spend.
+- Clicked through on Windows with a stand-in model: menus, `@`, agent edits, undo of one change, a copy brought in, staging, commit, history, search, live extension list, folding, resizing, moving a panel, light theme, Chat, Cowork. Not clicked: extension install, rename with a real language server, push to GitHub, high DPI, IME.
+- **Slow drive:** the repo is on a USB stick that gets very slow under load. Full `npm test` there timed out; a copy on C: passes in about 80 s. Build with `CARGO_TARGET_DIR` on a fast drive.
+- New open decisions: OD-32, OD-33.
 
 ### 2026-12-23 — review fixes for 2eb8be5 (Claude)
 - Two haiku reviews plus the automatic one on `2eb8be5`; every finding was checked in the code first. A third reviewer checked the fixes and found four small gaps, fixed with tests; only those last four have had no review.

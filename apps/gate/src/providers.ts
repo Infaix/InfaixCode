@@ -2,6 +2,7 @@ import { ApiError, ErrorCodes } from "#contracts";
 import { redactSecrets } from "#security";
 import { readCompletionStream } from "./stream.ts";
 import type { StreamHooks } from "./stream.ts";
+import type { Fill } from "./validate.ts";
 
 export interface ProviderModel {
   model: string;
@@ -40,10 +41,22 @@ const LOCAL_KINDS = new Set(["echo", "ollama", "llama.cpp", "lmstudio"]);
 export function isLoopback(baseUrl: string): boolean {
   try {
     const host = new URL(baseUrl).hostname;
-    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "0.0.0.0";
+    return host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "0.0.0.0";
   } catch {
     return false;
   }
+}
+
+/** This computer or the home or office network, where nobody charges for an own Ollama. */
+export function isNearby(baseUrl: string): boolean {
+  if (isLoopback(baseUrl)) return true;
+  if (!URL.canParse(baseUrl)) return false;
+  const host = new URL(baseUrl).hostname;
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    const [a, b] = host.split(".").map(Number);
+    return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127);
+  }
+  return /^[a-z][a-z0-9-]*(\.local|\.lan|\.home\.arpa)?$/.test(host);
 }
 
 export function isLocalProvider(kind: string, baseUrl: string): boolean {
@@ -152,14 +165,16 @@ export async function listModels(kind: string, account: AccountContext): Promise
     const root = account.baseUrl.replace(/\/v1\/?$/, "");
     const data = await getJson(`${root}/api/tags`, {});
     const models = (data.models ?? []) as Array<{ name?: string }>;
+    // Out on the internet an "Ollama" is somebody else's computer: not free, not local, so it needs a grant like any other.
+    const near = isNearby(account.baseUrl);
     return models
       .filter((model) => typeof model.name === "string")
       .map((model) => ({
         model: model.name as string,
-        priceIn: 0,
-        priceOut: 0,
-        free: true,
-        classification: "local",
+        priceIn: near ? 0 : null,
+        priceOut: near ? 0 : null,
+        free: near,
+        classification: near ? "local" : "unclassified",
         local,
       }));
   }
@@ -254,6 +269,25 @@ export interface AccountTest {
   modelCount: number;
   models: string[];
   detail: string;
+  /** Whether the provider took the key. Some show their models to anyone, so a list alone proves nothing. */
+  key: "accepted" | "refused" | "unknown";
+}
+
+/** These answer the model list without looking at the key, and offer no free way to check it. */
+const OPEN_LISTS = new Set(["nvidia", "opencode-go", "openai-compatible"]);
+const refused = (err: unknown) => /returned 40[13]\b/.test(err instanceof Error ? err.message : String(err));
+
+/** Asks the provider about the key, with a request that costs nothing. */
+export async function keyState(kind: string, account: AccountContext): Promise<AccountTest["key"]> {
+  if (kind === "echo" || isLocalProvider(kind, account.baseUrl)) return "accepted";
+  if (!account.apiKey || !account.baseUrl) return "unknown";
+  try {
+    assertKeyOrigin(kind, account);
+    await getJson(`${baseUrlFor(kind, account)}/${kind === "openrouter" ? "key" : "models"}`, bearerHeaders(account.apiKey));
+    return OPEN_LISTS.has(kind) ? "unknown" : "accepted";
+  } catch (err) {
+    return refused(err) ? "refused" : "unknown";
+  }
 }
 
 function safeDetail(text: string, apiKey?: string): string {
@@ -262,9 +296,10 @@ function safeDetail(text: string, apiKey?: string): string {
   return out;
 }
 
-function accountOk(kind: string, models: ProviderModel[], detail: string, apiKey?: string): AccountTest {
+function accountOk(kind: string, models: ProviderModel[], detail: string, apiKey?: string, key: AccountTest["key"] = "accepted"): AccountTest {
   return {
     ok: true,
+    key,
     kind,
     modelCount: models.length,
     models: models.map((row) => row.model).slice(0, 12),
@@ -276,6 +311,7 @@ function accountFail(kind: string, err: unknown, apiKey?: string): AccountTest {
   const message = err instanceof Error ? err.message : String(err);
   return {
     ok: false,
+    key: refused(err) ? "refused" : "unknown",
     kind,
     modelCount: 0,
     models: [],
@@ -286,26 +322,22 @@ function accountFail(kind: string, err: unknown, apiKey?: string): AccountTest {
 export async function testAccount(kind: string, account: AccountContext): Promise<AccountTest> {
   try {
     if (kind === "echo") {
-      return { ok: true, kind, modelCount: 1, models: ["echo"], detail: "echo ready" };
+      return { ok: true, key: "accepted", kind, modelCount: 1, models: ["echo"], detail: "echo ready" };
     }
 
     if (kind === "openrouter" && account.apiKey) {
-      let keyOk = false;
-      try {
-        await getJson(`${baseUrlFor("openrouter", account)}/key`, bearerHeaders(account.apiKey));
-        keyOk = true;
-      } catch {
-        keyOk = false;
-      }
+      const key = await keyState(kind, account);
       const models = await listModels(kind, account);
-      const detail = keyOk
+      const detail = key === "accepted"
         ? `OpenRouter key ok, ${models.length} models`
         : `OpenRouter listed ${models.length} models`;
-      return accountOk(kind, models, detail, account.apiKey);
+      return accountOk(kind, models, detail, account.apiKey, key);
     }
 
     const models = await listModels(kind, account);
-    return accountOk(kind, models, `${kind} ok, ${models.length} models`, account.apiKey);
+    // Some lists come back empty instead of failing, so the key is asked about on its own.
+    const key = models.length > 0 && !OPEN_LISTS.has(kind) ? "accepted" : await keyState(kind, account);
+    return accountOk(kind, models, `${kind} ok, ${models.length} models`, account.apiKey, key);
   } catch (err) {
     return accountFail(kind, err, account.apiKey);
   }
@@ -398,20 +430,27 @@ function echoReply(body: Record<string, unknown>): Record<string, unknown> {
   };
 }
 
-/** The only origin a DeepSeek key is ever sent to (pattern from DS-Bot's deepseek-services). */
+/** Where DeepSeek keys go (pattern from DS-Bot's deepseek-services). */
 export const DEEPSEEK_ORIGIN = "https://api.deepseek.com";
 
-/** Refuses to send a DeepSeek key anywhere but DeepSeek. Applies to chats and to model lists. */
+/**
+ * Refuses to send a key of a known provider to any other address: for chats, suggestions and model lists.
+ * A program on this computer may stand in between (a proxy, a test), except for DeepSeek. Other addresses
+ * belong under "openai-compatible".
+ */
 function assertKeyOrigin(kind: string, account: AccountContext): void {
-  if (kind !== "deepseek" || !account.apiKey) return;
+  const known = Object.hasOwn(DEFAULT_BASE_URLS, kind) ? DEFAULT_BASE_URLS[kind] : "";
+  if (!account.apiKey || !account.baseUrl || !known || LOCAL_KINDS.has(kind)) return;
+  if (kind !== "deepseek" && isLoopback(account.baseUrl)) return;
+  const home = new URL(known).origin;
   let origin = "";
   try {
     origin = new URL(account.baseUrl).origin;
   } catch {
     // invalid URL falls through to the refusal
   }
-  if (origin !== DEEPSEEK_ORIGIN) {
-    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `a DeepSeek key is only sent to ${DEEPSEEK_ORIGIN}; this provider points at '${origin || account.baseUrl}'`, 502);
+  if (origin !== home) {
+    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `a ${kind} key is only sent to ${home}; this provider points at '${origin || account.baseUrl}'`, 502);
   }
 }
 // Only replies that mean "not processed" are retried: a 5xx can arrive after the provider already billed
@@ -466,9 +505,60 @@ export function parseCompletion(text: string): Record<string, unknown> {
     // reported below
   }
   if (!json || typeof json !== "object" || json.error || !Array.isArray(json.choices)) {
-    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider sent no completion: ${text.slice(0, 400)}`, 502);
+    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider sent no completion: ${text.slice(0, 400)}`, 502, { answered: !json?.error });
   }
   return json;
+}
+
+/** Which services fill a gap in text themselves. Others get the same question as a chat message, asked by the engine. */
+export function fillStyle(kind: string, baseUrl: string): "ollama" | "deepseek" | "llama.cpp" | "mistral" | "echo" | undefined {
+  if (kind === "echo" || kind === "ollama" || kind === "deepseek" || kind === "llama.cpp") return kind;
+  try {
+    const host = new URL(baseUrl).hostname;
+    return host === "api.mistral.ai" || host === "codestral.mistral.ai" ? "mistral" : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Fills the gap between two pieces of text. The answer has the shape of a chat reply, so it is counted the same way. */
+export async function fillIn(kind: string, account: AccountContext, model: string, fill: Fill, maxTokens: number, signal: AbortSignal): Promise<ChatResult> {
+  const reply = (content: unknown, finish: unknown, usage?: Record<string, unknown>): ChatResult => ({
+    json: { choices: [{ index: 0, message: { role: "assistant", content: typeof content === "string" ? content : "" }, finish_reason: finish === "length" ? "length" : "stop" }], ...(usage ? { usage } : {}) },
+  });
+  const style = fillStyle(kind, account.baseUrl);
+  // For tests: the echo model fills in what a comment on the last line asks for.
+  if (style === "echo") return reply(/fill:(.*)$/.exec(fill.prompt)?.[1] ?? "", "stop", { prompt_tokens: 5, completion_tokens: 5 });
+  if (!style) throw new ApiError(ErrorCodes.BAD_REQUEST, "this model cannot fill gaps", 422);
+  assertKeyOrigin(kind, account);
+  const base = trimBase(account.baseUrl);
+  const root = base.replace(/\/v1$/, "");
+  const shared = { model, prompt: fill.prompt, suffix: fill.suffix, max_tokens: maxTokens, temperature: 0, stream: false, ...(fill.stop.length ? { stop: fill.stop } : {}) };
+  const [url, body]: [string, Record<string, unknown>] =
+    style === "ollama"
+      ? [`${root}/api/generate`, { model, prompt: fill.prompt, suffix: fill.suffix, stream: false, keep_alive: "15m", options: { num_predict: maxTokens, temperature: 0, stop: fill.stop } }]
+      : style === "llama.cpp"
+        ? [`${root}/infill`, { input_prefix: fill.prompt, input_suffix: fill.suffix, n_predict: maxTokens, temperature: 0, cache_prompt: true, stream: false, stop: fill.stop }]
+        : style === "deepseek"
+          ? [`${DEEPSEEK_ORIGIN}/beta/completions`, shared]
+          : [`${base}/fim/completions`, shared];
+  // Sent once: by the time a second try answered, you would have typed on.
+  const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...bearerHeaders(account.apiKey) }, body: JSON.stringify(body), signal });
+  const text = await response.text();
+  if (!response.ok) {
+    if (style === "ollama" && /does not support insert/i.test(text)) throw new ApiError(ErrorCodes.BAD_REQUEST, "this model cannot fill gaps", 422);
+    throw new ApiError(ErrorCodes.PROVIDER_ERROR, `provider returned ${response.status}: ${text.slice(0, 400)}`, 502);
+  }
+  let json: Record<string, unknown>;
+  try {
+    json = JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    throw new ApiError(ErrorCodes.PROVIDER_ERROR, "provider sent no completion", 502, { answered: true });
+  }
+  if (style === "ollama") return reply(json.response, json.done_reason, { prompt_tokens: json.prompt_eval_count, completion_tokens: json.eval_count });
+  if (style === "llama.cpp") return reply(json.content, json.stopped_limit === true || json.stop_type === "limit" ? "length" : "stop", { prompt_tokens: json.tokens_evaluated, completion_tokens: json.tokens_predicted });
+  const choice = (parseCompletion(text).choices as Array<Record<string, unknown>>)[0] ?? {};
+  return reply(choice.text ?? (choice.message as Record<string, unknown> | undefined)?.content, choice.finish_reason, json.usage as Record<string, unknown> | undefined);
 }
 
 /** With `hooks`, the reply is streamed: text is handed on as it arrives. The result is the whole reply either way. */

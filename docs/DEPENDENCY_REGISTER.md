@@ -60,6 +60,7 @@ Pin policy (OD-13): runtime-critical packages are pinned **exactly**; dev toolin
 
 | ID | Package | Version | Licence | Purpose |
 |---|---|---|---|---|
+| D-35 | `embed-resource` | **3.0.12** | MIT | Build only, Windows only: puts the app icon into the desktop program. GPUI already builds with this version |
 | DV-01 | `typescript` | pin at P1-01 | Apache-2.0 | strict ESM |
 | DV-02 | `turbo` | 2.11.14 | MIT | task runner |
 | DV-03 | `vitest` | 5.1.2 | MIT | unit / contract / integration (engines `^22.12 \|\| ^24`) |

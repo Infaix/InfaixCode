@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const ENGINE_WAIT: Duration = Duration::from_secs(20);
+/// A slow disk or a virus scan can hold up the first start for a good while.
+const ENGINE_WAIT: Duration = Duration::from_secs(75);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[derive(Debug, Clone, Deserialize)]
@@ -147,7 +148,7 @@ fn engine_command(repo_root: &Path, breakaway: bool) -> Result<Command, String> 
     Ok(command)
 }
 
-fn spawn_engine(repo_root: &Path) -> Result<(), String> {
+fn spawn_engine(repo_root: &Path) -> Result<std::process::Child, String> {
     if let Some(parent) = log_path().parent() {
         fs::create_dir_all(parent).map_err(|err| format!("could not create log dir: {err}"))?;
     }
@@ -155,10 +156,9 @@ fn spawn_engine(repo_root: &Path) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|err| format!("could not create run dir: {err}"))?;
     }
     match engine_command(repo_root, true)?.spawn() {
-        Ok(_) => Ok(()),
+        Ok(child) => Ok(child),
         Err(first) => engine_command(repo_root, false)?
             .spawn()
-            .map(|_| ())
             .map_err(|err| format!("failed to start node engine ({first}; retry: {err})")),
     }
 }
@@ -173,7 +173,7 @@ pub fn ensure_engine() -> Result<Discovery, String> {
     let repo_root = find_repo_root().ok_or_else(|| {
         "could not find the InfaixCode repo root (apps/engine/src/main.ts)".to_string()
     })?;
-    spawn_engine(&repo_root)?;
+    let mut child = spawn_engine(&repo_root)?;
     let deadline = Instant::now() + ENGINE_WAIT;
     while Instant::now() < deadline {
         if let Some(discovery) = read_discovery() {
@@ -181,9 +181,13 @@ pub fn ensure_engine() -> Result<Discovery, String> {
                 return Ok(discovery);
             }
         }
+        // It gave up, so there is nothing left to wait for. An engine that found another one running also ends, without an error.
+        if matches!(child.try_wait(), Ok(Some(status)) if !status.success()) {
+            break;
+        }
         thread::sleep(Duration::from_millis(200));
     }
-    Err("engine did not start; see the engine log under INFAIX_HOME or ~/.infaix/logs".into())
+    Err(format!("What went wrong is at the end of {}", log_path().display()))
 }
 
 #[cfg(test)]

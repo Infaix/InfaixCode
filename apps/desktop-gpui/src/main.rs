@@ -3,6 +3,11 @@
 //!
 //! Engine I/O runs on `worker`; this file only renders state and turns input into `Cmd`s.
 //! Motion lives in `motion` and is time based: frames are requested only while something moves.
+mod agent_edits;
+mod chats;
+mod keys_view;
+mod room_view;
+mod title_bar;
 mod buffer;
 mod cowork_view;
 mod dev_extra;
@@ -12,8 +17,15 @@ mod editor;
 mod activity;
 mod flow;
 mod flow_view;
+mod graph;
+mod map_view;
 mod http;
 mod image_view;
+mod docks;
+mod lsp;
+mod menubar;
+mod panels;
+mod studio;
 mod input;
 mod markdown;
 mod menu_view;
@@ -42,7 +54,7 @@ use gpui::{
 use gpui_platform::application;
 use input::{InputColors, Quit, TextInput};
 use motion::{Tween, decode, ease_in_out, ease_out, lerp, odometer, progress};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -51,14 +63,23 @@ use term::UserTerminal;
 use theme::{Skin, Theme, alpha, theme};
 use prefs::Prefs;
 use flow::{Cache, Undo};
+use docks::{Dock, View};
 use image_view::Picture;
+use menubar::{Do, What};
 use voice::{Voice, VoiceMsg, append_phrase};
+use title_bar::BAR_H;
 use widgets::{bind, DISPLAY, MONO, UI, avatar, ghost, primary, tag, tip};
 use worker::{ChangeRow, Cmd, MissionRow, ModelRow, Msg, SkillRow};
 
 const INTER_TTF: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
 const GROTESK_TTF: &[u8] = include_bytes!("../assets/fonts/SpaceGrotesk.ttf");
-const LOGO_PNG: &[u8] = include_bytes!("../assets/infaix-logo.png");
+/// The mark without a ground of its own: as it is, darker for light themes, and both again for small places.
+const LOGOS: [&[u8]; 4] = [
+    include_bytes!("../assets/infaix-logo.png"),
+    include_bytes!("../assets/infaix-logo-light.png"),
+    include_bytes!("../assets/infaix-logo-small.png"),
+    include_bytes!("../assets/infaix-logo-light-small.png"),
+];
 const ECHO_ROUTE: &str = "echo/echo";
 
 // Durations, in ms. Each one has a job; see DESIGN.md "Motion".
@@ -77,7 +98,7 @@ actions!(
     shell,
     [
         SaveFile, CloseFile, NextFile, PreviousFile, AddSelection, ToggleRail, ToggleAgent, ToggleTerminal, ShowActivity,
-        Submit, ToggleTheme, ShowChat, ShowDev, ShowCowork, ToggleCommands, Dismiss, ToggleMotion, PrevModel, NextModel,
+        Submit, ToggleTheme, ShowChat, ShowDev, ShowCowork, ShowMap, ToggleCommands, Dismiss, ToggleMotion, PrevModel, NextModel,
         ToggleVoice, QuickOpen, FocusAgent, ShowSettings, ToggleSkills, FocusNext, FocusPrev,
         ChooseModel, StopTurn, Allow, Deny, NewSession, GoBack
     ]
@@ -85,9 +106,10 @@ actions!(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Chat,
     Dev,
+    Chat,
     Cowork,
+    Map,
     Settings,
 }
 
@@ -219,6 +241,11 @@ struct Swipe {
 
 struct Shell {
     skin: Skin,
+    /// Colours of an installed theme, in place of the built-in ones.
+    custom: Option<Theme>,
+    studio: studio::Studio,
+    /// The settings page on screen.
+    section: &'static str,
     /// Start of the theme wipe and whether the skin has been swapped under it yet.
     wipe: Option<(Instant, bool)>,
     reduced: bool,
@@ -229,8 +256,15 @@ struct Shell {
     space: workspace::Workspace,
     updates: updates::Updates,
     crew: flow_view::Crew,
+    map: map_view::Map,
     activity: activity::Activity,
-    starter_builder: Option<String>,
+    chats: chats::Chats,
+    keys: keys_view::Keys,
+    /// What the open model list is for.
+    picking: chats::PickFor,
+    model_scroll: gpui::UniformListScrollHandle,
+    /// All providers are being asked for their models.
+    syncing: bool,
     /// Where the pointer is on the flow canvas.
     pointer: (f32, f32),
     /// Tool servers as the engine describes them.
@@ -279,6 +313,8 @@ struct Shell {
     /// Lists that failed to load, by name, with the reason.
     load_errors: HashMap<&'static str, String>,
     model_open: bool,
+    model_drop: bool,
+    drop_closed: Option<Instant>,
     model_query: Entity<TextInput>,
     model_free: bool,
     /// Highlighted row in the open search list.
@@ -304,11 +340,14 @@ struct Shell {
     cards: Vec<Card>,
     next_id: u64,
     approval: Option<Ask>,
+    /// What the agent asked you, with answers to pick from.
+    question: Option<(String, Vec<String>)>,
+    usage_report: Option<Value>,
     /// Requests behind the one on screen: subagents can ask at the same time.
     asks: Vec<Ask>,
     today_tokens: Tween,
     today_cost: Tween,
-    logo: Arc<Image>,
+    logos: [Arc<Image>; 4],
     prefs: Prefs,
     voice: Voice,
     voice_state: VoiceState,
@@ -330,8 +369,6 @@ struct Shell {
     quick_open: bool,
     quick_input: Entity<TextInput>,
     name_input: Entity<TextInput>,
-    sections: HashSet<&'static str>,
-    model_menu: bool,
     port: u16,
 }
 
@@ -350,7 +387,7 @@ impl Focusable for Shell {
 
 impl Shell {
     fn t(&self) -> Theme {
-        theme(self.skin)
+        self.custom.unwrap_or(theme(self.skin))
     }
 
     fn id(&mut self) -> u64 {
@@ -372,7 +409,8 @@ impl Shell {
     }
 
     fn send_cmd(&mut self, cmd: Cmd) {
-        if self.cmd.send(cmd).is_err() {
+        // Without an engine the reason is on screen already, with a way to start it again.
+        if self.cmd.send(cmd).is_err() && !matches!(self.engine, Engine::Failed(_)) {
             self.set_status("engine worker stopped");
         }
     }
@@ -381,6 +419,9 @@ impl Shell {
         // Follow new text only while the reader is at the end. Their own message always scrolls.
         if who == Who::You || self.at_end() {
             self.transcript_scroll.scroll_to_bottom();
+        }
+        if who == Who::You {
+            self.lines.retain(|line| line.who != Who::Note || line.text != flow::EMPTY);
         }
         if self.lines.len() >= 400 {
             let gone = self.lines.remove(0);
@@ -402,6 +443,7 @@ impl Shell {
         self.lines.clear();
         self.open_tools.clear();
         self.approval = None;
+        self.question = None;
         self.asks.clear();
     }
 
@@ -445,6 +487,8 @@ impl Shell {
             "team" => Cmd::Api { method: "GET", path: "/v1/team".into(), body: Value::Null, what: "team" },
             "tools" => Cmd::Api { method: "GET", path: "/v1/mcp".into(), body: Value::Null, what: "tools" },
             "files" => Cmd::Files { root, dir: String::new() },
+            "keys" => return self.load_keys(),
+            "map" => return self.load_map(),
             "trace" => {
                 self.activity.stale = true;
                 return;
@@ -486,7 +530,7 @@ impl Shell {
             selection: alpha(t.accent, 0.3),
         };
         // Every text field follows the skin, not just the composer.
-        for field in [&self.composer, &self.skill_query, &self.check_input, &self.menu_query, &self.model_query, &self.quick_input, &self.name_input, &self.new_file_input].into_iter().chain(self.crew.fields.all()) {
+        for field in [&self.composer, &self.skill_query, &self.check_input, &self.menu_query, &self.model_query, &self.quick_input, &self.name_input, &self.new_file_input].into_iter().chain(self.crew.fields.all()).chain(self.studio.fields()).chain(self.chats.fields()).chain([&self.keys.field, &self.map.query]) {
             field.update(cx, |input, cx| {
                 input.colors = colors;
                 cx.notify();
@@ -498,13 +542,14 @@ impl Shell {
     // ---------- engine messages ----------
 
     fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let mut changed = self.drain_workspace(cx) | self.drain_updates(cx) | self.drain_team();
+        let mut changed = self.drain_workspace(cx) | self.drain_updates(cx) | self.drain_team() | self.drain_studio(window, cx);
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
                 Msg::Ready { port } => {
                     self.port = port;
                     self.engine = Engine::Ready;
+                    self.chats.asked_running = false;
                     self.send_cmd(Cmd::Skills { root: self.project_root.clone() });
                     self.send_cmd(Cmd::Missions);
                     self.send_cmd(Cmd::Commands { root: self.project_root.clone() });
@@ -512,25 +557,41 @@ impl Shell {
                     self.send_cmd(Cmd::TrustState { root: self.project_root.clone() });
                     self.set_status(format!("engine ready on port {port}"));
                     self.check_update();
+                    self.load_installed();
+                    self.load_tasks();
+                    if !matches!(self.prefs.theme.as_str(), "dark" | "light" | "system") {
+                        self.load_theme(self.prefs.theme.clone());
+                    }
                     self.send_cmd(Cmd::Sessions);
                     self.send_cmd(Cmd::Models);
                     self.send_cmd(Cmd::Usage);
                     self.send_cmd(Cmd::Files { root: self.project_root.clone(), dir: String::new() });
+                    if matches!(self.tab, Tab::Cowork | Tab::Map | Tab::Settings) {
+                        self.load_tab();
+                    }
                 }
                 Msg::Failed(err) => {
                     self.set_status("engine did not start");
-                    self.toast(format!("Engine did not start: {err}"), Tone::Danger);
+                    self.toast("The engine did not start.", Tone::Danger);
                     self.engine = Engine::Failed(err);
                 }
                 Msg::LoadFailed { what, err } => {
                     self.activity_failed();
                     self.load_errors.insert(what, err);
                 }
-                Msg::Sessions(rows) => {
+                Msg::Sessions(rows, at, busy) => {
+                    self.chats.at = at;
+                    // Once per start: after that the events say what starts and ends.
+                    if !std::mem::replace(&mut self.chats.asked_running, true) {
+                        self.running.extend(busy);
+                    }
                     self.load_errors.remove("sessions");
                     self.sessions = Some(rows);
                     self.save_cache();
                 }
+                Msg::ChatGone { id, err } => self.chat_gone(id, err),
+                Msg::Rival { route, session, err } => self.rival_started(route, session, err),
+                Msg::Side { what, answer } => self.side_answer(what, answer),
                 Msg::SessionReady { session } => {
                     self.starting = false;
                     self.running.insert(session.clone());
@@ -557,6 +618,9 @@ impl Shell {
                     self.space.tree.insert(dir, rows);
                 }
                 Msg::Mentions { query, paths } => {
+                    if query == self.studio.mention_sent {
+                        self.studio.mention_found = paths.clone();
+                    }
                     if query == self.quick_sent {
                         self.quick_results = paths;
                     }
@@ -614,7 +678,7 @@ impl Shell {
                         self.model_idx = i;
                     }
                     self.model_idx = self.model_idx.min(self.models.len().saturating_sub(1));
-                    self.carousel.set(self.model_idx as f64, true);
+                    self.settle_carousel(true);
                     self.save_cache();
                 }
                 Msg::Usage { today } => {
@@ -643,6 +707,7 @@ impl Shell {
                 }
                 Msg::Api { what: what @ ("trace" | "checkpoints" | "rewind"), body } => self.activity_answer(what, body),
                 Msg::Api { what, body } => self.team_answer(what, body, cx),
+                Msg::Ide { tag, answer } => self.ide_answer(tag, answer, window, cx),
                 Msg::Error(err) => {
                     self.refreshing = false;
                     self.toast(err, Tone::Danger);
@@ -678,6 +743,7 @@ impl Shell {
                     if self.session.as_deref() == Some(session.as_str()) {
                         self.load_errors.remove("changes");
                         self.changes = Some(files);
+                        self.load_copies();
                         self.check_files(cx);
                         // Keep an open review current instead of dropping its cache.
                         if let Some(path) = self.diff_of.clone() {
@@ -685,9 +751,19 @@ impl Shell {
                         }
                     }
                 }
-                Msg::TrustState(trusted) => self.trusted = Some(trusted),
+                Msg::TrustState(trusted) => {
+                    self.trusted = Some(trusted);
+                    self.load_tasks();
+                    self.git_changed();
+                }
                 Msg::Trusted { trusted } => {
                     self.trusted = Some(trusted);
+                    self.load_tasks();
+                    self.git_changed();
+                    self.load_marks();
+                    if !trusted {
+                        self.studio.hub = lsp::Hub::new(self.project_root.clone());
+                    }
                     self.toast(if trusted { "Folder trusted: check commands can run" } else { "Folder no longer trusted" }, Tone::Info);
                 }
                 Msg::Done(text) => {
@@ -726,6 +802,12 @@ impl Shell {
             let detail = event.pointer("/payload/detail").and_then(Value::as_str).unwrap_or("").to_string();
             if !ok {
                 self.toast(format!("Live updates paused: {detail}"), Tone::Danger);
+            }
+            return;
+        }
+        if kind == "session.deleted" {
+            if !replay && let Some(id) = event.pointer("/payload/id").and_then(Value::as_str) {
+                self.chat_gone(id.to_string(), None);
             }
             return;
         }
@@ -768,6 +850,7 @@ impl Shell {
         let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         match kind {
             "message.user" => {
+                self.question = None;
                 self.live = false;
                 // Already on screen since you pressed Send: the engine's copy confirms it.
                 let mine = if replay { None } else { self.pending.take() };
@@ -871,6 +954,10 @@ impl Shell {
                 }
             }
             "approval.decided" => self.close_ask(&text("id")),
+            "question.asked" => {
+                let options = event.pointer("/payload/options").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+                self.question = Some((text("question"), options));
+            }
             "todo.updated" => self.sync_cards(&payload),
             "agent.settled" if !replay => {
                 let stopped = std::mem::take(&mut self.stopping);
@@ -958,7 +1045,11 @@ impl Shell {
             self.send_cmd(Cmd::Command { session: self.session.clone(), root: self.project_root.clone(), name, args, mode: self.prefs.mode.clone() });
             return;
         }
-        // Cursor-style context: in Dev, the open file goes with the message unless turned off.
+        self.used_model(&model);
+        self.settle_carousel(true);
+        let comparing = self.tab == Tab::Chat && !self.chats.rivals.is_empty();
+        let extra = self.mentioned(&text, cx);
+        // Cursor-style context: in the editor, the open file goes with the message unless turned off.
         let open = self.editor().map(|editor| editor.read(cx)).filter(|_| self.tab == Tab::Dev && self.prefs.include_open_file);
         let text = match open {
             Some(editor) => format!(
@@ -968,14 +1059,18 @@ impl Shell {
                 if editor.dirty() { ", with edits that are not saved to disk" } else { "" }
             ),
             None => text,
-        };
+        } + &extra;
+        if comparing {
+            self.ask_rivals(&text);
+        }
         self.send_cmd(Cmd::Send {
             session: self.session.clone(),
             root: self.project_root.clone(),
             text,
             model,
             skills: self.pinned.clone(),
-            mode: self.prefs.mode.clone(),
+            // Several models in one folder must not write over each other.
+            mode: if comparing { "plan".into() } else { self.prefs.mode.clone() },
         });
     }
 
@@ -986,6 +1081,16 @@ impl Shell {
         }
         // Enter in the other single-line fields does that field's own job, never a send.
         if self.quick_input.focus_handle(cx).is_focused(window) {
+            // ":120" goes to that line of the file you are in.
+            let line = self.quick_input.read(cx).text().trim().strip_prefix(':').and_then(|line| line.trim().parse::<usize>().ok());
+            if let (Some(line), Some(editor)) = (line, self.editor().cloned()) {
+                self.quick_open = false;
+                self.set_tab(Tab::Dev);
+                editor.update(cx, |editor, cx| editor.go_to_line(line.max(1), cx));
+                self.focus_main(window, cx);
+                cx.notify();
+                return;
+            }
             if let Some((path, _)) = self.quick_pick(cx) {
                 self.quick_open = false;
                 self.set_tab(Tab::Dev);
@@ -1000,6 +1105,24 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self.keys.field.focus_handle(cx).is_focused(window) {
+            self.save_key(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.chats.title.focus_handle(cx).is_focused(window) {
+            self.save_title(cx);
+            cx.notify();
+            return;
+        }
+        if self.crew.fields.say.focus_handle(cx).is_focused(window) {
+            self.say(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.chats.query.focus_handle(cx).is_focused(window) {
+            return;
+        }
         if self.check_input.focus_handle(cx).is_focused(window) {
             self.start_mission(window, cx);
             cx.notify();
@@ -1012,6 +1135,11 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self.model_drop && self.model_query.focus_handle(cx).is_focused(window) {
+            self.drop_choose(window, cx);
+            cx.notify();
+            return;
+        }
         if self.model_query.focus_handle(cx).is_focused(window) {
             if let Some(index) = self.model_matches(cx).get(self.pick).copied() {
                 self.choose_model(index, window, cx);
@@ -1019,13 +1147,16 @@ impl Shell {
             cx.notify();
             return;
         }
-        if self.skill_query.focus_handle(cx).is_focused(window) {
+        if self.studio.fields().iter().any(|field| field.focus_handle(cx).is_focused(window)) || self.skill_query.focus_handle(cx).is_focused(window) {
             return;
         }
         self.submit_message(window, cx);
     }
 
     fn submit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.take_mention(self.studio.mention_pick, window, cx) {
+            return;
+        }
         let text = self.composer.read(cx).text().trim().to_string();
         if text.is_empty() {
             return;
@@ -1121,6 +1252,11 @@ impl Shell {
     }
 
     fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The models stay side by side for the next question.
+        for rival in &mut self.chats.rivals {
+            *rival = chats::Rival { route: std::mem::take(&mut rival.route), ..Default::default() };
+        }
+        self.chats.renaming = false;
         self.leave();
         self.stash_transcript();
         self.session = None;
@@ -1134,27 +1270,57 @@ impl Shell {
             return;
         }
         self.prefs.light = self.skin.other() == Skin::Sky;
+        self.prefs.theme = if self.prefs.light { "light" } else { "dark" }.into();
         self.save_prefs();
         if self.reduced {
             self.skin = self.skin.other();
+            self.custom = None;
             self.apply_skin(cx);
         } else {
             self.wipe = Some((Instant::now(), false));
         }
     }
 
-    fn step_model(&mut self, dir: i32) {
-        if self.models.is_empty() {
+    /// Uses a theme by its settings name. "system" follows the computer.
+    fn use_theme(&mut self, name: &str, window: &Window, cx: &mut Context<Self>) {
+        self.prefs.theme = name.to_string();
+        if !matches!(name, "dark" | "light" | "system") {
+            self.load_theme(name.to_string());
             return;
         }
-        let last = self.models.len() as i32 - 1;
-        self.model_idx = (self.model_idx as i32 + dir).clamp(0, last) as usize;
-        self.carousel.set(self.model_idx as f64, self.reduced);
+        let light = match name {
+            "system" => matches!(window.appearance(), gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight),
+            _ => name == "light",
+        };
+        let want = if light { Skin::Sky } else { Skin::Hermes };
+        self.prefs.light = light;
+        self.save_prefs();
+        if self.skin != want && self.custom.is_none() && !self.reduced {
+            self.wipe = Some((Instant::now(), false));
+        } else {
+            self.custom = None;
+            self.skin = want;
+            self.apply_skin(cx);
+        }
+    }
+
+    fn step_model(&mut self, dir: i32) {
+        let top = self.top_models();
+        let Some(at) = top.iter().position(|i| *i == self.model_idx) else { return };
+        let next = (at as i32 + dir).clamp(0, top.len() as i32 - 1) as usize;
+        self.model_idx = top[next];
+        self.settle_carousel(self.reduced);
     }
 
     fn select_model(&mut self, index: usize) {
         self.model_idx = index;
-        self.carousel.set(index as f64, self.reduced);
+        self.settle_carousel(self.reduced);
+    }
+
+    /// Brings the model in use to the middle of the row on the Chat page.
+    fn settle_carousel(&mut self, at_once: bool) {
+        let at = self.top_models().iter().position(|i| *i == self.model_idx).unwrap_or(0);
+        self.carousel.set(at as f64, at_once);
     }
 
     /// Only the request that was answered goes away. A newer one may already be on screen.
@@ -1182,19 +1348,11 @@ impl Shell {
         }
     }
 
-    fn hide_session(&mut self, id: String) {
-        self.swipe = None;
-        self.collapsing.insert(id.clone(), Instant::now());
-        self.toast_undo("Session hidden from this list", Undo::Hidden(id.clone()));
-        if self.session.as_deref() == Some(id.as_str()) {
-            self.session = None;
-            self.clear_transcript();
-        }
-    }
-
     fn open_session(&mut self, id: String) {
         if self.session.as_ref() != Some(&id) {
             self.leave();
+            self.chats.rivals.clear();
+            self.chats.renaming = false;
         }
         self.show_session(id);
     }
@@ -1226,6 +1384,9 @@ impl Shell {
             self.toasts.drain(0..extra);
         }
         moving |= !self.toasts.is_empty();
+        self.purge_chats();
+        moving |= self.poll_rivals();
+        moving |= self.tick_map();
 
         self.cards.retain(|card| card.deleting.is_none_or(|at| progress(at, COLLAPSE, reduced) < 1.0));
         moving |= self.cards.iter().any(|card| {
@@ -1354,6 +1515,7 @@ impl Render for Shell {
         if let Some((start, false)) = self.wipe {
             if start.elapsed().as_millis() as u64 >= WIPE_SWEEP {
                 self.skin = self.skin.other();
+                self.custom = None;
                 self.apply_skin(cx);
                 self.wipe = Some((start, true));
             }
@@ -1370,6 +1532,7 @@ impl Render for Shell {
             Tab::Chat => self.chat_view(&t, cx),
             Tab::Dev => self.dev_view(&t, window, cx),
             Tab::Cowork => self.cowork_view(&t, cx),
+            Tab::Map => self.map_view(&t, cx),
             Tab::Settings => self.settings_view(&t, cx),
         };
 
@@ -1394,8 +1557,12 @@ impl Render for Shell {
                 this.set_tab(Tab::Cowork);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ShowMap, _, cx| {
+                this.set_tab(Tab::Map);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &NewSession, window, cx| {
-                this.set_tab(if this.tab == Tab::Settings { Tab::Chat } else { this.tab });
+                this.set_tab(if this.tab == Tab::Settings { Tab::Dev } else { this.tab });
                 this.new_session(window, cx);
                 cx.notify();
             }))
@@ -1423,18 +1590,31 @@ impl Render for Shell {
                     cx.notify();
                     return;
                 }
-                if this.space.ask.take().is_some() || std::mem::take(&mut this.space.naming) || this.close_back() {
+                let studio = &mut this.studio;
+                let closed = studio.confirm.take().is_some() || studio.moving.take().is_some() || studio.picked_file.take().is_some() || studio.renaming.take().is_some() || studio.asking.take().is_some();
+                if closed || this.space.ask.take().is_some() || std::mem::take(&mut this.space.naming) || this.close_back() {
                     this.focus_main(window, cx);
                     cx.notify();
                     return;
                 }
-                let had_overlay = this.palette || this.skills_open || this.quick_open || this.model_menu || this.model_open;
+                let had_overlay = std::mem::take(&mut this.chats.renaming) || this.keys.open.take().is_some();
+                if had_overlay {
+                    this.keys.field.update(cx, |input, cx| drop(input.take_text(window, cx)));
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                    return;
+                }
+                let had_overlay = this.palette || this.skills_open || this.quick_open || this.model_open || this.model_drop;
+                if !had_overlay && this.map_back(cx) {
+                    cx.notify();
+                    return;
+                }
                 if !had_overlay {
                     this.diff_of = None;
+                    this.studio.sides = None;
                 }
                 this.close_sheets();
                 this.swipe = None;
-                this.model_menu = false;
                 if had_overlay {
                     window.focus(&this.composer.focus_handle(cx), cx);
                 }
@@ -1477,17 +1657,16 @@ impl Render for Shell {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleRail, _, cx| {
-                this.prefs.rail_open = !this.prefs.rail_open;
-                this.save_prefs();
+                this.toggle_dock(Dock::Left);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleAgent, window, cx| {
-                this.prefs.agent_open = !this.prefs.agent_open;
-                this.save_prefs();
+                this.toggle_dock(Dock::Right);
                 this.focus_main(window, cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ShowActivity, _, cx| this.show_activity(cx)))
+            .on_action(cx.listener(|this, _: &ShowActivity, window, cx| this.show_activity(window, cx)))
+            .on_action(cx.listener(|this, action: &Do, window, cx| this.perform(&action.0, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
                 this.toggle_terminal(window, cx);
                 cx.notify();
@@ -1503,7 +1682,9 @@ impl Render for Shell {
                 if this.tab == Tab::Settings {
                     this.set_tab(Tab::Dev);
                 }
-                this.prefs.agent_open = true;
+                if this.tab == Tab::Dev {
+                    this.show_view(View::Agent, window, cx);
+                }
                 window.focus(&this.composer.focus_handle(cx), cx);
                 cx.notify();
             }))
@@ -1533,17 +1714,29 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &input::Up, _, cx| {
                 this.pick = this.pick.saturating_sub(1);
+                if this.model_open {
+                    this.follow_pick(cx);
+                } else if this.model_drop {
+                    this.drop_follow(cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &input::Down, _, cx| {
                 let last = if this.palette {
                     this.menu_entries(cx).len()
                 } else if this.model_open {
-                    this.model_matches(cx).len().min(60)
+                    this.model_matches(cx).len()
+                } else if this.model_drop {
+                    this.drop_models(cx).len()
                 } else {
                     this.quick_len(cx)
                 };
                 this.pick = (this.pick + 1).min(last.saturating_sub(1));
+                if this.model_open {
+                    this.follow_pick(cx);
+                } else if this.model_drop {
+                    this.drop_follow(cx);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
@@ -1558,7 +1751,7 @@ impl Render for Shell {
             // Digits of equal width, so counts and costs do not wobble as they change.
             .font_features(gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
             .text_size(px(self.prefs.text_size as f32))
-            .child(self.title_bar(&t, cx))
+            .child(self.title_bar(&t, window, cx))
             .child({
                 // The page slides in from the side its tab is on, and follows the mouse's back button.
                 let shown = self.tab_shift.value(self.reduced) as f32;
@@ -1569,7 +1762,8 @@ impl Render for Shell {
                     .relative()
                     .overflow_hidden()
                     .flex()
-                    .child(div().size_full().relative().flex().left(px((1. - shown) * 16. * self.tab_from + peek)).opacity(0.35 + 0.65 * shown).child(body))
+                    .child(self.side_tabs(&t, cx))
+                    .child(div().flex_1().min_w_0().h_full().relative().flex().left(px((1. - shown) * 16. * self.tab_from + peek)).opacity(0.35 + 0.65 * shown).child(body))
                     .when(peek > 1., |el| {
                         let place = self.back.last().map(|(tab, _)| tab.name()).unwrap_or("");
                         el.child(
@@ -1583,6 +1777,10 @@ impl Render for Shell {
             .when(self.model_open, |el| el.child(self.models_sheet(&t, cx)))
             .when(self.space.ask.is_some(), |el| el.child(self.close_dialog(&t, cx)))
             .when(self.back_open(), |el| el.child(self.back_dialog(&t, cx)))
+            .child(self.status_bar(&t, cx))
+            .children(self.move_menu(&t, cx))
+            .children(self.file_menu(&t, cx))
+            .children(self.confirm_view(&t, cx))
             .child(self.toast_stack(&t, cx))
             .when_some(self.wipe, |el, (start, _)| el.child(self.wipe_overlay(start, window)))
     }
@@ -1607,7 +1805,7 @@ impl Shell {
                 .into_any_element()
         } else {
             let p = ((elapsed - WIPE_SWEEP) as f32 / WIPE_FADE as f32).clamp(0.0, 1.0);
-            let now = theme(self.skin);
+            let now = self.t();
             div()
                 .absolute()
                 .top_0()
@@ -1618,30 +1816,29 @@ impl Shell {
         }
     }
 
-    fn title_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let (status, _) = decode(&self.status, self.status_at, self.reduced);
-        let dot = match self.engine {
-            Engine::Ready => t.ok,
-            Engine::Starting => t.muted,
-            Engine::Failed(_) => t.danger,
-        };
+    /// The strip on the left edge: the editor is the app, Chat and Cowork stand beside it.
+    fn side_tabs(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let tab = |label: &'static str, value: Tab, cx: &mut Context<Self>| {
             let active = self.tab == value;
             let hover_text = t.text;
             let keys = match value {
-                Tab::Chat => "Talk to one model. Ctrl+1",
-                Tab::Dev => "Editor, agent and terminal. Ctrl+2",
+                Tab::Chat => "Talk to one model. Ctrl+2",
+                Tab::Dev => "Code, agents and terminal. Ctrl+1",
                 Tab::Cowork => "Mission loop and board. Ctrl+3",
+                Tab::Map => "Which file refers to which. Ctrl+4",
                 Tab::Settings => "Profile and settings. Ctrl+,",
             };
             widgets::control(t, label, label)
                 .role(gpui::Role::Tab)
                 .tooltip(tip(t, keys))
-                .h_full()
-                .px(px(12.))
+                .w_full()
+                .h(px(48.))
                 .flex()
                 .items_center()
-                .border_b_2()
+                .justify_center()
+                .border_l_2()
+                .text_size(px(12.))
+                .bg(if active { t.panel } else { alpha(t.panel, 0.0) })
                 .border_color(if active { t.accent } else { alpha(t.accent, 0.0) })
                 .text_color(if active { t.text } else { t.muted })
                 .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
@@ -1654,84 +1851,21 @@ impl Shell {
                 }))
         };
         div()
-            .h(px(48.))
+            .id("side-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label("Parts of the app")
+            .w(px(64.))
+            .h_full()
             .flex_none()
             .flex()
-            .items_center()
-            .gap(px(14.))
-            .pl(px(10.))
-            .pr(px(12.))
+            .flex_col()
             .bg(t.bg_soft)
-            .border_b_1()
+            .border_r_1()
             .border_color(t.line)
-            .child(
-                // Official mark, unaltered, at the navbar size from Infaix/infaix (14 x 34).
-                div()
-                    .w(px(24.))
-                    .h(px(40.))
-                    .rounded(px(3.))
-                    .bg(t.logo_tile)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(img(self.logo.clone()).w(px(14.)).h(px(34.))),
-            )
-            .child(div().font_family(DISPLAY).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("InfaixCode"))
-            .child(
-                div()
-                    .h_full()
-                    .flex()
-                    .ml(px(8.))
-                    .child(tab("Chat", Tab::Chat, cx))
-                    .child(tab("Dev", Tab::Dev, cx))
-                    .child(tab("Cowork", Tab::Cowork, cx)),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(label(t, "Today"))
-                    .child(odometer_view(t, self.today_tokens.value(self.reduced)))
-                    .child(div().text_size(px(12.)).text_color(t.muted).child("tokens"))
-                    .child(
-                        div()
-                            .font_family(MONO)
-                            .text_size(px(13.))
-                            .child(format!("${:.4}", self.today_cost.value(self.reduced))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .w(px(220.))
-                    .child(div().size(px(7.)).rounded_full().bg(dot))
-                    .child(div().font_family(MONO).text_size(px(12.)).text_color(t.muted).truncate().child(status)),
-            )
-            .children(self.update_chip(t, cx))
-            .child(ghost(t, "theme", self.skin.switch_label()).on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_theme(cx);
-                cx.notify();
-            })))
-            .child(ghost(t, "commands", "Commands").tooltip(tip(t, "Search actions, sessions and commands. Ctrl+K")).on_click(cx.listener(|this, _, window, cx| {
-                this.open_menu(window, cx);
-                cx.notify();
-            })))
-            .child(
-                widgets::control(t, "profile", "Profile and settings")
-                    .tooltip(tip(t, "Profile and settings. Ctrl+,"))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if self.tab == Tab::Settings { t.accent } else { alpha(t.line, 0.0) })
-                    .child(avatar(t, self.prefs.initials(), 28.0, self.tab == Tab::Settings))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_tab(if this.tab == Tab::Settings { Tab::Chat } else { Tab::Settings });
-                        cx.notify();
-                    })),
-            )
+            .child(tab("Editor", Tab::Dev, cx))
+            .child(tab("Chat", Tab::Chat, cx))
+            .child(tab("Cowork", Tab::Cowork, cx))
+            .child(tab("Map", Tab::Map, cx))
             .into_any_element()
     }
 
@@ -1811,98 +1945,8 @@ impl Shell {
 
     // ---------- Chat ----------
 
-    fn chat_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .size_full()
-            .flex()
-            .child(self.session_rail(t, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.model_carousel(t, cx))
-                    .child(self.transcript(t, false, cx))
-                    .children(self.approval_bar(t, cx))
-                    .child(self.composer_row(t, cx)),
-            )
-            .into_any_element()
-    }
-
-    fn session_rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut rail = div()
-            .w(px(264.))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .bg(t.bg_soft)
-            .border_r_1()
-            .border_color(t.line)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(14.))
-                    .py(px(12.))
-                    .child(label(t, "Sessions"))
-                    .child(ghost(t, "new-session", "New session").on_click(cx.listener(|this, _, window, cx| {
-                        this.new_session(window, cx);
-                        cx.notify();
-                    }))),
-            );
-        let rows: Vec<&(String, String)> = match &self.sessions {
-            None => {
-                let body = if matches!(self.engine, Engine::Failed(_)) {
-                    div().text_color(t.muted).child("Sessions are unavailable.").into_any_element()
-                } else {
-                    self.load_state(t, "sessions", "Loading sessions.", cx)
-                };
-                return rail.child(div().px(px(14.)).child(body)).into_any_element();
-            }
-            Some(rows) => rows.iter().filter(|(id, _)| !self.hidden.contains(id)).collect(),
-        };
-        if rows.is_empty() {
-            return rail
-                .child(div().px(px(14.)).text_color(t.muted).child("No sessions yet. Send a message to start one."))
-                .into_any_element();
-        }
-        if self.load_errors.contains_key("sessions") {
-            rail = rail.child(
-                div()
-                    .px(px(14.))
-                    .pb(px(8.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(px(12.))
-                    .text_color(t.danger)
-                    .child("Showing the last known list.")
-                    .child(ghost(t, "sessions-again", "Try again").on_click(cx.listener(|this, _, _, cx| {
-                        this.reload("sessions");
-                        cx.notify();
-                    }))),
-            );
-        }
-        let mut list = div().id("sessions").flex_1().overflow_y_scroll().flex().flex_col();
-        for (id, title) in rows {
-            list = list.child(self.session_row(t, id, title, cx));
-        }
-        rail = rail
-            .child(list)
-            .when(!self.hidden.is_empty(), |el| {
-                el.child(div().px(px(14.)).pt(px(8.)).child(ghost(t, "show-hidden", format!("Show {} hidden", self.hidden.len())).on_click(cx.listener(|this, _, _, cx| {
-                    this.hidden.clear();
-                    cx.notify();
-                }))))
-            })
-            .child(div().px(px(14.)).py(px(8.)).text_size(px(12.)).text_color(t.muted).child("Drag a row left, or press Delete on it, to hide it."));
-        rail.into_any_element()
-    }
-
-    fn session_row(&self, t: &Theme, id: &str, title: &str, cx: &mut Context<Self>) -> AnyElement {
-        let row_h = 44.0;
+    pub(crate) fn session_row(&self, t: &Theme, id: &str, title: &str, cx: &mut Context<Self>) -> AnyElement {
+        let row_h = 40.0;
         let collapse = self.collapsing.get(id).map(|at| ease_out(progress(*at, COLLAPSE, self.reduced))).unwrap_or(0.0);
         let offset = self.swipe.as_ref().filter(|swipe| swipe.id == id).map(|swipe| swipe.offset).unwrap_or(0.0);
         let active = self.session.as_deref() == Some(id);
@@ -1910,10 +1954,13 @@ impl Shell {
         let key_id = id_owned.clone();
         let (hover_id, down_id, move_id, open_id, hide_id, click_id) =
             (id_owned.clone(), id_owned.clone(), id_owned.clone(), id_owned.clone(), id_owned.clone(), id_owned.clone());
-        let title = if title.trim().is_empty() { id.to_string() } else { title.to_string() };
+        let title = if title.trim().is_empty() { "New chat".to_string() } else { title.to_string() };
+        let working = self.running.contains(id);
+        let actions = self.row_actions(t, id, &title, active, cx);
         let hover = t.panel;
         div()
             .id(SharedString::from(format!("row-{id}")))
+            .group("row")
             .relative()
             .h(px(row_h * (1.0 - collapse)))
             .opacity(1.0 - collapse)
@@ -1923,8 +1970,8 @@ impl Shell {
                 this.hover_row = inside.then(|| (hover_id.clone(), Instant::now()));
                 cx.notify();
             }))
-            // Actions revealed by the swipe.
-            .child(
+            // Actions revealed by the swipe, there only while the row is moved.
+            .when(offset < -0.5, |el| el.child(
                 div()
                     .absolute()
                     .top_0()
@@ -1959,19 +2006,19 @@ impl Shell {
                             .bg(t.danger)
                             .text_color(t.on_fill)
                             .cursor_pointer()
-                            .child("Hide")
+                            .child("Delete")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.hide_session(hide_id.clone());
+                                this.delete_chats(vec![hide_id.clone()]);
                                 cx.notify();
                             })),
                     ),
-            )
+            ))
             // The row itself slides over the actions.
             .child(
-                widgets::control(t, SharedString::from(format!("face-{id}")), format!("Open session {title}. Delete hides it"))
+                widgets::control(t, SharedString::from(format!("face-{id}")), format!("Open {title}. The Delete key deletes it"))
                     .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                         if event.keystroke.key == "delete" {
-                            this.hide_session(key_id.clone());
+                            this.delete_chats(vec![key_id.clone()]);
                             cx.notify();
                         }
                     }))
@@ -1980,16 +2027,18 @@ impl Shell {
                     .bottom_0()
                     .left(px(offset))
                     .w_full()
-                    .px(px(14.))
+                    .pl(px(14.))
+                    .pr(px(8.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .bg(if active { t.panel } else { t.bg_soft })
-                    .border_b_1()
-                    .border_color(t.line)
+                    .border_1()
+                    .border_color(alpha(t.line, 0.))
                     .hover(move |style| style.bg(hover))
-                    .when(active, |el| el.child(div().size(px(6.)).rounded_full().bg(t.accent)))
-                    .child(div().flex_1().truncate().child(title))
+                    .when(working, |el| el.child(div().size(px(6.)).flex_none().rounded_full().bg(t.accent)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(title))
+                    .child(actions)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -2020,6 +2069,7 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let tapped = this.swipe.as_ref().is_none_or(|s| !s.moved && s.offset > -2.0);
                         if tapped {
+                            this.chats.open = false;
                             this.open_session(click_id.clone());
                         }
                         cx.notify();
@@ -2063,15 +2113,17 @@ impl Shell {
         }
         let pos = self.carousel.value(self.reduced) as f32;
         // Far cards first so the selected one paints on top.
-        let mut order: Vec<usize> = (0..self.models.len()).filter(|i| (*i as f32 - pos).abs() < 2.6).collect();
+        let top = self.top_models();
+        let mut order: Vec<usize> = (0..top.len()).filter(|i| (*i as f32 - pos).abs() < 2.6).collect();
         order.sort_by(|a, b| {
             let da = (*a as f32 - pos).abs();
             let db = (*b as f32 - pos).abs();
             db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
         });
-        for index in order {
+        for at in order {
+            let index = top[at];
             let row = &self.models[index];
-            let d = index as f32 - pos;
+            let d = at as f32 - pos;
             let k = 1.0 - 0.18 * d.abs();
             let w = 212.0 * k;
             let h = 60.0 * k;
@@ -2105,7 +2157,7 @@ impl Shell {
                             .font_family(MONO)
                             .text_size(px(11.))
                             .text_color(t.muted)
-                            .child(div().truncate().child(row.route.clone()))
+                            .child(div().truncate().font_family(UI).child(models_view::provider_name(row.route.split('/').next().unwrap_or(""))))
                             .when(row.free, |el| el.child(div().text_color(t.ok).child("free"))),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2115,18 +2167,18 @@ impl Shell {
             );
         }
         strip
-            .child(
+            .when(top.len() < 2, |el| el.child(div().absolute().right(px(16.)).top(px(38.)).text_size(px(12.)).text_color(t.muted).child("Models you star or use show here")))
+            .when(top.len() > 1, |el| el.child(
                 ghost(t, "prev-model", "Prev").absolute().left(px(12.)).top(px(32.)).on_click(cx.listener(|this, _, _, cx| {
                     this.step_model(-1);
                     cx.notify();
                 })),
-            )
-            .child(
+            ).child(
                 ghost(t, "next-model", "Next").absolute().right(px(12.)).top(px(32.)).on_click(cx.listener(|this, _, _, cx| {
                     this.step_model(1);
                     cx.notify();
                 })),
-            )
+            ))
             .into_any_element()
     }
 
@@ -2307,14 +2359,33 @@ fn main() {
             KeyBinding::new("tab", FocusNext, None),
             KeyBinding::new("shift-tab", FocusPrev, None),
             KeyBinding::new("ctrl-space", ToggleVoice, None),
+            bind("mod-shift-e", Do(What::Show(View::Files)), None),
+            bind("mod-shift-f", Do(What::Show(View::Search)), None),
+            bind("mod-shift-g", Do(What::Show(View::Git)), None),
+            bind("mod-shift-x", Do(What::Show(View::Extensions)), None),
+            bind("mod-shift-o", Do(What::Show(View::Outline)), None),
+            bind("mod-shift-j", Do(What::NewTerminal), None),
+            bind("mod-alt-s", Do(What::SaveAll), None),
+            bind("mod-\\", Do(What::Split), None),
+            bind("mod-g", Do(What::GoLine), None),
+            bind("mod-=", Do(What::TextSize(1)), None),
+            bind("mod--", Do(What::TextSize(-1)), None),
+            KeyBinding::new("f8", Do(What::Problem(true)), None),
+            KeyBinding::new("shift-f8", Do(What::Problem(false)), None),
+            KeyBinding::new("f10", Do(What::Menu), None),
             bind("mod-p", QuickOpen, None),
             bind("mod-l", FocusAgent, None),
             bind("mod-,", ShowSettings, None),
             bind("mod-/", ToggleSkills, None),
             bind("mod-t", ToggleTheme, None),
-            bind("mod-1", ShowChat, None),
-            bind("mod-2", ShowDev, None),
+            bind("mod-1", ShowDev, None),
+            bind("mod-2", ShowChat, None),
+            KeyBinding::new("alt-j", Do(What::Change(1)), None),
+            KeyBinding::new("alt-k", Do(What::Change(-1)), None),
+            KeyBinding::new("alt-enter", Do(What::Settle(true)), None),
+            KeyBinding::new("shift-alt-enter", Do(What::Settle(false)), None),
             bind("mod-3", ShowCowork, None),
+            bind("mod-4", ShowMap, None),
             bind("mod-k", ToggleCommands, None),
             KeyBinding::new("escape", Dismiss, None),
             bind("mod-m", ToggleMotion, None),
@@ -2324,7 +2395,6 @@ fn main() {
             bind("mod-w", CloseFile, None),
             KeyBinding::new("ctrl-tab", NextFile, None),
             KeyBinding::new("ctrl-shift-tab", PreviousFile, None),
-            bind("mod-shift-l", AddSelection, None),
             bind("mod-b", ToggleRail, None),
             bind("mod-alt-b", ToggleAgent, None),
             bind("mod-j", ToggleTerminal, None),
@@ -2349,7 +2419,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // Below this the three Dev columns no longer fit.
                 window_min_size: Some(size(px(1040.0), px(640.0))),
-                titlebar: Some(gpui::TitlebarOptions { title: Some("InfaixCode".into()), ..Default::default() }),
+                titlebar: Some(gpui::TitlebarOptions { title: Some("InfaixCode".into()), appears_transparent: true, traffic_light_position: Some(point(px(12.), px(12.))) }),
                 ..Default::default()
             },
             move |window, cx| {
@@ -2365,7 +2435,7 @@ fn main() {
                 window.focus(&composer.focus_handle(cx), cx);
                 window.set_window_title("InfaixCode");
                 let (cmd, rx) = worker::start();
-                let logo = Arc::new(Image::from_bytes(ImageFormat::Png, LOGO_PNG.to_vec()));
+                let logos = LOGOS.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec())));
                 let shell = cx.new(|cx| {
                     cx.observe(&composer, |_, _, cx| cx.notify()).detach();
                     cx.observe(&skill_query, |this: &mut Shell, _, cx| {
@@ -2375,7 +2445,7 @@ fn main() {
                     .detach();
                     for query in [&model_query, &menu_query] {
                         cx.observe(query, |this: &mut Shell, _, cx| {
-                            this.pick = 0;
+                            this.pick = if this.model_drop { this.drop_start(cx) } else { 0 };
                             cx.notify();
                         })
                         .detach();
@@ -2397,6 +2467,7 @@ fn main() {
                     })
                     .detach();
                     cx.observe(&name_input, |_, _, cx| cx.notify()).detach();
+                    cx.observe(&composer, |this: &mut Shell, _, cx| this.follow_mention(cx)).detach();
                     // Drain engine messages ~30 times a second; render only when something arrived.
                     cx.spawn_in(window, async move |this, cx| {
                         loop {
@@ -2414,17 +2485,25 @@ fn main() {
                     .detach();
                     let mut shell = Shell {
                         skin: if prefs.light { Skin::Sky } else { Skin::Hermes },
+                        custom: None,
+                        studio: studio::Studio::new(project_root.clone(), cx),
+                        section: "profile",
                         wipe: None,
                         reduced,
-                        tab: Tab::Chat,
+                        tab: Tab::Dev,
                         palette: false,
                         composer,
                         new_file_input,
                         space: workspace::Workspace::new(cx),
                         updates: updates::Updates::new(),
                         crew: flow_view::Crew::new(cx),
+                        map: map_view::Map::new(cx),
                         activity: activity::Activity::default(),
-                        starter_builder: None,
+                        chats: chats::Chats::new(cx),
+                        keys: keys_view::Keys::new(cx),
+                        picking: Default::default(),
+                        model_scroll: Default::default(),
+                        syncing: false,
                         pointer: (0., 0.),
                         servers: None,
                         quitting: false,
@@ -2462,6 +2541,8 @@ fn main() {
                         open_tools: HashSet::new(),
                         load_errors: HashMap::new(),
                         model_open: false,
+                        model_drop: false,
+                        drop_closed: None,
                         model_query,
                         model_free: false,
                         pick: 0,
@@ -2485,10 +2566,12 @@ fn main() {
                         cards: Vec::new(),
                         next_id: 0,
                         approval: None,
+                        question: None,
+                        usage_report: None,
                         asks: Vec::new(),
                         today_tokens: Tween::new(0.0, 900),
                         today_cost: Tween::new(0.0, 900),
-                        logo,
+                        logos,
                         rounds: prefs.mission_rounds,
                         pinned: prefs.skills.clone(),
                         prefs: prefs.clone(),
@@ -2509,19 +2592,30 @@ fn main() {
                         quick_open: false,
                         quick_input,
                         name_input,
-                        sections: ["profile", "appearance"].into_iter().collect(),
-                        model_menu: false,
                         port: 0,
                     };
                     shell.set_status("starting engine");
                     if let Some(warning) = prefs_warning.clone() {
                         shell.toast(warning, Tone::Danger);
                     }
+                    if shell.prefs.theme == "system" {
+                        shell.use_theme("system", window, cx);
+                        shell.wipe = None;
+                        shell.skin = if shell.prefs.light { Skin::Sky } else { Skin::Hermes };
+                    }
                     shell.apply_skin(cx);
+                    shell.apply_editor(cx);
+                    cx.observe_window_appearance(window, |this: &mut Shell, window, cx| {
+                        if this.prefs.theme == "system" {
+                            this.use_theme("system", window, cx);
+                        }
+                    })
+                    .detach();
                     // Coming back from another program: it may have changed the open files.
                     cx.observe_window_activation(window, |this: &mut Shell, window, cx| {
                         if window.is_window_active() {
                             this.check_files(cx);
+                            this.git_changed();
                         }
                     })
                     .detach();

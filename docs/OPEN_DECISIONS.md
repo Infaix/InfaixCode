@@ -204,3 +204,15 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Issue:** Cedric named Flowise and Rakazo for Cowork. Flowise's owners archived the project, and it is a separate Node server with its own database.
 - **What was built:** teammates and flows in the engine (`apps/engine/src/team.ts`) with the ideas of both and none of their code. The goal loop stays as a second view.
 - **Recommendation:** keep. **Status:** open.
+
+### OD-32 — Extensions are data, not VS Code programs
+- **Issue:** Cedric (2026-12-23) asked for extensions and plugins like VS Code. Those extensions are JavaScript programs written for VS Code's own API and run with the user's rights. Microsoft's marketplace may only be used by Microsoft's products.
+- **What was built:** colour themes and snippets from Open VSX, read as data (`apps/engine/src/extensions.ts`). Agent tools from the MCP registry, added switched off and asking before every use. Nothing inside a VS Code extension runs.
+- **Options:** (a) keep; (b) an extension API of our own in a sandbox (WebAssembly, as Zed does), after OD-27; (c) VS Code's extension host, which means shipping Electron-like machinery beside the Rust app.
+- **Recommendation:** (a) now, (b) later. **Status:** open.
+
+### OD-33 — Void and Zed are the models for the editor, not its code base
+- **Issue:** Cedric (2026-12-23) asked for Void as editor and swarm base, Zed as text editor and Cursor's layout, with our own harness. Zed's editor is GPL: using its code would put InfaixCode under the GPL. Void's editor (Apache-2.0, now in `void-legacy`) is TypeScript inside VS Code; its current app (MIT) is Electron and React. Cursor is closed source.
+- **What was built:** their behaviour, written anew in our Rust editor and engine: changes kept or undone one by one, "@" context, agents in worktrees of their own (Void); folding, references, rename (Zed); the arrangement of the window (Cursor). No code was copied from any of them.
+- **Options:** (a) keep; (b) accept the GPL and build on Zed's crates; (c) leave Rust and build on Void.
+- **Recommendation:** (a). **Status:** open.

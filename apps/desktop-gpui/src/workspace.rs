@@ -1,6 +1,6 @@
 //! What is open in the Dev tab: editor tabs, saving, the unsaved-changes guard, the folder tree and pane sizes.
 use super::*;
-use crate::editor::{Edited, Editor, Opened};
+use crate::editor::{Editor, Opened};
 
 
 const MAX_TABS: usize = 30;
@@ -21,6 +21,8 @@ pub(crate) enum Pane {
 pub(crate) struct Workspace {
     pub tabs: Vec<Entity<Editor>>,
     pub active: usize,
+    /// Where the second editor's file is in `tabs`.
+    pub right_at: usize,
     pub ask: Option<CloseAsk>,
     /// Folder contents by path; "" is the project folder.
     pub tree: HashMap<String, Vec<(String, String, bool)>>,
@@ -32,7 +34,11 @@ pub(crate) struct Workspace {
     pub line: Option<(String, usize)>,
     /// Changes you accepted: path and the text you accepted.
     pub kept: HashMap<String, Option<String>>,
-    pub terminal: Option<UserTerminal>,
+    pub terminals: Vec<UserTerminal>,
+    /// The terminal on screen.
+    pub term: usize,
+    /// A command to type into a terminal that is still starting.
+    pub typed: Option<(String, Instant)>,
     pub term_focus: FocusHandle,
     jobs: Sender<syntax::Job>,
     coloured: Receiver<syntax::Coloured>,
@@ -44,6 +50,7 @@ impl Workspace {
         Self {
             tabs: Vec::new(),
             active: 0,
+            right_at: 0,
             ask: None,
             tree: HashMap::new(),
             open_dirs: HashSet::new(),
@@ -51,7 +58,9 @@ impl Workspace {
             naming: false,
             line: None,
             kept: HashMap::new(),
-            terminal: None,
+            terminals: Vec::new(),
+            term: 0,
+            typed: None,
             term_focus: cx.focus_handle().tab_stop(true),
             jobs,
             coloured,
@@ -59,20 +68,43 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    pub fn terminal(&self) -> Option<&UserTerminal> {
+        self.terminals.get(self.term)
+    }
+}
+
 impl Shell {
+    /// The editor that has, or last had, the keyboard.
     pub(crate) fn editor(&self) -> Option<&Entity<Editor>> {
-        self.space.tabs.get(self.space.active)
+        let right = self.studio.right.filter(|_| self.studio.on_right).and_then(|_| self.space.tabs.get(self.space.right_at));
+        right.or(self.space.tabs.get(self.space.active))
+    }
+
+    /// Shows a tab in the editor you are working in.
+    pub(crate) fn front(&mut self, at: usize, cx: &App) {
+        self.studio.sides = None;
+        let Some(id) = self.space.tabs.get(at).map(|tab| tab.read(cx).id) else { return };
+        if self.studio.on_right && self.studio.right.is_some() && at != self.space.active {
+            self.studio.right = Some(id);
+            self.space.right_at = at;
+        } else {
+            self.studio.on_right = self.studio.right == Some(id);
+            if !self.studio.on_right {
+                self.space.active = at;
+            }
+        }
     }
 
     pub(crate) fn editor_path(&self, cx: &App) -> String {
         self.editor().map(|editor| editor.read(cx).path.clone()).unwrap_or_default()
     }
 
-    fn tab_of(&self, path: &str, cx: &App) -> Option<usize> {
+    pub(crate) fn tab_of(&self, path: &str, cx: &App) -> Option<usize> {
         self.space.tabs.iter().position(|tab| tab.read(cx).path == path)
     }
 
-    fn by_id(&self, id: u64, cx: &App) -> Option<Entity<Editor>> {
+    pub(crate) fn by_id(&self, id: u64, cx: &App) -> Option<Entity<Editor>> {
         self.space.tabs.iter().find(|tab| tab.read(cx).id == id).cloned()
     }
 
@@ -95,7 +127,7 @@ impl Shell {
             return;
         }
         if let Some(at) = self.tab_of(&path, cx) {
-            self.space.active = at;
+            self.front(at, cx);
             if let Some(line) = line {
                 self.space.tabs[at].update(cx, |editor, cx| editor.go_to_line(line, cx));
             }
@@ -105,7 +137,7 @@ impl Shell {
         self.send_cmd(Cmd::File { root: self.project_root.clone(), path });
     }
 
-    fn inside(&self, path: &str) -> String {
+    pub(crate) fn inside(&self, path: &str) -> String {
         let path = path.replace('\\', "/");
         let root = format!("{}/", self.project_root.replace('\\', "/").trim_end_matches('/'));
         match path.get(..root.len()) {
@@ -125,12 +157,14 @@ impl Shell {
                 }
                 let (id, t, colors, jobs) = (self.id(), self.t(), self.input_colors(), self.space.jobs.clone());
                 let editor = cx.new(|cx| Editor::new(id, file, t, colors, jobs, cx));
-                cx.subscribe(&editor, |_, _, _: &Edited, cx| cx.notify()).detach();
+                let unit = if self.prefs.spaces { " ".repeat(self.prefs.tab_size as usize) } else { "\t".into() };
+                editor.update(cx, |editor, _| editor.usual_unit(unit));
+                cx.subscribe_in(&editor, window, |this, editor, tell: &editor::Tell, window, cx| this.editor_told(editor, tell, window, cx)).detach();
                 self.space.tabs.push(editor);
                 self.space.tabs.len() - 1
             }
         };
-        self.space.active = at;
+        self.front(at, cx);
         self.diff_of = None;
         self.picture = None;
         let editor = self.space.tabs[at].clone();
@@ -148,11 +182,12 @@ impl Shell {
 
     pub(crate) fn save_active(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.editor().cloned() {
-            self.save(&editor, cx);
+            self.save(&editor, false, cx);
         }
     }
 
-    fn save(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+    /// `quiet` is a save nobody asked for: it leaves the text exactly as typed.
+    pub(crate) fn save(&mut self, editor: &Entity<Editor>, quiet: bool, cx: &mut Context<Self>) {
         let (read_only, newer, busy) = {
             let editor = editor.read(cx);
             (editor.read_only.clone(), editor.newer.is_some(), editor.saving.is_some())
@@ -162,6 +197,10 @@ impl Shell {
         } else if newer {
             self.toast("This file changed on disk. Choose which version to keep first.", Tone::Danger);
         } else if !busy {
+            if !quiet && (self.prefs.trim_on_save || self.prefs.last_break) {
+                let (trim, last) = (self.prefs.trim_on_save, self.prefs.last_break);
+                editor.update(cx, |editor, cx| editor.tidy(trim, last, cx));
+            }
             let cmd = editor.update(cx, |editor, _| {
                 let at = editor.buffer.version();
                 editor.saving = Some(at);
@@ -186,6 +225,8 @@ impl Shell {
             self.drop_tab(id, cx);
             self.quit_when_clean(cx);
         }
+        let (lang, path) = (editor.read(cx).lang.name, editor.read(cx).path.clone());
+        self.editor_saved(lang, &path);
         self.reload("changes");
     }
 
@@ -241,7 +282,7 @@ impl Shell {
             }
         });
         if !take_disk {
-            self.save(&editor, cx);
+            self.save(&editor, false, cx);
         }
     }
 
@@ -251,16 +292,41 @@ impl Shell {
         let Some(editor) = self.space.tabs.get(at) else { return };
         let (id, dirty) = (editor.read(cx).id, editor.read(cx).dirty());
         if dirty {
-            self.space.active = at;
+            self.front(at, cx);
             self.space.ask = Some(CloseAsk { ids: vec![id], quit: false });
         } else {
             self.drop_tab(id, cx);
         }
     }
 
+    pub(crate) fn close_all(&mut self, cx: &mut Context<Self>) {
+        let dirty = self.dirty_ids(cx);
+        let clean: Vec<u64> = self.space.tabs.iter().map(|tab| tab.read(cx).id).filter(|id| !dirty.contains(id)).collect();
+        for id in clean {
+            self.drop_tab(id, cx);
+        }
+        if !dirty.is_empty() {
+            self.space.ask = Some(CloseAsk { ids: dirty, quit: false });
+        }
+    }
+
+    /// Closes what is open at a path or inside it, before it moves.
+    pub(crate) fn close_under(&mut self, path: &str, cx: &mut Context<Self>) {
+        let inside = format!("{path}/");
+        let ids: Vec<u64> = self.space.tabs.iter().map(|tab| tab.read(cx)).filter(|tab| !tab.dirty() && (tab.path == path || tab.path.starts_with(&inside))).map(|tab| tab.id).collect();
+        for id in ids {
+            self.drop_tab(id, cx);
+        }
+    }
+
     fn drop_tab(&mut self, id: u64, cx: &App) {
         let Some(at) = self.space.tabs.iter().position(|tab| tab.read(cx).id == id) else { return };
-        self.space.tabs.remove(at);
+        let gone = self.space.tabs.remove(at);
+        let (lang, path) = (gone.read(cx).lang.name, gone.read(cx).path.clone());
+        self.editor_closed(id, lang, &path);
+        if self.space.right_at > at {
+            self.space.right_at -= 1;
+        }
         if self.space.active > at || self.space.active >= self.space.tabs.len() {
             self.space.active = self.space.active.saturating_sub(1);
         }
@@ -295,7 +361,7 @@ impl Shell {
             let Some(editor) = self.by_id(id, cx) else { continue };
             if save {
                 editor.update(cx, |editor, _| editor.close_after = true);
-                self.save(&editor, cx);
+                self.save(&editor, false, cx);
                 // A save that could not start leaves the tab open, and the app with it.
                 if editor.read(cx).saving.is_none() {
                     editor.update(cx, |editor, _| editor.close_after = false);
@@ -344,7 +410,9 @@ impl Shell {
     pub(crate) fn create_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = self.new_file_input.update(cx, |input, cx| input.take_text(window, cx)).trim().replace('\\', "/");
         self.space.naming = false;
-        if !path.is_empty() {
+        if self.studio.folder && !path.is_empty() {
+            self.file_action("folder", json!({ "path": path }));
+        } else if !path.is_empty() {
             self.send_cmd(Cmd::Create { root: self.project_root.clone(), path });
         }
     }
@@ -372,6 +440,10 @@ impl Shell {
 
     /// Changes you have not accepted yet.
     pub(crate) fn open_changes(&self) -> Vec<&ChangeRow> {
+        // An agent in a copy has not touched this project.
+        if self.copy_here().is_some() {
+            return Vec::new();
+        }
         self.changes.iter().flatten().filter(|row| self.space.kept.get(&row.path) != Some(&row.after)).collect()
     }
 
@@ -398,7 +470,23 @@ impl Shell {
                 editor.update(cx, |editor, cx| editor.coloured(found.version, found.lines, cx));
             }
         }
-        self.tab == Tab::Dev && self.space.terminal.as_ref().is_some_and(UserTerminal::take_fresh)
+        // The shell needs a moment before it reads what is typed.
+        if self.space.typed.as_ref().is_some_and(|(_, at)| at.elapsed() > Duration::from_millis(700))
+            && let Some((command, _)) = self.space.typed.take()
+            && let Some(term) = self.space.terminal()
+        {
+            term.run(&command);
+        }
+        self.tab == Tab::Dev && self.space.terminal().is_some_and(UserTerminal::take_fresh)
+    }
+
+    /// Puts the editor settings into effect in every open file.
+    pub(crate) fn apply_editor(&mut self, cx: &mut Context<Self>) {
+        let p = &self.prefs;
+        cx.set_global(editor::Config { size: p.code_size as f32, numbers: p.line_numbers, guides: p.guides, pairs: p.close_pairs, minimap: p.minimap, current_line: p.current_line, words: p.word_choices, blanks: p.blanks });
+        for editor in &self.space.tabs {
+            editor.update(cx, |_, cx| cx.notify());
+        }
     }
 
     pub(crate) fn restyle_editors(&mut self, cx: &mut Context<Self>) {

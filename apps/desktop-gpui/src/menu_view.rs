@@ -20,6 +20,7 @@ pub(crate) enum Act {
     Back,
     Session(String),
     Command(String),
+    Run(String),
 }
 
 pub(crate) struct Entry {
@@ -68,9 +69,10 @@ impl Shell {
             action("Choose model", "Ctrl+Shift+M", Act::Models),
             action("Find file", "Ctrl+P", Act::FindFile),
             action("Choose skills", "Ctrl+/", Act::Skills),
-            action("Go to Chat", "Ctrl+1", Act::Show(Tab::Chat)),
-            action("Go to Dev", "Ctrl+2", Act::Show(Tab::Dev)),
+            action("Go to the editor", "Ctrl+1", Act::Show(Tab::Dev)),
+            action("Go to Chat", "Ctrl+2", Act::Show(Tab::Chat)),
             action("Go to Cowork", "Ctrl+3", Act::Show(Tab::Cowork)),
+            action("Go to the map", "Ctrl+4", Act::Show(Tab::Map)),
             action("Show activity", "Ctrl+Shift+A", Act::Activity),
             action("Open settings", "Ctrl+,", Act::Show(Tab::Settings)),
             action(self.skin.switch_label(), "Ctrl+T", Act::Theme),
@@ -85,7 +87,16 @@ impl Shell {
         if let Some((place, _)) = self.back.last() {
             all.push(action(&format!("Back to {}", place.name()), "Alt+Left", Act::Back));
         }
-        for (id, title) in self.sessions.iter().flatten().filter(|(id, _)| !self.hidden.contains(id)) {
+        // Everything in the menus at the top, so one box finds it all.
+        let known: HashSet<String> = all.iter().map(|entry| entry.label.to_lowercase()).collect();
+        for (menu, items) in self.menus() {
+            for item in items {
+                if item.action.is_some() && !known.contains(&item.label.to_lowercase()) {
+                    all.push(Entry { kind: menu, act: Act::Run(format!("{menu}/{}", item.label)), label: item.label, note: String::new(), keys: item.keys });
+                }
+            }
+        }
+        for (id, title) in self.sessions.iter().flatten().filter(|(id, _)| !self.gone(id)) {
             all.push(Entry { kind: "Session", label: if title.trim().is_empty() { id.clone() } else { title.clone() }, note: String::new(), keys: "", act: Act::Session(id.clone()) });
         }
         for (name, note) in &self.commands {
@@ -107,7 +118,7 @@ impl Shell {
             Act::Show(tab) => self.set_tab(tab),
             Act::NewSession => self.new_session(window, cx),
             Act::Theme => self.toggle_theme(cx),
-            Act::Activity => self.show_activity(cx),
+            Act::Activity => self.show_activity(window, cx),
             Act::Motion => self.reduced = !self.reduced,
             Act::Voice => self.toggle_voice(),
             Act::Skills => self.open_skills(window, cx),
@@ -118,6 +129,12 @@ impl Shell {
             Act::Session(id) => {
                 self.set_tab(Tab::Chat);
                 self.open_session(id);
+            }
+            Act::Run(path) => {
+                let found = self.menus().into_iter().flat_map(|(menu, items)| items.into_iter().map(move |item| (format!("{menu}/{}", item.label), item.action))).find(|(name, _)| *name == path);
+                if let Some((_, Some(action))) = found {
+                    self.run_item(action, window, cx);
+                }
             }
             // Commands take words after them, so the box gets the name and you press Enter.
             Act::Command(name) => {

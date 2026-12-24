@@ -6,6 +6,7 @@ import path from "node:path";
 import { checksRunning } from "../apps/engine/src/missions.ts";
 import { waitFor } from "../packages/platform/src/process.ts";
 import { Team, nextRun } from "../apps/engine/src/team.ts";
+import { TEMPLATES } from "../apps/engine/src/templates.ts";
 import type { FlowRun, TeamDeps } from "../apps/engine/src/team.ts";
 
 type Turn = { sessionId: string; text: string; mode: string; done: (text: string, ok?: boolean) => void };
@@ -92,6 +93,55 @@ describe("cowork team", () => {
     }
     assert.equal(again.status, "failed");
     assert.match(again.reason!, /times without getting further/);
+  });
+
+  it("makes every ready-made flow runnable, and reuses teammates by name", () => {
+    const { team, deps } = setup();
+    const own = team.saveTeammate(undefined, { name: "builder", job: "my own builder" }).id;
+    for (const template of TEMPLATES) {
+      const flow = team.fromTemplate(template.key, "/p", "npm test");
+      assert.equal(team.problem(flow), undefined, template.key);
+      const steps = flow.steps;
+      for (const a of steps) for (const b of steps) if (a !== b) assert.ok(Math.abs(a.x - b.x) >= 210 || Math.abs(a.y - b.y) >= 74, `${template.key}: ${a.id} covers ${b.id}`);
+    }
+    const saved = team.view();
+    assert.equal(saved.teammates.filter((mate) => mate.name.toLowerCase() === "builder").length, 1);
+    assert.ok(saved.flows[0].steps.some((s) => s.teammateId === own));
+    assert.throws(() => team.fromTemplate("nope", "/p"), /not found/);
+    assert.equal(new Team(deps).view().flows.length, TEMPLATES.length);
+  });
+
+  it("copies a flow without its schedule, and removes only finished runs", async () => {
+    const { team, turns, mate } = setup();
+    const flow = team.saveFlow(undefined, { projectRoot: "/p", name: "f", steps: [step("a", mate("A"))], schedule: { everyMinutes: 60, input: "" } });
+    const copy = team.copyFlow(flow.id);
+    assert.equal(copy.name, "f (copy)");
+    assert.equal(copy.schedule, undefined);
+    assert.notEqual(copy.id, flow.id);
+    const run = team.run(flow.id, "x");
+    assert.throws(() => team.removeRun(run.id), /stop the run first/);
+    assert.ok(team.uses(team.sessionsOf(run.id)[0]));
+    await rest();
+    turns[0].done("ok");
+    await rest();
+    team.removeRun(run.id);
+    assert.equal(team.view().runs.length, 0);
+  });
+
+  it("keeps what you asked a teammate and its answer, without secrets", async () => {
+    const { team, turns, deps, mate } = setup();
+    const id = mate("A");
+    const { sessionId } = await team.ask(id, { projectRoot: "/p", text: "how?" });
+    assert.ok(team.uses(sessionId));
+    assert.equal(team.view().talks[0].status, "running");
+    turns[0].done("like this");
+    assert.deepEqual([team.view().talks[0].reply, team.view().talks[0].status, team.uses(sessionId)], ["like this", "done", false]);
+    await team.ask(id, { projectRoot: "/p", text: "again" });
+    // The engine stops before the second answer.
+    const after = new Team(deps);
+    assert.deepEqual(after.view().talks.map((talk) => talk.status), ["done", "failed"]);
+    after.forget(sessionId);
+    assert.equal(after.view().talks.length, 1);
   });
 
   it("asks you, takes your note, and refuses a second answer", async () => {

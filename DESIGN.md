@@ -55,15 +55,30 @@ Cedric asked for an OpenCode-like layout with a massive INFAIXCODE in the logo's
 - **Colour support:** full colour, the 256 colour table (the Terminal app on older Macs), or none with `NO_COLOR`. Marks (✓ × ◌) and words carry every meaning, so nothing depends on colour.
 - `infaix keys` prints the editable keys file.
 
-## Dev, Cowork and Activity (desktop)
+## Editor, Cowork and Activity (desktop)
 
-- **Dev** is files, an editor with tabs, the agent bar on the right with one tab per agent, and a bottom pane with Terminal and Activity. Panes can be dragged and hidden. In a narrow window the file list gives way first.
+- **Side strip:** Editor, Chat, Cowork on the left edge, in words. The editor is the app; the other two stand beside it. Cedric asked for Cursor's arrangement with these two added.
+- **Title bar:** 40 px, part of the app: logo, menus, folder, panel buttons, profile and window buttons in one row, so no height goes to an empty system bar. The free space between them drags the window.
+- **Lists of chats and models** put what you marked first (pins, stars), then what you used last. Deleting is a small × with Undo instead of a question, because it happens often.
+- **Menu bar and panels:** File to Help on top, as in other editors, so nobody has to learn where things are. Every panel can move to another edge and be resized, because people's screens differ.
+- **Agent changes in the code:** green ground for added lines, a red line where something was removed, and the count in words, so colour is not the only sign. One filled button, Keep. The rest are outlined.
+- **Git actions** say what they do while they run in a row that is always there, so nothing jumps.
+- **Editor** is files, an editor with tabs, the agent bar on the right with one tab per agent, and a bottom pane with Terminal and Activity. Panes can be dragged and hidden. In a narrow window the file list gives way first.
 - **Cowork, Team flows:** teammates on the left, steps and lines on a canvas, the run or the chosen step on the right. Green lines are taken when a step passes, red ones when it fails or you send it back; the ports sit apart, so colour is not the only difference. A line never runs behind the steps it joins.
 - **Activity** lists every step newest first with state in words, time, tokens and cost. Your own messages carry "Go back to here".
 
+### Map
+
+- Quiet by default: grey dots and thin lines on the page ground, purple only for the dot in focus and its links. A dot's size says how many files refer to it.
+- Colour by folder is off until asked for, uses the six syntax colours, and always comes with a legend.
+- Names appear for the busiest files first, and never on top of each other. The list on the left says the same in words, for keyboards and screen readers.
+- Reduced motion: the layout is worked out first and shown once it is still.
+
 ## Logo
 
-The official Infaix mark from `Infaix/infaix` (`public/infaix-logo.png`, 202 x 505). Never recolored, stretched, or cropped. The desktop shows it at the navbar size (14 x 34) on a near-black tile, so its own black ground never reads as a box on the Sky skin. The TUI keeps the text wordmark.
+The official Infaix mark from `Infaix/infaix` (`public/infaix-logo.png`, 202 x 505). Never recolored, stretched, or cropped. The desktop shows it without a ground of its own, with a darker version for light themes so the thin lines stay visible, and a smaller file for the title bar so it stays sharp. Cedric asked for the transparent version. The TUI keeps the text wordmark.
+
+The app icon (`apps/desktop-gpui/assets/infaix.ico`) is the logo on a dark rounded tile, so it reads on light and dark taskbars.
 
 ## Motion
 

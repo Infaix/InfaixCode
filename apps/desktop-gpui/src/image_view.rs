@@ -85,7 +85,7 @@ mod tests {
         assert!(is_picture("a/b.PNG") && !is_picture("a/b.rs"));
         let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
         let picture = load(assets, "infaix-logo.png").unwrap();
-        assert_eq!((picture.width, picture.height), (202, 505));
+        assert_eq!((picture.width, picture.height), (74, 160));
         assert_eq!(picture.blur.colors.len() % picture.blur.cols as usize, 0);
         assert!(load(concat!(env!("CARGO_MANIFEST_DIR"), "/src"), "../assets/infaix-logo.png").is_err());
     }

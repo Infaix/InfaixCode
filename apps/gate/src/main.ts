@@ -16,13 +16,13 @@ import {
 } from "#platform";
 import { ApiError, ErrorCodes, errorBody, ulid } from "#contracts";
 import { redactSecrets } from "#security";
-import { DEFAULT_BASE_URLS, chat, isLocalProvider, listModels } from "./providers.ts";
+import { DEFAULT_BASE_URLS, chat, fillIn, fillStyle, isLocalProvider, listModels } from "./providers.ts";
 import { estimateCost, evaluateEligibility } from "./eligibility.ts";
 import { checkBudget, settleUnfinished, recordUsage, release, reserve, incrementGrantUsage, getGrant } from "./ledger.ts";
-import { resolveProviderKey } from "./credentials.ts";
-import { PROVIDER_KIND, clampMaxTokens, forwardBody, parseGrant } from "./validate.ts";
+import { resolveProviderKey, resolveRowKey } from "./credentials.ts";
+import { PROVIDER_KIND, checkKey, clampMaxTokens, forwardBody, parseFill, parseGrant } from "./validate.ts";
 import { AutoSync } from "./autosync.ts";
-import { listCatalog, saveProviderKey } from "./accounts.ts";
+import { listCatalog, removeProviderKey, requireOwnKey, saveProviderKey, storeKey } from "./accounts.ts";
 import {
   addProvider,
   createGrant,
@@ -35,7 +35,7 @@ import {
   listModels as listModelRows,
   listProviders,
   listUsage,
-  summarizeUsage,
+  reportUsage, summarizeUsage,
   lookupRouteToken,
   openGateDb,
   resolveRoute,
@@ -102,7 +102,7 @@ function providerView(provider: ReturnType<typeof listProviders>[number]): Recor
     kind: provider.kind,
     name: provider.name,
     baseUrl: provider.base_url,
-    hasKey: Boolean(provider.key_ref) || Boolean(resolveProviderKey(provider.kind, provider.key_ref).value),
+    hasKey: Boolean(resolveRowKey(provider).value),
     createdAt: provider.created_at,
   };
 }
@@ -116,7 +116,7 @@ function requireStrings(body: Record<string, unknown>, keys: string[]): void {
 async function syncProvider(providerId: string, apiKey?: string): Promise<number> {
   const provider = getProvider(db, providerId);
   if (!provider) throw new ApiError(ErrorCodes.NOT_FOUND, "provider not found", 404);
-  const key = apiKey ?? resolveProviderKey(provider.kind, provider.key_ref).value;
+  const key = apiKey ?? resolveRowKey(provider).value;
   const models = await listModels(provider.kind, { kind: provider.kind, baseUrl: provider.base_url, apiKey: key });
   return upsertModels(db, provider.id, models);
 }
@@ -152,7 +152,14 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     for (const kind of kinds) {
       const key = readProviderKeyFromFile(kind);
       if (!key) continue;
-      const saved = await saveProviderKey(db, { kind, apiKey: key });
+      let saved: Awaited<ReturnType<typeof saveProviderKey>>;
+      try {
+        saved = await saveProviderKey(db, { kind, apiKey: key });
+      } catch (err) {
+        // One bad line in the file must not stop the others.
+        results.push({ kind, synced: 0, ok: false, syncError: redactSecrets(err instanceof Error ? err.message : String(err)) });
+        continue;
+      }
       results.push({
         kind,
         synced: saved.synced,
@@ -183,6 +190,14 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     sendJson(res, 200, result);
     return;
   }
+  if (action === "providers" && method === "DELETE" && segments[2] && segments[3] === "key") {
+    const kind = decodeURIComponent(segments[2]);
+    if (!PROVIDER_KIND.test(kind)) throw new ApiError(ErrorCodes.BAD_REQUEST, "'kind' must be lowercase letters, digits, and dashes");
+    removeProviderKey(db, kind);
+    // A key set as an environment variable is not ours to remove, and still works.
+    sendJson(res, 200, { ok: true, stillSet: Boolean(resolveProviderKey(kind, null).value) });
+    return;
+  }
   if (action === "providers" && method === "GET") {
     sendJson(res, 200, listProviders(db).map(providerView));
     return;
@@ -197,15 +212,14 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     const knownUrl = Object.hasOwn(DEFAULT_BASE_URLS, kind) ? DEFAULT_BASE_URLS[kind] : "";
     const baseUrl = typeof body.baseUrl === "string" && body.baseUrl ? body.baseUrl : knownUrl;
     if (kind !== "echo" && !baseUrl) throw new ApiError(ErrorCodes.BAD_REQUEST, "baseUrl is required for this provider kind");
-    const apiKey = typeof body.apiKey === "string" && body.apiKey ? body.apiKey : "";
-    const keyRef = apiKey ? `provider:${ulid()}` : typeof body.keyRef === "string" ? body.keyRef : null;
+    const apiKey = typeof body.apiKey === "string" && body.apiKey ? checkKey(body.apiKey) : "";
+    if (!apiKey) requireOwnKey(db, kind, baseUrl);
+    const keyRef = apiKey ? `provider:${ulid()}` : null;
     // Insert the row first: a refused row must not leave a stored key behind.
     const provider = addProvider(db, { kind, name: typeof body.name === "string" ? body.name : undefined, baseUrl, keyRef });
     if (keyRef && apiKey) {
-      const { setSecret, writeProviderKeyToFile } = await import("#platform");
       try {
-        setSecret(keyRef, apiKey);
-        writeProviderKeyToFile(kind, apiKey);
+        storeKey(kind, baseUrl, keyRef, apiKey);
       } catch (err) {
         deleteProvider(db, provider.id);
         throw err;
@@ -216,7 +230,8 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     try {
       synced = await syncProvider(provider.id);
     } catch (err) {
-      syncError = err instanceof Error ? err.message : String(err);
+      const text = redactSecrets(err instanceof Error ? err.message : String(err));
+      syncError = apiKey ? text.split(apiKey).join("[REDACTED]") : text;
     }
     sendJson(res, 201, { ...providerView(provider), synced, syncError });
     return;
@@ -232,6 +247,10 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
   }
   if (action === "usage" && method === "GET" && segments[2] === "summary") {
     sendJson(res, 200, summarizeUsage(db));
+    return;
+  }
+  if (action === "usage" && method === "GET" && segments[2] === "report") {
+    sendJson(res, 200, reportUsage(db));
     return;
   }
   if (action === "usage" && method === "GET") {
@@ -317,7 +336,8 @@ function streamCompletion(
   res.end();
 }
 
-async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<void> {
+/** One model call: a chat, or with `gap` the text missing at a cursor. Both pass the same checks and are counted alike. */
+async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false): Promise<void> {
   const token = bearer(req);
   const routeToken = lookupRouteToken(db, token);
   if (!routeToken) throw new ApiError(ErrorCodes.UNAUTHORIZED, "valid route token required", 401);
@@ -335,9 +355,11 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
   }
 
   // The estimate and the upstream request must use the same output cap, or the budget check can be bypassed.
-  const maxTokens = clampMaxTokens(body.max_tokens);
+  const maxTokens = gap ? Math.min(clampMaxTokens(body.max_tokens), 1024) : clampMaxTokens(body.max_tokens);
+  const fill = gap ? parseFill(body) : undefined;
+  if (fill && !fillStyle(route.kind, route.base_url)) throw new ApiError(ErrorCodes.BAD_REQUEST, "this model cannot fill gaps", 422);
   // Tool descriptions are sent, and billed, with every request.
-  const promptChars = JSON.stringify(body.messages ?? []).length + JSON.stringify(body.tools ?? []).length;
+  const promptChars = fill ? fill.prompt.length + fill.suffix.length : JSON.stringify(body.messages ?? []).length + JSON.stringify(body.tools ?? []).length;
   const estimatedCostUsd = estimateCost(
     { priceIn: route.price_in, priceOut: route.price_out },
     promptChars,
@@ -374,7 +396,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
     throw new ApiError(ErrorCodes.SPEND_DENIED, budget.reason, 402, { model, reason: budget.reason });
   }
 
-  const key = resolveProviderKey(route.kind, route.key_ref);
+  const key = resolveRowKey(route);
   if (route.kind !== "echo" && route.classification !== "local" && !key.value) {
     throw new ApiError(ErrorCodes.SPEND_DENIED, `no credential for provider '${route.kind}'`, 402, {
       model,
@@ -411,14 +433,10 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
     },
   };
   try {
-    const result = await chat(
-      route.kind,
-      { kind: route.kind, baseUrl: route.base_url, apiKey: key.value },
-      forwardBody(body, route.model, maxTokens),
-      controller.signal,
-      routeToken.session_id,
-      body.stream ? hooks : undefined,
-    );
+    const account = { kind: route.kind, baseUrl: route.base_url, apiKey: key.value };
+    const result = fill
+      ? await fillIn(route.kind, account, route.model, fill, maxTokens, controller.signal)
+      : await chat(route.kind, account, forwardBody(body, route.model, maxTokens), controller.signal, routeToken.session_id, body.stream ? hooks : undefined);
     const usage = (result.json.usage ?? {}) as Record<string, unknown>;
     const inputTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || Math.ceil(promptChars / 4);
     const outputTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || estimateOutputTokens(result.json);
@@ -453,7 +471,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
     }
     release(db, reservationId);
 
-    if (body.stream) {
+    if (body.stream && !fill) {
       streamCompletion(res, result.json, meta, sentLive);
     } else {
       sendJson(res, 200, {
@@ -463,21 +481,25 @@ async function handleChat(req: IncomingMessage, res: ServerResponse): Promise<vo
       });
     }
   } catch (err) {
-    if (replied || (controller.signal.aborted && !(err instanceof ApiError))) {
-      // Stopped or broken off while the provider was working. It may still bill, so count the reserved amount: the budget errs high.
-      recordUsage(db, {
-        id: reservationId,
-        sessionId: routeToken.session_id,
-        provider: route.kind,
-        model: route.model,
-        inputTokens: Math.ceil(promptChars / 4),
-        outputTokens: 0,
-        costUsd: estimatedCostUsd,
-        estimated: true,
-      });
-      if (eligibility.classification === "paid_approved" && eligibility.grantId) incrementGrantUsage(db, eligibility.grantId, estimatedCostUsd);
+    try {
+      const answered = err instanceof ApiError && (err.details as { answered?: boolean } | undefined)?.answered === true;
+      if (replied || answered || (controller.signal.aborted && !(err instanceof ApiError))) {
+        // Answered with something unreadable, stopped, or broken off while the provider was working. It may still bill, so count the reserved amount: the budget errs high.
+        recordUsage(db, {
+          id: reservationId,
+          sessionId: routeToken.session_id,
+          provider: route.kind,
+          model: route.model,
+          inputTokens: Math.ceil(promptChars / 4),
+          outputTokens: 0,
+          costUsd: estimatedCostUsd,
+          estimated: true,
+        });
+        if (eligibility.classification === "paid_approved" && eligibility.grantId) incrementGrantUsage(db, eligibility.grantId, estimatedCostUsd);
+      }
+    } finally {
+      release(db, reservationId);
     }
-    release(db, reservationId);
     throw err;
   } finally {
     res.off("close", onClose);
@@ -506,6 +528,10 @@ const server = createServer(async (req, res) => {
     }
     if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
       await handleChat(req, res);
+      return;
+    }
+    if (url.pathname === "/v1/completions" && req.method === "POST") {
+      await handleChat(req, res, true);
       return;
     }
     throw new ApiError(ErrorCodes.NOT_FOUND, "not found", 404);

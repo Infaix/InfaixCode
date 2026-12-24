@@ -41,8 +41,6 @@ fn shortcut_for(text: &str, mac: bool) -> String {
     out
 }
 
-/// The name of the key shortcuts start with on this system.
-pub const MOD: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
 pub const DISPLAY: &str = "Space Grotesk";
 pub const UI: &str = "Inter";
 

@@ -49,7 +49,9 @@ async function ensureGate(gatePort: number, adminToken: string): Promise<{ url: 
   child.stdout?.on("data", (chunk: Buffer) => fs.appendFileSync(logPath("gate"), chunk));
   child.stderr?.on("data", (chunk: Buffer) => fs.appendFileSync(logPath("gate"), chunk));
 
-  const ready = await waitFor(() => gateAlive(url), 15_000);
+  // A slow disk or a virus scan can hold up the first start. One that has ended is not waited for.
+  const ended = () => child.exitCode !== null || child.signalCode !== null;
+  const ready = (await waitFor(async () => ended() || (await gateAlive(url)), 60_000)) && (!ended() || (await gateAlive(url)));
   if (!ready) {
     killTree(child);
     throw new Error(`gate failed to start on ${url}`);

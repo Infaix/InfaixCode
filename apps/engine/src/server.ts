@@ -20,20 +20,26 @@ import {
   listProjects,
   listSessions,
   putSettings,
+  deleteSession,
   renameSession,
 } from "#store";
 import type { Db } from "#store";
 import { redactSecrets } from "#security";
 import { dataPath, ensureKeysFolder, keysFilePath, keysFolder, openPath, pickFolder } from "#platform";
+import { codeMap } from "./codemap.ts";
 import { listProjectFiles, mentionProjectFiles, openProjectFile, readProjectFile, requireProjectDir, saveProjectFile } from "./files.ts";
 import { sessionTrace } from "./trace.ts";
 import { abortRun as abortSessionRun, anyRun, decideToolApproval, getRun, startRun, type RunOutcome, type SupervisorDeps } from "./supervisor.ts";
-import { assertModeAllowed, checkpointForTurn, engineHook, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
-import { listSkills, pinnedSkillText, skillBody } from "./skills.ts";
+import { hasCopy } from "./copies.ts";
+import { TEMPLATES } from "./templates.ts";
+import { assertModeAllowed, checkpointBlobDir, checkpointForTurn, engineHook, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
+import { builtinsReady, listSkills, pinnedSkillText, skillBody } from "./skills.ts";
 import { McpHub } from "./mcp.ts";
 import { Team } from "./team.ts";
 import { MissionRunner, checksRunning } from "./missions.ts";
 import { IdempotencyKeys } from "./idempotency.ts";
+import { Ide } from "./ide.ts";
+import { OWN_SERVER, callOwnTool, ownTools } from "./own-tools.ts";
 
 const VERSION = "0.1.0";
 const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
@@ -52,6 +58,29 @@ export function mcpFor(state: EngineState): McpHub {
   let hub = hubs.get(state);
   if (!hub) hubs.set(state, (hub = new McpHub(state.broadcast)));
   return hub;
+}
+
+const ides = new WeakMap<EngineState, Ide>();
+function ideFor(state: EngineState): Ide {
+  let ide = ides.get(state);
+  if (!ide) {
+    ide = new Ide({
+      gateUrl: state.gateUrl,
+      createRoute: (sessionId, model, budgetUsd) => createRoute(state, sessionId, model, budgetUsd),
+      revokeRoute: (token) => depsFor(state).revokeRoute(token),
+      mcp: mcpFor(state),
+      model: () => getSettings(state.db).model,
+      busy: (sessionId) => Boolean(getRun(sessionId)) || startingTurns.has(sessionId),
+      newSession: (rootPath, title) => {
+        const project = findProjectByRoot(state.db, rootPath) ?? createProject(state.db, { name: path.basename(rootPath), rootPath });
+        const session = createSession(state.db, { projectId: project.id, title });
+        state.broadcast(createEvent("session.created", session, { sessionId: session.id, projectId: project.id }));
+        return session.id;
+      },
+    });
+    ides.set(state, ide);
+  }
+  return ide;
 }
 
 const teams = new WeakMap<EngineState, Team>();
@@ -252,7 +281,10 @@ function depsFor(state: EngineState): SupervisorDeps {
         message: "InfaixCode needs your approval",
         approval,
       }).catch(() => undefined),
-    callTool: (server, tool, args) => mcpFor(state).call(server, tool, args),
+    callTool: async (server, tool, args, request) =>
+      server === OWN_SERVER
+        ? callOwnTool({ db: state.db, sessionId: request.sessionId, projectId: request.projectId, broadcast: state.broadcast }, tool, args)
+        : mcpFor(state).call(server, tool, args),
     runTask: subagentRunner(() => depsFor(state), state.db, (...route) => createRoute(state, ...route)),
   };
 }
@@ -320,6 +352,7 @@ async function prepareAndStartTurn(
   const project = session.projectId ? getProject(state.db, session.projectId) : undefined;
   const projectRoot = project?.rootPath ?? process.cwd();
   const settings = getSettings(state.db);
+  await builtinsReady();
   const prepared = prepareRun(projectRoot, settings);
   const requested = typeof input.mode === "string" ? input.mode : undefined;
   if (requested !== undefined && !isMode(requested)) throw new ApiError(ErrorCodes.BAD_REQUEST, `unknown mode '${requested}'`);
@@ -351,6 +384,7 @@ async function prepareAndStartTurn(
     input.onSettled?.(result);
   };
   const servers = allowedTools || mode === "plan" ? { tools: [], allow: [] } : await mcpFor(state).tools();
+  const own = allowedTools ? [] : ownTools(!input.onSettled);
   await startWithRoute(state, sessionId, model, (routeToken) => ({
     type: "run",
     sessionId,
@@ -364,8 +398,8 @@ async function prepareAndStartTurn(
     gateUrl: state.gateUrl,
     routeToken,
     instructions: [prepared.instructions, ...extraContext].filter(Boolean).join("\n\n"),
-    policy: { ...prepared.policy, allow: [...(prepared.policy.allow ?? []), ...servers.allow] },
-    mcpTools: servers.tools,
+    policy: { ...prepared.policy, allow: [...(prepared.policy.allow ?? []), ...servers.allow, ...own.map((tool) => tool.name)] },
+    mcpTools: [...own, ...servers.tools],
     hooks: prepared.hooks,
     checkpoint: checkpointForTurn(state.db, sessionId, userEvent.id),
     subagents: prepared.subagents,
@@ -394,6 +428,31 @@ async function startWithRoute(
   if (!started) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
 }
 
+/** The usual test command of a project, by the files in it. Empty when there is no telling. */
+function testCommand(root: string): string {
+  const has = (name: string) => fs.existsSync(path.join(root, name));
+  if (has("package.json")) return "npm test";
+  if (has("Cargo.toml")) return "cargo test";
+  if (has("go.mod")) return "go test ./...";
+  if (has("pyproject.toml") || has("pytest.ini")) return "pytest";
+  return "";
+}
+
+/** Deletes a chat for good. Refused while something still works in it. */
+function removeSession(state: EngineState, id: string): void {
+  const inUse = (message: string) => new ApiError(ErrorCodes.CONFLICT, message, 409);
+  if (getRun(id) || startingTurns.has(id)) throw inUse("This chat is still working. Stop it first");
+  if (missionsFor(state).uses(id)) throw inUse("A goal loop still uses this chat. Stop the loop first");
+  if (teamFor(state).uses(id)) throw inUse("A team flow still uses this chat. Stop the flow first");
+  if (hasCopy(id)) throw inUse("This agent has its own copy of the project. Bring the work in or delete the copy first");
+  const unused = deleteSession(state.db, id);
+  missionsFor(state).forget(id);
+  teamFor(state).forget(id);
+  // A running turn may be about to point at the same saved file, so its content is only removed when all is quiet.
+  if (!anyRun() && !startingTurns.size) for (const sha of unused) if (/^[0-9a-f]{64}$/.test(sha)) fs.rmSync(path.join(checkpointBlobDir(), sha), { force: true });
+  state.broadcast(createEvent("session.deleted", { id }, {}));
+}
+
 async function handleTeamRoute(req: IncomingMessage, res: ServerResponse, pathname: string, team: Team, mcp: McpHub): Promise<boolean> {
   const [, , area, rawId, action] = pathname.split("/");
   const id = rawId === undefined ? undefined : decodeURIComponent(rawId);
@@ -418,6 +477,17 @@ async function handleTeamRoute(req: IncomingMessage, res: ServerResponse, pathna
     case "DELETE flows/:id":
       team.removeFlow(id!);
       return send(200, { ok: true });
+    case "GET flow-templates":
+      return send(200, TEMPLATES.map(({ key, name, about }) => ({ key, name, about })));
+    case "POST flows/:id/copy":
+      return send(201, team.copyFlow(id!));
+    case "DELETE flow-runs/:id":
+      team.removeRun(id!);
+      return send(200, { ok: true });
+    case "POST flow-templates": {
+      const body = await readBody(req);
+      return send(201, team.fromTemplate(body.template, body.projectRoot, testCommand(String(body.projectRoot ?? ""))));
+    }
     case "POST flows/:id/run":
       return send(201, team.run(id!, (await readBody(req)).input));
     case "POST flow-runs/:id/stop":
@@ -499,7 +569,8 @@ export function createHandler(state: EngineState) {
             closed = true;
           }
         };
-        for (const event of listEvents(state.db, { since, limit: 1000 })) write(event);
+        // "now" asks for what happens from here on, without the past.
+        if (since !== "now") for (const event of listEvents(state.db, { since, limit: 1000 })) write(event);
         state.listeners.add(write);
         const ping = setInterval(() => {
           if (!closed) {
@@ -542,6 +613,10 @@ export function createHandler(state: EngineState) {
         const root = url.searchParams.get("root") ?? "";
         const relative = url.searchParams.get("path") ?? "";
         sendJson(res, 200, listProjectFiles(root, relative));
+        return;
+      }
+      if (pathname === "/v1/code-map" && req.method === "GET") {
+        sendJson(res, 200, await codeMap(url.searchParams.get("root") ?? ""));
         return;
       }
       if (pathname === "/v1/file" && req.method === "GET") {
@@ -610,7 +685,7 @@ export function createHandler(state: EngineState) {
 
       if (pathname === "/v1/sessions" && req.method === "GET") {
         const projectId = url.searchParams.get("projectId") ?? undefined;
-        sendJson(res, 200, listSessions(state.db, projectId));
+        sendJson(res, 200, listSessions(state.db, projectId).map((row) => ({ ...row, running: Boolean(getRun(row.id)) })));
         return;
       }
       if (pathname === "/v1/sessions" && req.method === "POST") {
@@ -681,6 +756,19 @@ export function createHandler(state: EngineState) {
           sendJson(res, 200, session);
           return;
         }
+        if (!action && req.method === "DELETE") {
+          removeSession(state, sessionId);
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        if (!action && (req.method === "PATCH" || req.method === "PUT")) {
+          const body = await readBody(req);
+          const title = typeof body.title === "string" ? body.title.replace(/\s+/g, " ").trim().slice(0, 120) : "";
+          if (!title) throw new ApiError(ErrorCodes.BAD_REQUEST, "'title' is required");
+          renameSession(state.db, sessionId, title);
+          sendJson(res, 200, getSession(state.db, sessionId));
+          return;
+        }
         if (action === "transcript" && req.method === "GET") {
           const cursor = url.searchParams.get("cursor") ?? undefined;
           const events = listEvents(state.db, { sessionId, since: cursor, limit: 2000 });
@@ -713,6 +801,7 @@ export function createHandler(state: EngineState) {
 
       if (pathname === "/v1/skills" && req.method === "GET") {
         const root = url.searchParams.get("root") ?? "";
+        await builtinsReady();
         const skills = listSkills({ projectRoot: root || undefined, trusted: root ? isTrusted(root) : false });
         sendJson(res, 200, skills.map(({ dir: _dir, ...s }) => s));
         return;
@@ -721,6 +810,7 @@ export function createHandler(state: EngineState) {
       if (skillMatch && req.method === "GET") {
         const root = url.searchParams.get("root") ?? "";
         const id = decodeURIComponent(skillMatch[1]);
+        await builtinsReady();
         const skill = listSkills({ projectRoot: root || undefined, trusted: root ? isTrusted(root) : false }).find((s) => s.id === id);
         if (!skill) throw new ApiError(ErrorCodes.NOT_FOUND, "skill not found", 404);
         const { dir: _dir, ...info } = skill;
@@ -758,6 +848,20 @@ export function createHandler(state: EngineState) {
         }
       }
 
+      const answer = await ideFor(state).handle(req, url, () => readBody(req));
+      if (answer !== undefined) {
+        sendJson(res, 200, answer);
+        return;
+      }
+
+      const costMatch = /^\/v1\/flow-runs\/([^/]+)\/cost$/.exec(pathname);
+      if (costMatch && req.method === "GET") {
+        const id = decodeURIComponent(costMatch[1]);
+        const rows = await Promise.all(teamFor(state).sessionsOf(id).map((session) => gateAdmin<Array<Record<string, unknown>>>(state, `/usage?sessionId=${encodeURIComponent(session)}`)));
+        const sum = (keys: string[]) => rows.flat().reduce((all, row) => all + keys.reduce((n, key) => n + (Number(row[key]) || 0), 0), 0);
+        sendJson(res, 200, { id, costUsd: sum(["cost_usd"]), tokens: sum(["input_tokens", "output_tokens"]) });
+        return;
+      }
       if (await handleTeamRoute(req, res, pathname, teamFor(state), mcpFor(state))) return;
 
       if (pathname === "/v1/approvals" && req.method === "GET") {
@@ -834,6 +938,10 @@ export function createHandler(state: EngineState) {
         sendJson(res, 200, result);
         return;
       }
+      if (providerKeyMatch && req.method === "DELETE") {
+        sendJson(res, 200, await gateAdmin(state, `/providers/${encodeURIComponent(providerKeyMatch[1])}/key`, { method: "DELETE" }));
+        return;
+      }
       if (pathname === "/v1/providers" && req.method === "GET") {
         sendJson(res, 200, await gateAdmin(state, "/providers"));
         return;
@@ -853,6 +961,10 @@ export function createHandler(state: EngineState) {
 
       if (pathname === "/v1/usage/summary" && req.method === "GET") {
         sendJson(res, 200, await gateAdmin(state, "/usage/summary"));
+        return;
+      }
+      if (pathname === "/v1/usage/report" && req.method === "GET") {
+        sendJson(res, 200, await gateAdmin(state, "/usage/report"));
         return;
       }
       if (pathname === "/v1/usage" && req.method === "GET") {

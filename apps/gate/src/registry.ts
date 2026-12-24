@@ -315,6 +315,22 @@ export function summarizeUsage(db: DatabaseSync, now = new Date()): UsageSummary
   };
 }
 
+export interface UsageReport {
+  /** The last 30 days that had any use, newest first. Days are UTC, like the daily cap. */
+  days: Array<{ day: string; tokens: number; costUsd: number; requests: number }>;
+  /** The same 30 days by model, most expensive first. */
+  models: Array<{ provider: string; model: string; tokens: number; costUsd: number; requests: number }>;
+}
+
+export function reportUsage(db: DatabaseSync, now = new Date()): UsageReport {
+  const since = new Date(now.getTime() - 30 * 86_400_000).toISOString();
+  const sums = "COALESCE(SUM(input_tokens), 0) + COALESCE(SUM(output_tokens), 0) AS tokens, COALESCE(SUM(cost_usd), 0) AS costUsd, COUNT(*) AS requests";
+  return {
+    days: db.prepare(`SELECT substr(ts, 1, 10) AS day, ${sums} FROM usage WHERE ts >= ? GROUP BY day ORDER BY day DESC`).all(since) as unknown as UsageReport["days"],
+    models: db.prepare(`SELECT COALESCE(provider, '') AS provider, COALESCE(model, '') AS model, ${sums} FROM usage WHERE ts >= ? GROUP BY provider, model ORDER BY costUsd DESC, tokens DESC LIMIT 25`).all(since) as unknown as UsageReport["models"],
+  };
+}
+
 export interface StoredGrant {
   id: string;
   routes: Array<{ provider?: string; model: string }>;

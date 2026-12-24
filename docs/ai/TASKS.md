@@ -102,8 +102,8 @@ Order: NA-01 → NA-02 → (NA-03 ∥ NA-04) → NA-05 → NA-06 → P4-01…P4-
 | NA-02 | `apps/desktop-gpui` shell: engine attach, tabs, palette, approvals tray | review 2026-12-21 (reduced: attach, three tabs, Commands strip, engine stays up on close. No tray, no single-instance, Ctrl+K not bound) | NA-01 | single |
 | NA-03 | Chat tab | review 2026-12-21 (reduced: send and show the echo turn. No compare, no promote) | NA-02 | ∥ NA-04 |
 | NA-04 | ACP adapter (`infaix acp` in `apps/cli-rs`, not the engine) | review 2026-12-21 | — | security review |
-| NA-05 | Dev tab: editor, file tree, agent panel, activity timeline, hunk review | review 2026-12-21 (reduced: file list, ropey preview, activity lines. No hunks, no tree-sitter) | NA-02 | single |
-| NA-06 | Dev tab: terminal (portable-pty + alacritty_terminal), git (gix), LSP | review 2026-12-21 (reduced: ConPTY user terminal only. No alacritty grid, no gix, no LSP) | NA-05 | ∥ per piece |
+| NA-05 | Dev tab: editor, file tree, agent panel, activity timeline, hunk review | review 2026-12-24 (editor, menus, panels, agent changes per hunk, copies per agent, code map. No tree-sitter, no word wrap) | NA-02 | single |
+| NA-06 | Dev tab: terminal (portable-pty + alacritty_terminal), git (gix), LSP | review 2026-12-23 (terminal, Git through the installed `git`, language servers. No gix, no alacritty grid) | NA-05 | ∥ per piece |
 | NA-07 | Missions engine: tables, API, done-check, stop rules, heartbeat | blocked | P4-01…P4-07 | migration single; security review (budget) |
 | NA-08 | Box manager `apps/boxd` + microsandbox backend, `none` fallback | blocked | OD-27 | single; security review |
 | NA-09 | Cowork tab UI | review 2026-12-21 (reduced: team list and one Lead session. Isolation is none. Real board waits on NA-07) | NA-02, NA-07 | single |

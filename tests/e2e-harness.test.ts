@@ -280,6 +280,53 @@ describe("e2e harness", { timeout: 120_000 }, () => {
     assert.ok(agents.some((a: any) => a.name === "writer" && a.description === "[docs] Writes: docs" && a.tools.includes("write")));
   });
 
+  it("a client can ask for events from now on, without the past", async () => {
+    const first = async (query: string) => {
+      const stop = new AbortController();
+      const res = await fetch(`${base}/v1/events${query}`, { headers: { authorization: `Bearer ${token}` }, signal: stop.signal });
+      let text = "";
+      const read = (async () => {
+        for await (const part of res.body!) text += Buffer.from(part).toString("utf8");
+      })().catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      const past = text;
+      const made = (await api("POST", "/v1/sessions", { projectRoot: repo })).body;
+      await send(made.id, "hello there");
+      stop.abort();
+      await read;
+      return { past, live: text.slice(past.length).includes(made.id) };
+    };
+    assert.match((await first("")).past, /"type"/);
+    const fresh = await first("?since=now");
+    assert.doesNotMatch(fresh.past, /"type"/);
+    assert.equal(fresh.live, true);
+  });
+
+  it("a chat can be renamed, and deleted for good once nothing works in it", async () => {
+    const own = (await api("POST", "/v1/sessions", { projectRoot: repo })).body;
+    const other = (await api("POST", "/v1/sessions", { projectRoot: repo })).body;
+    assert.equal((await api("PATCH", `/v1/sessions/${own.id}`, { title: "  My\nchat " })).body.title, "My chat");
+    assert.equal((await api("PATCH", `/v1/sessions/${own.id}`, { title: " " })).status, 400);
+    fs.writeFileSync(path.join(repo, "only-here.txt"), "only in this chat\n");
+    const savedText = (text: string) => (fs.readdirSync(home, { recursive: true }) as string[]).some((file) => /(^|[\\/])[0-9a-f]{64}$/.test(file) && fs.readFileSync(path.join(home, file), "utf8") === text);
+    await send(own.id, `tool edit ${JSON.stringify({ path: "only-here.txt", oldString: "only in this chat", newString: "x" })}`);
+    // The saved copy exists before the chat is deleted, so its absence later means something.
+    assert.ok(savedText("only in this chat\n"));
+    const waiting = await settledCount(own.id);
+    assert.equal((await api("POST", `/v1/sessions/${own.id}/messages`, { text: `tool write ${JSON.stringify({ path: "new.txt", content: "x" })}`, mode: "default", model: "echo/echo" })).status, 202);
+    assert.equal((await api("DELETE", `/v1/sessions/${own.id}`)).status, 409, "still working");
+    const rows = (await api("GET", "/v1/sessions")).body;
+    assert.deepEqual([own.id, other.id].map((id) => rows.find((row: any) => row.id === id).running), [true, false]);
+    await api("POST", `/v1/sessions/${own.id}/abort`);
+    await settle(own.id, waiting);
+    assert.ok(await waitFor(async () => (await api("DELETE", `/v1/sessions/${own.id}`)).status === 200, 5000, 50));
+    assert.equal((await api("GET", `/v1/sessions/${own.id}/transcript`)).status, 404);
+    assert.equal((await api("DELETE", `/v1/sessions/${own.id}`)).status, 404);
+    assert.ok((await api<any[]>("GET", "/v1/sessions")).body.some((row) => row.id === other.id));
+    assert.ok(!savedText("only in this chat\n"), "saved file contents go with the chat");
+    assert.equal(fs.readFileSync(path.join(repo, "only-here.txt"), "utf8"), "x\n", "files in the project stay");
+  });
+
   it("mode: PUT persists for later turns, bypass is refused without a sandbox", async () => {
     assert.equal((await api("PUT", `/v1/sessions/${sessionId}/mode`, { mode: "bypass" })).status, 400);
     assert.equal((await api("POST", `/v1/sessions/${sessionId}/messages`, { text: "hi", mode: "bypass", model: "echo/echo" })).status, 400);

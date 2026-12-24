@@ -95,6 +95,19 @@ export class MissionRunner {
     return [...this.missions.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  /** Whether a loop still uses this session. */
+  uses(sessionId: string): boolean {
+    return [...this.missions.values()].some((m) => m.sessionId === sessionId && (ACTIVE.includes(m.status) || this.loops.has(m.id)));
+  }
+
+  /** Drops the finished missions of a session that is being deleted. */
+  forget(sessionId: string): void {
+    const mine = [...this.missions.values()].filter((m) => m.sessionId === sessionId);
+    if (!mine.length) return;
+    for (const m of mine) this.missions.delete(m.id);
+    writeJson(this.file, [...this.missions.values()]);
+  }
+
   get(id: string): Mission | undefined {
     return this.missions.get(id);
   }

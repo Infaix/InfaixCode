@@ -154,8 +154,13 @@ impl Shell {
     }
 
     pub(crate) fn cowork_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        if !self.crew.loop_view {
-            return div().size_full().flex().flex_col().child(self.cowork_switch(t, cx)).child(div().flex_1().min_h_0().child(self.team_view(t, cx))).into_any_element();
+        let page = match self.crew.place {
+            flow_view::Place::Flows => Some(self.team_view(t, cx)),
+            flow_view::Place::Room => Some(self.room_view(t, cx)),
+            flow_view::Place::Loop => None,
+        };
+        if let Some(page) = page {
+            return div().size_full().flex().flex_col().child(self.cowork_switch(t, cx)).child(div().flex_1().min_h_0().child(page)).into_any_element();
         }
         let mut missions = div().id("missions").flex().flex_col().gap(px(8.)).px(px(14.)).pb(px(10.)).max_h(px(320.)).overflow_y_scroll();
         if self.missions.is_empty() {

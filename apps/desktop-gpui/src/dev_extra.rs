@@ -9,10 +9,13 @@ use widgets::{control, toggle};
 const QUICK_LIMIT: usize = 12;
 
 /// Subsequence match: every typed character appears in order. Shorter paths rank first.
-fn fuzzy(path: &str, query: &str) -> bool {
+pub(crate) fn fuzzy(path: &str, query: &str) -> bool {
     let mut chars = path.chars().map(|c| c.to_ascii_lowercase());
     query.chars().filter(|c| !c.is_whitespace()).all(|q| chars.any(|c| c == q.to_ascii_lowercase()))
 }
+
+/// Agent tabs beside the buttons. Every other agent is in the list of past ones.
+const TABS: usize = 3;
 
 impl Shell {
     pub(crate) fn open_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -273,7 +276,8 @@ impl Shell {
     pub(crate) fn step_file(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let count = self.space.tabs.len();
         if count > 0 {
-            self.space.active = (self.space.active as isize + by).rem_euclid(count as isize) as usize;
+            let now = if self.studio.on_right { self.space.right_at } else { self.space.active };
+            self.front((now as isize + by).rem_euclid(count as isize) as usize, cx);
             self.diff_of = None;
             self.picture = None;
             self.set_tab(Tab::Dev);
@@ -291,16 +295,7 @@ impl Shell {
     }
 
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let show = self.tab != Tab::Dev || !self.prefs.term_open || self.activity.shown;
-        self.set_tab(Tab::Dev);
-        self.activity.shown = false;
-        self.prefs.term_open = show;
-        self.save_prefs();
-        if show {
-            window.focus(&self.space.term_focus.clone(), cx);
-        } else {
-            self.focus_main(window, cx);
-        }
+        self.toggle_view(crate::docks::View::Terminal, window, cx);
     }
 
     // ---------- files ----------
@@ -341,6 +336,13 @@ impl Shell {
                     .hover(move |style| style.bg(hover))
                     .child(div().w(px(12.)).flex_none().when(is_dir, |el| el.child(chevron(t, open))))
                     .child(div().flex_1().truncate().child(name))
+                    .on_mouse_down(MouseButton::Right, {
+                        let path = path.clone();
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.studio.picked_file = Some((path.clone(), is_dir, event.position));
+                            cx.notify();
+                        })
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if is_dir {
                             this.toggle_dir(path.clone());
@@ -354,12 +356,11 @@ impl Shell {
         list.into_any_element()
     }
 
-    fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let root = std::path::Path::new(&self.project_root).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "Files".into());
         let small = |id: &'static str, text: &'static str| ghost(t, id, text).px(px(6.)).py(px(2.)).text_size(px(12.));
         div()
-            .w(px(self.prefs.rail_w))
-            .flex_none()
+            .size_full()
             .flex()
             .flex_col()
             .bg(t.bg_soft)
@@ -371,7 +372,14 @@ impl Shell {
                     .px(px(14.))
                     .py(px(8.))
                     .child(div().flex_1().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(root))
+                    .child(small("new-folder", "Folder").tooltip(tip(t, "New folder")).on_click(cx.listener(|this, _, window, cx| {
+                        this.studio.folder = true;
+                        this.space.naming = true;
+                        window.focus(&this.new_file_input.focus_handle(cx), cx);
+                        cx.notify();
+                    })))
                     .child(small("new-file", "New file").on_click(cx.listener(|this, _, window, cx| {
+                        this.studio.folder = false;
                         this.space.naming = !this.space.naming;
                         let to = if this.space.naming { this.new_file_input.focus_handle(cx) } else { this.composer.focus_handle(cx) };
                         window.focus(&to, cx);
@@ -391,16 +399,17 @@ impl Shell {
                         .flex_col()
                         .gap(px(4.))
                         .child(div().rounded(px(3.)).border_1().border_color(t.accent).overflow_hidden().child(self.new_file_input.clone()))
-                        .child(div().text_size(px(11.)).text_color(t.muted).child("Enter creates it. Folders in the path are made too.")),
+                        .child(div().text_size(px(11.)).text_color(t.muted).child(if self.studio.folder { "Enter creates the folder." } else { "Enter creates the file. Folders in the path are made too." })),
                 )
             })
+            .children(self.rename_bar(t, cx))
             .child(div().id("tree").flex_1().min_h_0().overflow_y_scroll().child(self.tree_view(t, cx)))
             .into_any_element()
     }
 
     // ---------- editor ----------
 
-    fn tab_strip(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn tab_strip(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut strip = div().id("tabs").role(gpui::Role::TabList).flex_1().min_w_0().h_full().flex().overflow_x_scroll();
         for (at, tab) in self.space.tabs.iter().enumerate() {
             let tab = tab.read(cx);
@@ -408,7 +417,8 @@ impl Shell {
             let name = path.rsplit('/').next().unwrap_or(&path).to_string();
             let twin = self.space.tabs.iter().filter(|other| other.read(cx).path.rsplit('/').next() == Some(name.as_str())).count() > 1;
             let folder = path.rsplit('/').nth(1).unwrap_or("").to_string();
-            let active = at == self.space.active && self.diff_of.is_none() && self.picture.is_none();
+            let showing = self.studio.right == Some(id) || at == self.space.active;
+            let active = showing && self.diff_of.is_none() && self.picture.is_none() && self.studio.sides.is_none();
             let hover = t.panel;
             strip = strip.child(
                 control(t, SharedString::from(format!("tab-{id}")), format!("{path}{}", if dirty { ", not saved" } else { "" }))
@@ -451,7 +461,7 @@ impl Shell {
                         cx.notify();
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.space.active = at;
+                        this.front(at, cx);
                         this.diff_of = None;
                         this.picture = None;
                         this.focus_main(window, cx);
@@ -459,7 +469,7 @@ impl Shell {
                     })),
             );
         }
-        let other = self.diff_of.as_ref().map(|path| (path.clone(), "review")).or(self.picture.as_ref().map(|picture| (picture.path.clone(), "picture")));
+        let other = self.studio.sides.as_ref().map(|sides| (sides.title.clone(), "compare")).or(self.diff_of.as_ref().map(|path| (path.clone(), "review"))).or(self.picture.as_ref().map(|picture| (picture.path.clone(), "picture")));
         if let Some((path, what)) = other {
             strip = strip.child(
                 div()
@@ -477,9 +487,6 @@ impl Shell {
                     .child(tag(t, what, t.accent)),
             );
         }
-        let toggle = |id: &'static str, name: &'static str, on: bool, hint: &'static str| {
-            ghost(t, id, name).px(px(8.)).py(px(3.)).text_size(px(12.)).text_color(if on { t.text } else { t.muted }).aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False }).tooltip(tip(t, hint))
-        };
         div()
             .h(px(36.))
             .flex_none()
@@ -490,25 +497,10 @@ impl Shell {
             .border_color(t.line)
             .child(strip)
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .gap(px(4.))
-                    .px(px(8.))
-                    .child(toggle("show-files", "Files", self.prefs.rail_open, "Show or hide the files. Ctrl+B").on_click(cx.listener(|this, _, _, cx| {
-                        this.prefs.rail_open = !this.prefs.rail_open;
-                        this.save_prefs();
-                        cx.notify();
-                    })))
-                    .child(toggle("show-term", "Terminal", self.prefs.term_open, "Show or hide the terminal. Ctrl+J").on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_terminal(window, cx);
-                        cx.notify();
-                    })))
-                    .child(toggle("show-agent", "Agent", self.prefs.agent_open, "Show or hide the agent. Ctrl+Alt+B").on_click(cx.listener(|this, _, _, cx| {
-                        this.prefs.agent_open = !this.prefs.agent_open;
-                        this.save_prefs();
-                        cx.notify();
-                    }))),
+                ghost(t, "split", if self.studio.right.is_some() { "One editor" } else { "Split" }).flex_none().mx(px(8.)).px(px(8.)).py(px(3.)).text_size(px(12.)).tooltip(tip(t, "Two files side by side. Ctrl+\\")).on_click(cx.listener(|this, _, _, cx| {
+                    this.split(cx);
+                    cx.notify();
+                })),
             )
             .into_any_element()
     }
@@ -517,7 +509,7 @@ impl Shell {
         div().flex().flex_wrap().items_center().gap(px(8.)).px(px(14.)).py(px(7.)).bg(alpha(color, 0.12)).border_b_1().border_color(alpha(color, 0.5)).text_size(px(13.)).child(div().flex_1().min_w(px(180.)).child(text))
     }
 
-    fn editor_area(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn editor_area(&self, t: &Theme, shown: Option<Entity<editor::Editor>>, cx: &mut Context<Self>) -> AnyElement {
         let area = div().flex_1().min_h_0().flex().flex_col().bg(t.code);
         if self.diff_of.is_some() {
             return area.child(self.diff_pane(t, cx)).into_any_element();
@@ -525,7 +517,10 @@ impl Shell {
         if let Some(picture) = &self.picture {
             return area.child(self.picture_pane(t, picture)).into_any_element();
         }
-        let Some(editor) = self.editor() else {
+        if self.studio.sides.is_some() {
+            return area.child(self.sides_pane(t, cx)).into_any_element();
+        }
+        let Some(editor) = shown else {
             let key = |keys: &'static str, what: &'static str| {
                 div().flex().gap(px(14.)).child(div().w(px(110.)).flex().justify_end().font_family(MONO).text_color(t.text).child(widgets::shortcut(keys))).child(div().w(px(190.)).child(what))
             };
@@ -535,32 +530,34 @@ impl Shell {
                 .gap(px(8.))
                 .text_size(px(13.))
                 .text_color(t.muted)
-                .child(img(self.logo.clone()).w(px(28.)).h(px(70.)).mb(px(12.)))
+                .child(img(self.logo(t, false)).h(px(80.)).w(px(37.)).mb(px(12.)))
                 .child(key("Ctrl+P", "Open a file by name"))
                 .child(key("Ctrl+L", "Ask the agent"))
                 .child(key("Ctrl+J", "Terminal"))
                 .child(key("Ctrl+K", "All actions"))
+                .child(key("Ctrl+Shift+F", "Search in all files"))
+                .child(key("Ctrl+Shift+G", "Git"))
                 .into_any_element();
         };
         let state = editor.read(cx);
-        let (line, col) = state.place();
+        let id = state.id;
         let picked = state.buffer.selection().len();
+        let path = state.path.clone();
         let crumbs: Vec<String> = state.path.split('/').map(str::to_string).collect();
         let last = crumbs.len();
-        let saved = if state.saving.is_some() {
-            "Saving"
-        } else if state.dirty() {
-            "Not saved"
-        } else {
-            "Saved"
-        };
-        let facts = [Some(format!("Line {line}, column {col}")), (picked > 0).then(|| format!("{picked} selected")), Some(state.lang.name.to_string()), Some(saved.to_string())];
         area.child(
             div().px(px(14.)).h(px(26.)).flex_none().flex().items_center().gap(px(6.)).font_family(MONO).text_size(px(12.)).text_color(t.muted).overflow_hidden().children(
                 crumbs.into_iter().enumerate().map(|(at, part)| {
                     div().flex_none().flex().gap(px(6.)).when(at > 0, |el| el.child("/")).child(div().when(at + 1 == last, |el| el.text_color(t.text)).child(part))
                 }),
-            ),
+            )
+            .child(div().flex_1())
+            .when(picked > 0, |el| {
+                el.child(control(t, SharedString::from(format!("ask-selection-{id}")), "Add the selection to the message").flex_none().text_color(t.accent).child("Add to message").tooltip(tip(t, "Puts the selected code into the message box")).on_click(cx.listener(|this, _, window, cx| {
+                    this.add_selection(window, cx);
+                    cx.notify();
+                })))
+            }),
         )
         .when_some(state.read_only.clone(), |el, why| el.child(self.banner(t, why, t.muted)))
         .when(state.newer.is_some(), |el| {
@@ -576,48 +573,41 @@ impl Shell {
                     }))),
             )
         })
+        .children(self.rewrite_bar(t, id, cx))
         .child(div().flex_1().min_h_0().child(editor.clone()))
-        .child(
-            div()
-                .h(px(26.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(16.))
-                .px(px(14.))
-                .border_t_1()
-                .border_color(t.line)
-                .bg(t.bg_soft)
-                .text_size(px(12.))
-                .text_color(t.muted)
-                .children(facts.into_iter().flatten().map(|fact| div().flex_none().child(fact)))
-                .child(div().flex_1())
-                .when(picked > 0, |el| {
-                    el.child(control(t, "ask-selection", "Add the selection to the message").text_color(t.accent).child("Add to message").tooltip(tip(t, "Puts the selected code into the message box. Ctrl+Shift+L")).on_click(cx.listener(|this, _, window, cx| {
-                        this.add_selection(window, cx);
-                        cx.notify();
-                    })))
-                }),
-        )
+        .children(self.change_bar(t, &path, cx))
         .into_any_element()
     }
 
     // ---------- agent bar ----------
 
+    /// The logo that stands out on this ground.
+    pub(crate) fn logo(&self, t: &Theme, small: bool) -> Arc<Image> {
+        let light = t.bg.r + t.bg.g + t.bg.b > 1.5;
+        self.logos[usize::from(light) + 2 * usize::from(small)].clone()
+    }
+
     /// One tab per agent: the one on screen, those still working, then the latest ones.
     fn agent_tabs(&self) -> Vec<(String, String)> {
-        let mut rows: Vec<&(String, String)> = self.sessions.iter().flatten().filter(|(id, _)| !self.hidden.contains(id)).collect();
+        let mut rows: Vec<&(String, String)> = self.sessions.iter().flatten().filter(|(id, _)| !self.gone(id)).collect();
         rows.sort_by_key(|(id, _)| (!self.running.contains(id), self.session.as_ref() != Some(id)));
-        let mut rows: Vec<(String, String)> = rows.into_iter().take(4).cloned().collect();
+        let mut rows: Vec<(String, String)> = rows.into_iter().take(TABS).cloned().collect();
         if let Some(id) = self.session.clone().filter(|id| !rows.iter().any(|(row, _)| row == id)) {
             let title = self.sessions.iter().flatten().find(|(row, _)| *row == id).map(|(_, title)| title.clone()).unwrap_or_else(|| "This agent".into());
             rows.insert(0, (id, title));
-            rows.truncate(4);
+            rows.truncate(TABS);
         }
         rows
     }
 
-    fn agent_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The project's own test command, if it has one.
+    fn test_task(&self) -> Option<String> {
+        let tasks = &self.studio.tasks;
+        let named = |wanted: fn(&str) -> bool| tasks.iter().find(|(name, _)| wanted(name)).map(|(_, command)| command.clone());
+        named(|name| name.split_whitespace().last() == Some("test")).or_else(|| named(|name| name.contains("test")))
+    }
+
+    pub(crate) fn agent_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut tabs = div().flex_1().min_w_0().flex().gap(px(2.));
         for (id, title) in self.agent_tabs() {
             let active = self.session.as_ref() == Some(&id);
@@ -640,9 +630,30 @@ impl Shell {
                     .text_color(if active { t.text } else { t.muted })
                     .hover(move |style| style.bg(hover))
                     .when(working, |el| el.child(div().size(px(6.)).flex_none().rounded_full().bg(t.accent)))
-                    .child(div().truncate().child(title.clone()))
+                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                    .child({
+                        let gone = id.clone();
+                        let (hover, bright) = (t.panel_2, t.text);
+                        control(t, SharedString::from(format!("agent-x-{id}")), format!("Delete agent {title}"))
+                            .flex_none()
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .text_color(t.muted)
+                            .hover(move |style| style.bg(hover).text_color(bright))
+                            .tooltip(tip(t, "Delete this agent and its chat. You can undo it for a moment"))
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.delete_chats(vec![gone.clone()]);
+                                cx.notify();
+                            }))
+                    })
                     .tooltip(tip(t, &title))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.chats.open = false;
                         this.open_session(id.clone());
                         cx.notify();
                     })),
@@ -676,14 +687,20 @@ impl Shell {
         let include = self.prefs.include_open_file;
         let waiting = self.open_changes().len();
         div()
-            .w(px(self.prefs.agent_w))
-            .flex_none()
+            .size_full()
             .flex()
             .flex_col()
             .bg(t.bg)
             .child(
                 div().h(px(36.)).flex_none().flex().items_center().pr(px(8.)).bg(t.bg_soft).border_b_1().border_color(t.line).child(tabs).child(
-                    ghost(t, "new-agent", "New agent").px(px(8.)).py(px(3.)).text_size(px(12.)).tooltip(tip(t, "Start another agent. The others keep working. Ctrl+Shift+N")).on_click(cx.listener(|this, _, window, cx| {
+                    ghost(t, "past-agents", "Past").mr(px(4.)).px(px(8.)).py(px(3.)).text_size(px(12.)).when(self.chats.open, |el| el.border_color(t.accent)).tooltip(tip(t, "Every past agent: open, pin or delete it")).on_click(cx.listener(|this, _, _, cx| {
+                        this.chats.open = !this.chats.open;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    ghost(t, "new-agent", "New").px(px(8.)).py(px(3.)).text_size(px(12.)).tooltip(tip(t, "Start another agent. The others keep working. Ctrl+Shift+N")).on_click(cx.listener(|this, _, window, cx| {
+                        this.chats.open = false;
                         this.new_session(window, cx);
                         cx.notify();
                     })),
@@ -700,6 +717,12 @@ impl Shell {
                     .border_b_1()
                     .border_color(t.line)
                     .child(modes)
+                    .child(
+                    ghost(t, "new-copy", "In a copy").px(px(8.)).py(px(3.)).text_size(px(12.)).tooltip(tip(t, "Start an agent in its own copy of this project. Several can work at once, and you decide what comes in")).on_click(cx.listener(|this, _, _, cx| {
+                        this.new_copy();
+                        cx.notify();
+                    })),
+                    )
                     .child(div().flex_1())
                     .when_some(self.context, |el, (used, limit)| {
                         let part = (used / limit.max(1.)).clamp(0., 1.) as f32;
@@ -718,8 +741,9 @@ impl Shell {
                         )
                     }),
             )
-            .child(self.transcript(t, true, cx))
+            .child(if self.chats.open { self.past_agents(t, cx) } else { self.transcript(t, true, cx) })
             .children(self.approval_bar(t, cx))
+            .children(self.copy_bar(t, cx))
             .when(waiting > 0 && self.session.is_some(), |el| {
                 el.child(
                     div()
@@ -738,6 +762,10 @@ impl Shell {
                                 .text_size(px(12.))
                                 .text_color(t.muted)
                                 .child(div().flex_1().child(format!("{waiting} {} changed", if waiting == 1 { "file" } else { "files" })))
+                                .when_some(self.test_task(), |el, task| {
+                                    el.child(control(t, "run-tests", "Run the tests").mr(px(14.)).text_color(t.accent).tooltip(tip(t, format!("Runs in a new terminal: {task}"))).child("Run tests").on_click(cx.listener(move |this, _, window, cx| this.perform(&menubar::What::Task(task.clone()), window, cx))))
+                                })
+                                .child(control(t, "to-commit", "Go on to commit").mr(px(14.)).text_color(t.accent).tooltip(tip(t, "Opens Git, where you commit and push")).child("Commit").on_click(cx.listener(|this, _, window, cx| this.show_view(View::Git, window, cx))))
                                 .child(control(t, "keep-all", "Keep all changes").text_color(t.accent).child("Keep all").on_click(cx.listener(|this, _, _, cx| {
                                     for path in this.open_changes().into_iter().map(|row| row.path.clone()).collect::<Vec<_>>() {
                                         this.keep_change(&path);
@@ -770,17 +798,16 @@ impl Shell {
 
     // ---------- terminal ----------
 
-    fn terminal_pane(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn terminal_pane(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let focus = self.space.term_focus.clone();
         let focused = focus.is_focused(window);
-        let ended = self.space.terminal.as_ref().is_some_and(UserTerminal::ended);
-        let error = self.space.terminal.as_ref().and_then(|term| term.error.clone());
-        let rows = self.space.terminal.as_ref().map(|term| term.rows(t, focused)).unwrap_or_default();
+        let ended = self.space.terminal().is_some_and(UserTerminal::ended);
+        let error = self.space.terminal().and_then(|term| term.error.clone());
+        let rows = self.space.terminal().map(|term| term.rows(t, focused)).unwrap_or_default();
         let this = cx.entity();
         let small = |id: &'static str, text: &'static str| ghost(t, id, text).px(px(8.)).py(px(2.)).text_size(px(12.));
         div()
-            .h(px(self.prefs.term_h))
-            .flex_none()
+            .size_full()
             .flex()
             .flex_col()
             .bg(t.code)
@@ -791,20 +818,37 @@ impl Shell {
                     .gap(px(10.))
                     .px(px(14.))
                     .py(px(5.))
-                    .child(self.bottom_tabs(t, cx))
-                    .child(div().flex_1().text_size(px(12.)).text_color(t.muted).truncate().child(format!("Yours. The agent never types here. {}+J leaves it.", widgets::MOD)))
+                    .child(div().id("terms").role(gpui::Role::TabList).flex_1().min_w_0().flex().gap(px(2.)).overflow_x_scroll().children((0..self.space.terminals.len()).map(|at| {
+                        let on = at == self.space.term;
+                        control(t, ("term", at), format!("Terminal {}", at + 1)).role(gpui::Role::Tab).aria_selected(on).flex_none().px(px(8.)).py(px(2.)).rounded(px(3.)).text_size(px(12.)).text_color(if on { t.text } else { t.muted }).when(on, |el| el.bg(t.panel_2)).tooltip(tip(t, "Yours. The agent never types here")).child(format!("{}", at + 1)).on_click(cx.listener(move |this, _, window, cx| {
+                            this.space.term = at;
+                            window.focus(&this.space.term_focus.clone(), cx);
+                            cx.notify();
+                        }))
+                    })))
+                    .when_some(self.studio.last_task.clone(), |el, task| {
+                        el.child(small("term-again", "Run again").tooltip(tip(t, format!("Runs once more in a new terminal: {task}"))).on_click(cx.listener(move |this, _, window, cx| this.perform(&menubar::What::Task(task.clone()), window, cx))))
+                    })
+                    .child(small("term-ask", "Ask the agent").tooltip(tip(t, "Puts the last lines on screen into the message box, for you to read and send")).on_click(cx.listener(|this, _, window, cx| {
+                        let text = this.space.terminal().map(UserTerminal::text).unwrap_or_default();
+                        let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+                        if lines.is_empty() {
+                            this.toast("The terminal is empty.", Tone::Info);
+                        } else {
+                            let words = format!("This is what my terminal says. What does it mean, and what should I do?\n```\n{}\n```", lines[lines.len().saturating_sub(40)..].join("\n"));
+                            this.tell_agent(&words, window, cx);
+                        }
+                        cx.notify();
+                    })))
                     .child(small("term-copy", "Copy output").on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(term) = &this.space.terminal {
+                        if let Some(term) = this.space.terminal() {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(term.text()));
                             this.toast("Copied", Tone::Ok);
                         }
                         cx.notify();
                     })))
-                    .child(small("term-restart", "New terminal").on_click(cx.listener(|this, _, window, cx| {
-                        this.space.terminal = Some(UserTerminal::start(&this.project_root));
-                        window.focus(&this.space.term_focus.clone(), cx);
-                        cx.notify();
-                    }))),
+                    .child(small("term-restart", "New terminal").on_click(cx.listener(|this, _, window, cx| this.perform(&menubar::What::NewTerminal, window, cx))))
+                    .child(small("term-close", "Close").on_click(cx.listener(|this, _, window, cx| this.perform(&menubar::What::CloseTerminal, window, cx)))),
             )
             .when_some(error, |el, err| el.child(self.banner(t, format!("The terminal did not start: {err}"), t.danger)))
             .when(ended, |el| el.child(self.banner(t, "This terminal has ended. Press New terminal to start another.".into(), t.muted)))
@@ -834,7 +878,7 @@ impl Shell {
                                 let wide = window.text_system().ch_advance(font, px(13.)).unwrap_or(px(7.2));
                                 let (rows, cols) = ((bounds.size.height / px(17.)) as u16, (bounds.size.width / wide) as u16);
                                 this.update(cx, |this, _| {
-                                    if let Some(term) = &mut this.space.terminal {
+                                    if let Some(term) = this.space.terminals.get_mut(this.space.term) {
                                         term.resize(rows, cols);
                                     }
                                 });
@@ -848,7 +892,7 @@ impl Shell {
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| window.focus(&this.space.term_focus.clone(), cx)))
                     .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                         let rows = (f32::from(event.delta.pixel_delta(px(17.)).y) / 17.).round() as i32;
-                        if let Some(term) = &this.space.terminal {
+                        if let Some(term) = this.space.terminal() {
                             term.scroll(rows);
                         }
                         cx.notify();
@@ -856,7 +900,7 @@ impl Shell {
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                         let key = &event.keystroke;
                         let paste = key.key == "v" && (key.modifiers.control || key.modifiers.platform) && !key.modifiers.alt;
-                        let Some(term) = &this.space.terminal else { return };
+                        let Some(term) = this.space.terminal() else { return };
                         if paste {
                             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                                 term.paste(&text);
@@ -873,7 +917,7 @@ impl Shell {
     // ---------- layout ----------
 
     /// The line between two panes. Dragging it changes the size, a double click puts the usual size back.
-    fn divider(&self, t: &Theme, pane: Pane, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn divider(&self, t: &Theme, pane: Pane, cx: &mut Context<Self>) -> AnyElement {
         let upright = pane != Pane::Terminal;
         let hover = t.accent;
         let active = self.space.resizing.is_some_and(|(held, _, _)| held == pane);
@@ -918,37 +962,6 @@ impl Shell {
                         cx.notify();
                     })),
             )
-            .into_any_element()
-    }
-
-    pub(crate) fn dev_view(&mut self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.prefs.term_open && self.activity.shown {
-            self.refresh_activity();
-        }
-        if self.prefs.term_open && !self.activity.shown && self.space.terminal.is_none() {
-            self.space.terminal = Some(UserTerminal::start(&self.project_root));
-        }
-        // In a narrow window the file list gives way first, so the editor keeps a usable width.
-        let room = f32::from(window.viewport_size().width) - if self.prefs.agent_open { self.prefs.agent_w } else { 0. };
-        let rail = self.prefs.rail_open && room - self.prefs.rail_w > 360.;
-        div()
-            .size_full()
-            .flex()
-            .when(rail, |el| el.child(self.rail(t, cx)).child(self.divider(t, Pane::Rail, cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.tab_strip(t, cx))
-                    .child(self.editor_area(t, cx))
-                    .when(self.prefs.term_open, |el| {
-                        let pane = if self.activity.shown { self.activity_pane(t, cx) } else { self.terminal_pane(t, window, cx) };
-                        el.child(self.divider(t, Pane::Terminal, cx)).child(pane)
-                    }),
-            )
-            .when(self.prefs.agent_open, |el| el.child(self.divider(t, Pane::Agent, cx)).child(self.agent_bar(t, cx)))
             .into_any_element()
     }
 

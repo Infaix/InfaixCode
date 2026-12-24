@@ -661,13 +661,16 @@ async function afterProviderChange() {
 async function saveProviderKey(entry, input, saveBtn, status) {
   const apiKey = input.value.trim();
   if (!apiKey) return;
+  // A kind without a fixed address: the person says where the key goes.
+  const named = !entry.docsUrl && entry.baseUrl ? entry.baseUrl : "";
+  if (named && !window.confirm(`Send this key to ${named}?`)) return;
   input.value = "";
   saveBtn.dataset.busy = "1";
   saveBtn.disabled = true;
   try {
     const result = await req(`/v1/providers/${encodeURIComponent(entry.kind)}/key`, {
       method: "PUT",
-      body: JSON.stringify({ apiKey }),
+      body: JSON.stringify({ apiKey, ...(named ? { baseUrl: named } : {}) }),
     });
     if (result.syncError) toast(result.syncError, true);
     else if (result.test?.ok === false) toast(result.test.detail || "key test failed", true);

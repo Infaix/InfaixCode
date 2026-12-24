@@ -26,6 +26,23 @@ fn highlight(t: &Theme, marks: Marks) -> HighlightStyle {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::names_a_file;
+
+    #[test]
+    fn only_file_tools_offer_to_open_a_file() {
+        assert!(names_a_file("read", "src/a.py") && names_a_file("edit", "a.rs") && names_a_file("Write", "a.md"));
+        assert!(!names_a_file("bash", "python a.py") && !names_a_file("read", "src") && !names_a_file("read", ""));
+    }
+}
+
+/// Tools that work on one file, and are shown with its path.
+fn names_a_file(tool: &str, target: &str) -> bool {
+    let tool = tool.to_lowercase();
+    !target.is_empty() && ["read", "write", "edit", "patch"].iter().any(|word| tool.contains(word)) && std::path::Path::new(target).extension().is_some()
+}
+
 fn copy_button(t: &Theme, id: String, name: &'static str, text: String, cx: &mut Context<Shell>) -> AnyElement {
     let hover = t.text;
     control(t, SharedString::from(id), name)
@@ -98,7 +115,7 @@ impl Shell {
                                 .border_b_1()
                                 .border_color(t.line)
                                 .child(div().font_family(MONO).text_size(px(11.)).text_color(t.muted).child(if lang.is_empty() { "text".to_string() } else { lang.clone() }))
-                                .child(copy_button(t, format!("copy-{id}-{i}"), "Copy this code", text.clone(), cx)),
+                                .child(div().flex().items_center().children(self.code_buttons(t, &format!("{id}-{i}"), text, cx)).child(copy_button(t, format!("copy-{id}-{i}"), "Copy this code", text.clone(), cx))),
                         )
                         .child(
                             div()
@@ -137,6 +154,49 @@ impl Shell {
             };
         }
         col.into_any_element()
+    }
+
+    /// What else you can do with a piece of code from a reply, besides copying it.
+    fn code_buttons(&self, t: &Theme, id: &str, text: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let small = |name: String, words: &'static str| {
+            let bright = t.text;
+            control(t, SharedString::from(name), words).px(px(6.)).min_h(px(28.)).flex().items_center().rounded(px(3.)).border_1().border_color(alpha(t.line, 0.)).text_size(px(12.)).text_color(t.muted).hover(move |style| style.text_color(bright)).child(words)
+        };
+        let mut out = Vec::new();
+        if self.editor().is_some() {
+            let code = text.to_string();
+            out.push(
+                small(format!("insert-{id}"), "Insert").tooltip(tip(t, "Puts it at the cursor in the open file, or over what you selected. You can undo it")).on_click(cx.listener(move |this, _, window, cx| {
+                    this.insert_code(&code, window, cx);
+                    cx.notify();
+                })).into_any_element(),
+            );
+        }
+        // One line only: several could start running before you have read them.
+        let line = text.trim();
+        if self.space.terminal().is_some() && !line.is_empty() && !line.contains(['\n', '\r']) {
+            let line = line.to_string();
+            out.push(
+                small(format!("term-{id}"), "To terminal").tooltip(tip(t, "Types it into your terminal. It runs when you press Enter there")).on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(term) = this.space.terminal() {
+                        term.paste(&line);
+                    }
+                    this.show_view(View::Terminal, window, cx);
+                })).into_any_element(),
+            );
+        }
+        out
+    }
+
+    fn insert_code(&mut self, code: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor().cloned() else { return };
+        self.set_tab(Tab::Dev);
+        (self.diff_of, self.studio.sides, self.picture) = (None, None, None);
+        editor.update(cx, |editor, cx| {
+            let range = editor.buffer.selection();
+            editor.propose(range, code, cx);
+        });
+        window.focus(&editor.focus_handle(cx), cx);
     }
 
     fn tool_row(&self, t: &Theme, line: &Line, cx: &mut Context<Self>) -> AnyElement {
@@ -183,7 +243,7 @@ impl Shell {
                         .border_1()
                         .border_color(t.line)
                         .bg(t.code)
-                        .child(div().flex().justify_end().px(px(6.)).pt(px(3.)).child(copy_button(t, format!("copy-tool-{id}"), "Copy this output", line.text.clone(), cx)))
+                        .child(div().flex().justify_end().px(px(6.)).pt(px(3.)).children(self.tool_buttons(t, line, cx)).child(copy_button(t, format!("copy-tool-{id}"), "Copy this output", line.text.clone(), cx)))
                         .child(
                             div()
                                 .id(SharedString::from(format!("tool-out-{id}")))
@@ -201,13 +261,18 @@ impl Shell {
             .into_any_element()
     }
 
+    /// For a page that has nothing to show because the engine is not running.
+    pub(crate) fn engine_state(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        (!matches!(self.engine, Engine::Ready)).then(|| div().size_full().flex().child(self.empty_state(t, true, cx)).into_any_element())
+    }
+
     fn empty_state(&self, t: &Theme, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let center = div().flex_1().flex().flex_col().items_center().justify_center().gap(px(12.)).px(px(20.));
         match &self.engine {
             Engine::Starting => center.text_color(t.muted).child("Starting the local engine.").into_any_element(),
             Engine::Failed(err) => center
                 .child(div().text_color(t.danger).child("The engine did not start."))
-                .child(div().max_w(px(560.)).text_size(px(12.)).text_color(t.muted).child(err.clone()))
+                .child(div().w_full().max_w(px(560.)).text_center().text_size(px(12.)).text_color(t.muted).child(err.clone()))
                 .child(primary(t, if compact { "restart-c" } else { "restart" }, "Start the engine again", true).on_click(cx.listener(|this, _, _, cx| {
                     this.restart_engine();
                     cx.notify();
@@ -216,7 +281,7 @@ impl Shell {
             Engine::Ready if compact => center
                 .text_color(t.muted)
                 .text_size(px(13.))
-                .child(if self.tab == Tab::Cowork { "The Lead's work shows here once a loop starts." } else { "Ask about this folder. Replies and tool calls show here." })
+                .child(div().w_full().text_center().child(if self.tab == Tab::Cowork { "The Lead's work shows here once a loop starts." } else { "Ask about this folder. Replies and tool calls show here." }))
                 .into_any_element(),
             Engine::Ready => {
                 let folder = std::path::Path::new(&self.project_root).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.project_root.clone());
@@ -262,15 +327,30 @@ impl Shell {
         }
     }
 
-    pub(crate) fn transcript(&self, t: &Theme, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        if self.refreshing && self.lines.is_empty() {
-            return div().flex_1().min_h_0().flex().justify_center().px(px(28.)).py(px(24.)).child(div().w_full().max_w(px(COLUMN)).child(widgets::skeleton(t, 6))).into_any_element();
+    /// The lines of one conversation, one below the other.
+    fn tool_buttons(&self, t: &Theme, line: &Line, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let small = |name: String, words: &'static str| ghost(t, SharedString::from(name), words).px(px(6.)).py(px(2.)).mr(px(4.)).text_size(px(12.));
+        let (tool, target) = line.title.split_once("  ").unwrap_or((&line.title, ""));
+        let mut out = Vec::new();
+        if names_a_file(tool, target) && !line.text.starts_with("ENOENT") {
+            let path = target.to_string();
+            out.push(small(format!("tool-open-{}", line.id), "Open file").on_click(cx.listener(move |this, _, window, cx| {
+                this.set_tab(Tab::Dev);
+                this.open_file(path.clone(), cx);
+                this.focus_main(window, cx);
+                cx.notify();
+            })).into_any_element());
         }
-        if self.lines.is_empty() {
-            return div().flex_1().min_h_0().flex().child(self.empty_state(t, compact, cx)).into_any_element();
+        if line.ok == Some(false) {
+            let words = format!("This went wrong: {tool} {target}\n{}\nFind out why, and fix it.", activity::last_part(&line.text));
+            out.push(small(format!("tool-fix-{}", line.id), "Ask to fix it").tooltip(tip(t, "Puts what went wrong into the message box")).on_click(cx.listener(move |this, _, window, cx| this.tell_agent(&words, window, cx))).into_any_element());
         }
+        out
+    }
+
+    pub(crate) fn conversation(&self, t: &Theme, lines: &[Line], compact: bool, cx: &mut Context<Self>) -> gpui::Div {
         let mut col = div().w_full().flex().flex_col().gap(px(if compact { 10. } else { 14. })).when(!compact, |el| el.max_w(px(COLUMN)));
-        for line in &self.lines {
+        for line in lines {
             let id = line.id;
             // A command expands to pages of instructions. The start is enough to recognise it.
             let (long, open) = (line.text.len() > 1500, self.open_tools.contains(&id));
@@ -335,6 +415,28 @@ impl Shell {
                     .into_any_element(),
             });
         }
+        col
+    }
+
+    pub(crate) fn transcript(&self, t: &Theme, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        let failed = matches!(self.engine, Engine::Failed(_));
+        if self.refreshing && self.lines.is_empty() && !failed {
+            return div().flex_1().min_h_0().flex().justify_center().px(px(28.)).py(px(24.)).child(div().w_full().max_w(px(COLUMN)).child(widgets::skeleton(t, 6))).into_any_element();
+        }
+        if self.lines.is_empty() {
+            return div().flex_1().min_h_0().flex().child(self.empty_state(t, compact, cx)).into_any_element();
+        }
+        let mut col = self.conversation(t, &self.lines, compact, cx);
+        if failed {
+            col = col.child(div().flex().child(self.empty_state(t, compact, cx)));
+        }
+        // Asking again costs a turn, so it is a button and never happens by itself.
+        if !self.busy() && !self.refreshing && self.lines.last().is_some_and(|line| line.who == Who::Agent || line.ok == Some(false)) && self.lines.iter().any(|line| line.who == Who::You) {
+            col = col.child(div().flex().child(ghost(t, if compact { "again-c" } else { "again" }, "Ask again").px(px(8.)).py(px(2.)).text_size(px(12.)).tooltip(tip(t, "Sends your last message once more, to the model chosen below")).on_click(cx.listener(|this, _, _, cx| {
+                this.ask_again(cx);
+                cx.notify();
+            }))));
+        }
         if self.refreshing {
             col = col.child(div().text_size(px(12.)).text_color(t.muted).child("Refreshing."));
         } else if self.busy() && !self.live {
@@ -375,7 +477,7 @@ impl Shell {
     }
 
     pub(crate) fn approval_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ask = self.approval.as_ref()?;
+        let Some(ask) = self.approval.as_ref() else { return self.question_bar(t, cx) };
         Some(
             div()
                 .id("approval")
@@ -428,6 +530,42 @@ impl Shell {
                             cx.notify();
                         }))),
                 )
+                .into_any_element(),
+        )
+    }
+
+    /// A question from the agent. Picking an answer sends it as your next message; typing your own works too.
+    fn question_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (question, options) = self.question.as_ref()?;
+        let ready = !self.busy();
+        Some(
+            div()
+                .id("question")
+                .role(gpui::Role::Dialog)
+                .aria_label(format!("The agent asks: {question}"))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .mx(px(16.))
+                .mb(px(8.))
+                .p(px(12.))
+                .rounded(px(4.))
+                .bg(t.panel_2)
+                .border_1()
+                .border_color(t.line)
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(question.clone()))
+                .child(div().flex().flex_col().items_start().gap(px(5.)).children(options.iter().enumerate().map(|(at, option)| {
+                    let answer = option.clone();
+                    ghost(t, ("answer", at), option.clone()).max_w_full().when(!ready, |el| el.text_color(t.muted).cursor_not_allowed()).on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.busy() {
+                            this.send_text(answer.clone(), cx);
+                            this.question = None;
+                        }
+                        cx.notify();
+                    }))
+                })))
+                .child(div().text_size(px(12.)).text_color(t.muted).child(if ready { "Pick one, or write your own answer below. This does not allow any tool to run." } else { "You can answer as soon as the agent has finished writing." }))
                 .into_any_element(),
         )
     }
@@ -496,28 +634,52 @@ impl Shell {
                     .when(self.tab == Tab::Cowork, |el| {
                         el.child(div().px(px(12.)).pt(px(8.)).text_size(px(12.)).text_color(t.muted).child("Goal for the loop, or one message to the Lead"))
                     })
-                    .child(div().p(px(4.)).child(self.composer.clone()))
+                    .children(self.mention_list(t, cx))
+                    .child(
+                        div()
+                            .p(px(4.))
+                            // While the list is open the arrows walk through it and Escape closes it.
+                            .capture_action(cx.listener(|this, _: &input::Down, _, cx| this.walk_mentions(1, cx)))
+                            .capture_action(cx.listener(|this, _: &input::Up, _, cx| this.walk_mentions(-1, cx)))
+                            .capture_action(cx.listener(|this, _: &Dismiss, _, cx| {
+                                if !this.mentions(cx).is_empty() {
+                                    this.studio.no_mentions = true;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(self.composer.clone()),
+                    )
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
+                            // In the narrow panel the model's name gives way, so Send stays on the line.
+                            .when(!compact, |el| el.flex_wrap())
                             .items_center()
                             .gap(px(6.))
                             .px(px(8.))
                             .pb(px(8.))
+                            // Before the button, so its lower edge sits on top of it.
+                            .when(self.model_drop, |el| el.child(div().w(px(0.)).mr(px(-6.)).self_start().flex().items_start().child(self.model_dropdown(t, cx))))
                             .child(
-                                ghost(t, "pick-model", model.clone())
+                                ghost(t, "pick-model", format!("{model}  ▾"))
                                     .aria_label(format!("Model: {model}. Choose another"))
-                                    .max_w(px(if compact { 150. } else { 260. }))
+                                    .aria_expanded(self.model_drop)
+                                    .max_w(px(if compact { 200. } else { 260. }))
+                                    .min_w(px(56.))
+                                    .flex_shrink(1.)
+                                    .when(compact, |el| el.px(px(8.)).text_size(px(12.)))
                                     .truncate()
-                                    .tooltip(tip(t, "Choose the model that answers. Ctrl+Shift+M"))
+                                    .tooltip(tip(t, "Choose the model that answers"))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_models(window, cx);
+                                        if this.drop_closed.take().is_none_or(|at| at.elapsed() > Duration::from_millis(400)) {
+                                            this.toggle_model_drop(window, cx);
+                                        }
                                         cx.notify();
                                     })),
                             )
                             .child(
-                                ghost(t, "skills", "Skills").tooltip(tip(t, "Pin up to four Infaix skills to your messages. Ctrl+/")).on_click(cx.listener(|this, _, window, cx| {
+                                ghost(t, "skills", "Skills").flex_none().when(compact, |el| el.px(px(8.)).text_size(px(12.))).tooltip(tip(t, "Pin up to four Infaix skills to your messages. Ctrl+/")).on_click(cx.listener(|this, _, window, cx| {
                                     this.open_skills(window, cx);
                                     cx.notify();
                                 })),
@@ -525,6 +687,8 @@ impl Shell {
                             .when(voice::HERE, |el| {
                                 el.child(
                                     ghost(t, "mic", if listening { "Stop voice" } else { "Voice" })
+                                        .flex_none()
+                                        .when(compact, |el| el.px(px(8.)).text_size(px(12.)))
                                         .when(listening, |el| el.border_color(t.danger).text_color(t.danger))
                                         .tooltip(tip(t, "Dictate offline with Windows speech recognition. Ctrl+Space"))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -537,6 +701,7 @@ impl Shell {
                             .when(self.tab == Tab::Chat, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child("Shift+Enter for a new line")))
                             .child(if busy {
                                 primary(t, "stop", if self.stopping { "Stopping" } else { "Stop" }, !self.stopping)
+                                    .flex_none()
                                     .tooltip(tip(t, "Stop this turn. Ctrl+."))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_turn();
@@ -546,7 +711,7 @@ impl Shell {
                                 // Start loop is the one filled button on that screen.
                                 ghost(t, "send-lead", "Send to the Lead").on_click(cx.listener(|this, _, window, cx| this.submit_message(window, cx)))
                             } else {
-                                primary(t, "send", "Send", ready).on_click(cx.listener(|this, _, window, cx| this.submit_message(window, cx)))
+                                primary(t, "send", "Send", ready).flex_none().on_click(cx.listener(|this, _, window, cx| this.submit_message(window, cx)))
                             }),
                     ),
             )

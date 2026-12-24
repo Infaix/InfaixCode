@@ -8,6 +8,7 @@ import { dataPath, keepWhole, readJsonOrSetAside, writeJson } from "#platform";
 import { redactSecrets } from "#security";
 import { runCheck } from "./missions.ts";
 import type { TurnOutcome } from "./missions.ts";
+import { MATES, TEMPLATES } from "./templates.ts";
 
 export interface Teammate {
   id: string;
@@ -81,6 +82,19 @@ export interface FlowRun {
   steps: StepRun[];
 }
 
+/** A message you sent one teammate, and what came back. Shown in the team's room. */
+export interface Talk {
+  id: string;
+  name: string;
+  teammateId: string;
+  projectRoot: string;
+  sessionId: string;
+  text: string;
+  reply: string;
+  status: "running" | "done" | "failed";
+  startedAt: string;
+}
+
 export interface TeamDeps {
   startTurn: (sessionId: string, input: { text: string; skills: string[]; model?: string; mode: string }, onSettled: (o: TurnOutcome) => void) => Promise<void>;
   openSession: (projectRoot: string, title: string) => string;
@@ -99,6 +113,7 @@ interface Saved {
   teammates: Teammate[];
   flows: Flow[];
   runs: FlowRun[];
+  talks: Talk[];
 }
 
 /** A step may repeat (a line back to an earlier one), but not for ever: every pass costs money. */
@@ -132,12 +147,15 @@ export class Team {
     this.file = deps.file ?? dataPath("team.json");
     const saved = readJsonOrSetAside<Partial<Saved>>(this.file);
     const steps = (of: Partial<Flow> | undefined) => Array.isArray(of?.steps) && Array.isArray(of.lines) && of.steps.every((step) => step && typeof step.id === "string") && of.lines.every((line) => line && typeof line === "object");
-    const [teammates, flows, runs] = keepWhole<Partial<Teammate & Flow & FlowRun>>(this.file, saved, [saved?.teammates, saved?.flows, saved?.runs], (entry) => {
+    const [teammates, flows, runs, talks] = keepWhole<Partial<Teammate & Flow & FlowRun & Talk>>(this.file, saved, [saved?.teammates, saved?.flows, saved?.runs, saved?.talks ?? []], (entry) => {
       if (typeof entry.id !== "string" || typeof entry.name !== "string") return false;
+      if (entry.reply !== undefined) return typeof entry.reply === "string" && typeof entry.text === "string" && typeof entry.sessionId === "string";
       if (entry.flowId !== undefined) return steps(entry.flow) && Array.isArray(entry.steps) && entry.steps.every((step) => step && Array.isArray((step as unknown as StepRun).inputs) && entry.flow!.steps.some((def) => def.id === (step as unknown as StepRun).stepId)) && Boolean(entry.sessions);
       return entry.job !== undefined ? typeof entry.job === "string" : steps(entry);
     });
-    this.data = { teammates: teammates as Teammate[], flows: flows as Flow[], runs: runs as FlowRun[] };
+    this.data = { teammates: teammates as Teammate[], flows: flows as Flow[], runs: runs as FlowRun[], talks: talks as Talk[] };
+    // Nobody is left to finish an answer from before the engine stopped.
+    for (const talk of this.data.talks) if (talk.status === "running") Object.assign(talk, { status: "failed", reply: "The engine stopped before the answer was finished." });
   }
 
   /** Carries on with interrupted runs and starts the schedule clock. */
@@ -205,8 +223,18 @@ export class Team {
     const mate = this.teammate(id);
     const message = text(input.text, 20_000);
     if (!message) throw bad("'text' is required");
-    const sessionId = this.deps.openSession(this.deps.requireRoot(String(input.projectRoot ?? "")), `${mate.name}: ${message.slice(0, 50)}`);
-    await this.deps.startTurn(sessionId, { ...this.how(mate), text: `${intro(mate)}\n\n${message}\n\n${MEMORY_HINT}` }, (outcome) => this.remember(mate.id, outcome.text ?? ""));
+    const root = this.deps.requireRoot(String(input.projectRoot ?? ""));
+    const sessionId = this.deps.openSession(root, `${mate.name}: ${message.slice(0, 50)}`);
+    const talk: Talk = { id: ulid(), name: mate.name, teammateId: mate.id, projectRoot: root, sessionId, text: message, reply: "", status: "running", startedAt: this.now().toISOString() };
+    await this.deps.startTurn(sessionId, { ...this.how(mate), text: `${intro(mate)}\n\n${message}\n\n${MEMORY_HINT}` }, (outcome) => {
+      const reply = outcome.ok ? (outcome.text ?? "") : redactSecrets(outcome.error ?? (outcome.aborted ? "The turn was stopped." : "The model did not answer."));
+      Object.assign(talk, { status: outcome.ok ? "done" : "failed", reply: reply.trim().slice(-MAX_OUTPUT) });
+      if (outcome.ok) this.remember(mate.id, outcome.text ?? "");
+      this.save();
+    });
+    this.data.talks.push(talk);
+    this.data.talks.splice(0, Math.max(0, this.data.talks.length - KEEP_RUNS));
+    this.save();
     return { sessionId };
   }
 
@@ -269,6 +297,52 @@ export class Team {
     else this.data.flows.push(flow);
     this.save();
     return flow;
+  }
+
+  /** A ready-made flow with the teammates it needs. `testCommand` fills its check. */
+  fromTemplate(key: unknown, projectRoot: unknown, testCommand = ""): Flow {
+    const template = TEMPLATES.find((other) => other.key === key);
+    if (!template) throw missing("template");
+    const root = this.deps.requireRoot(String(projectRoot ?? ""));
+    const needed = [...new Set(template.steps.flatMap((step) => step.mate ?? []))];
+    const known = (who: string) => this.data.teammates.find((mate) => mate.name.toLowerCase() === MATES[who].name.toLowerCase());
+    // Checked first, so nothing is left half made.
+    if (this.data.teammates.length + needed.filter((who) => !known(who)).length > 30) throw bad("30 teammates is the most");
+    if (this.data.flows.length >= 100) throw bad("100 flows is the most");
+    const ids = new Map(needed.map((who) => [who, (known(who) ?? this.saveTeammate(undefined, { ...MATES[who] })).id]));
+    const steps = template.steps.map(({ mate, ...step }) => ({ ...step, teammateId: mate && ids.get(mate), command: step.kind === "check" ? step.command || testCommand : undefined }));
+    return this.saveFlow(undefined, { projectRoot: root, name: template.name, steps, lines: template.lines });
+  }
+
+  /** The same flow again, without its schedule: two copies on one clock would do everything twice. */
+  copyFlow(id: string): Flow {
+    const flow = this.flow(id);
+    return this.saveFlow(undefined, { projectRoot: flow.projectRoot, name: `${flow.name} (copy)`.slice(0, 80), steps: flow.steps, lines: flow.lines });
+  }
+
+  removeRun(id: string): void {
+    const run = this.runOf(id);
+    if (ACTIVE.has(run.status)) throw new ApiError(ErrorCodes.CONFLICT, "stop the run first", 409);
+    this.data.runs = this.data.runs.filter((other) => other !== run);
+    this.save();
+  }
+
+  /** The conversations of one run. */
+  sessionsOf(id: string): string[] {
+    return Object.values(this.runOf(id).sessions);
+  }
+
+  /** Whether a run or a teammate still works in this session. */
+  uses(sessionId: string): boolean {
+    return this.data.runs.some((run) => ACTIVE.has(run.status) && Object.values(run.sessions).includes(sessionId)) || this.data.talks.some((talk) => talk.sessionId === sessionId && talk.status === "running");
+  }
+
+  /** Removes what a deleted session left in the room. */
+  forget(sessionId: string): void {
+    const left = this.data.talks.filter((talk) => talk.sessionId !== sessionId);
+    if (left.length === this.data.talks.length) return;
+    this.data.talks = left;
+    this.save();
   }
 
   removeFlow(id: string): void {
@@ -541,7 +615,7 @@ export class Team {
 
   private save(run?: FlowRun): void {
     writeJson(this.file, this.data);
-    this.deps.broadcast(createEvent(run ? "flow.updated" : "team.updated", run ? { run } : { teammates: this.data.teammates, flows: this.data.flows }, {}));
+    this.deps.broadcast(createEvent(run ? "flow.updated" : "team.updated", run ? { run } : { teammates: this.data.teammates, flows: this.data.flows, talks: this.data.talks }, {}));
   }
 }
 

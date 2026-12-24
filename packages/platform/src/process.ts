@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess, StdioOptions } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 
 export interface SpawnOptions {
   cwd?: string;
@@ -34,6 +36,26 @@ export function shellCommand(command: string): { file: string; args: string[]; w
     return { file: process.env.ComSpec ?? "cmd.exe", args: ["/d", "/s", "/c", `"${command}"`], windowsVerbatimArguments: true };
   }
   return { file: "/bin/sh", args: ["-c", command], windowsVerbatimArguments: false };
+}
+
+/**
+ * Full path of a program on PATH. Starting it by bare name would let Windows take one from the folder it runs in,
+ * and that folder can be a project someone else wrote.
+ */
+export function findProgram(name: string, envPath = process.env.PATH ?? process.env.Path ?? ""): string | undefined {
+  const endings = isWindows() ? [".exe", ".com"] : [""];
+  for (const dir of envPath.split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    for (const ending of endings) {
+      const file = path.join(dir, name + ending);
+      try {
+        if (fs.statSync(file).isFile()) return file;
+      } catch {
+        // not here
+      }
+    }
+  }
+  return undefined;
 }
 
 export function killTree(child: ChildProcess | undefined): void {

@@ -31,11 +31,11 @@ function requireRoot(root: string): string {
 }
 
 /** Keys and access tokens stay out of the editor, also when the project is your whole home folder. */
-function assertNotKeysFolder(target: string): void {
+export function assertNotKeysFolder(target: string): void {
   const real = realPath(target);
   for (const secret of [keysFolder(), dataPath("run"), dataPath("secrets.json")]) {
     const relative = path.relative(realPath(secret), real);
-    if (relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative))) {
+    if (relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))) {
       throw new ApiError(ErrorCodes.BAD_REQUEST, "the keys folder and access tokens cannot be opened here");
     }
   }
@@ -117,10 +117,22 @@ export interface EditableFile {
 
 const versionOf = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 
+/**
+ * Whether a path inside a project goes through Git's own folder. Windows opens it under other names too: with dots or
+ * spaces after it, as a stream (".git::$DATA"), or by its short name (GIT~1).
+ */
+export function isGitPath(relative: string): boolean {
+  return relative.split(/[\\/]/).some((part) => {
+    const name = part.split(":")[0].replace(/[. ]+$/, "").toLowerCase();
+    return name === ".git" || /^git~\d+$/.test(name);
+  });
+}
+
 /** The whole file for the editor, or a clear reason why it can only be looked at. */
 export function openProjectFile(root: string, relative: string): EditableFile {
   const preview = readProjectFile(root, relative);
   const target = path.join(preview.root, preview.path);
+  if (isGitPath(preview.path)) return { path: preview.path, text: preview.text, version: "", readOnly: "Git keeps this file itself, so it cannot be changed here." };
   if (fs.statSync(target).size > MAX_EDIT) {
     return { path: preview.path, text: preview.text, version: "", readOnly: "This file is over 2 MB, so only its start is shown." };
   }
@@ -145,6 +157,8 @@ export function saveProjectFile(root: string, relative: unknown, text: unknown, 
   const realRoot = requireRoot(root);
   const target = resolveWithin(realRoot, relative);
   assertNotKeysFolder(target);
+  // Its settings and hooks decide which programs Git runs.
+  if (isGitPath(relative) || isGitPath(path.relative(realRoot, target))) throw new ApiError(ErrorCodes.BAD_REQUEST, "Git keeps this file itself, so it cannot be changed here");
   const stat = fs.existsSync(target) ? fs.statSync(target) : undefined;
   if (stat && !stat.isFile()) throw new ApiError(ErrorCodes.BAD_REQUEST, "path is not a file");
   if (version === null) {

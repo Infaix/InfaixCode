@@ -9,6 +9,15 @@ pub struct Client {
     agent: Agent,
 }
 
+fn plain(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Timeout(_) => "the engine did not answer in time".into(),
+        ureq::Error::ConnectionFailed => "the engine is not running".into(),
+        ureq::Error::Io(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => "the engine is not running".into(),
+        other => other.to_string(),
+    }
+}
+
 #[allow(dead_code)]
 impl Client {
     pub fn new(discovery: Discovery) -> Self {
@@ -18,6 +27,12 @@ impl Client {
             .build()
             .into();
         Self { discovery, agent }
+    }
+
+    /// The same connection details with time for a push or a long answer.
+    pub fn patient(&self) -> Self {
+        let agent = Agent::config_builder().timeout_global(Some(Duration::from_secs(200))).http_status_as_error(false).build().into();
+        Self { discovery: self.discovery.clone(), agent }
     }
 
     fn url(&self, path: &str) -> String {
@@ -49,7 +64,7 @@ impl Client {
                 .get(&url)
                 .header("Authorization", &auth)
                 .call()
-                .map_err(|err| err.to_string())?,
+                .map_err(plain)?,
             ("POST", Some(payload)) => self
                 .agent
                 .post(&url)
@@ -57,33 +72,33 @@ impl Client {
                 .header("Content-Type", "application/json")
                 .header("Idempotency-Key", key.unwrap_or(""))
                 .send_json(&payload)
-                .map_err(|err| err.to_string())?,
+                .map_err(plain)?,
             ("POST", None) => self
                 .agent
                 .post(&url)
                 .header("Authorization", &auth)
                 .send_empty()
-                .map_err(|err| err.to_string())?,
+                .map_err(plain)?,
             ("PUT", Some(payload)) => self
                 .agent
                 .put(&url)
                 .header("Authorization", &auth)
                 .header("Content-Type", "application/json")
                 .send_json(&payload)
-                .map_err(|err| err.to_string())?,
+                .map_err(plain)?,
             ("DELETE", _) => self
                 .agent
                 .delete(&url)
                 .header("Authorization", &auth)
                 .call()
-                .map_err(|err| err.to_string())?,
+                .map_err(plain)?,
             _ => return Err(format!("unsupported method {method}")),
         };
         let status = response.status().as_u16();
         let text = response
             .body_mut()
             .read_to_string()
-            .map_err(|err| err.to_string())?;
+            .map_err(plain)?;
         Ok((status, text))
     }
 

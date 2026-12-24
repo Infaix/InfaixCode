@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
 import { ApiError, ErrorCodes } from "#contracts";
-import { DEFAULT_BASE_URLS, chat, listModels, testAccount } from "../apps/gate/src/providers.ts";
+import { DEFAULT_BASE_URLS, keyState, chat, listModels, testAccount } from "../apps/gate/src/providers.ts";
 
 const originalFetch = globalThis.fetch;
 
@@ -186,6 +186,22 @@ describe("testAccount", () => {
     assert.ok(!JSON.stringify(result).includes(apiKey));
   });
 
+  test("a model list that anyone can read is no proof that a key works", async () => {
+    const list = { data: [{ id: "a/b", pricing: { prompt: "0", completion: "0" } }] };
+    const check = async (kind: string, keyStatus: number) => {
+      mockFetch((url) => (url.endsWith("/key") ? jsonResponse({}, keyStatus) : jsonResponse(list)));
+      return (await testAccount(kind, { kind, baseUrl: DEFAULT_BASE_URLS[kind], apiKey: "made-up" })).key;
+    };
+    assert.equal(await check("openrouter", 401), "refused");
+    assert.equal(await check("openrouter", 500), "unknown");
+    assert.equal(await check("openrouter", 200), "accepted");
+    assert.equal(await check("nvidia", 200), "unknown");
+    assert.equal(await check("deepseek", 200), "accepted");
+    mockFetch(() => jsonResponse({}, 401));
+    assert.equal(await keyState("nvidia", { kind: "nvidia", baseUrl: DEFAULT_BASE_URLS.nvidia, apiKey: "made-up" }), "refused");
+    assert.equal((await testAccount("deepseek", { kind: "deepseek", baseUrl: DEFAULT_BASE_URLS.deepseek, apiKey: "made-up" })).key, "refused");
+  });
+
   test("nvidia failure detail is redacted if the error text contains nvapi-abc...", async () => {
     const leaked = "nvapi-abcdefghijklmnopqrstuvwxyz123456";
     mockFetch(() => jsonResponse({ error: `invalid key ${leaked}` }, 401));
@@ -236,5 +252,22 @@ describe("chat headers", () => {
     assert.equal(headers.get("authorization"), "Bearer xpl_abcdefghijklmnop");
     assert.equal(headers.get("HTTP-Referer"), null);
     assert.equal(headers.get("X-Title"), null);
+  });
+});
+
+describe("Ollama at another address", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  test("is free and local only on this computer or its own network", async () => {
+    globalThis.fetch = (async () => new Response(JSON.stringify({ models: [{ name: "m" }] }), { status: 200 })) as typeof fetch;
+    const classify = async (host: string) => (await listModels("ollama", { kind: "ollama", baseUrl: `http://${host}:11434/v1` }))[0];
+    for (const host of ["127.0.0.1", "localhost", "[::1]", "192.168.1.20", "10.0.0.5", "172.20.0.2", "nas", "nas.local"]) assert.equal((await classify(host)).classification, "local", host);
+    for (const host of ["203.0.113.9", "models.example.com", "172.32.0.1", "10.0.0.5.example.com", "local.evil.example"]) {
+      const model = await classify(host);
+      assert.deepEqual([model.free, model.priceIn, model.classification], [false, null, "unclassified"], host);
+    }
   });
 });

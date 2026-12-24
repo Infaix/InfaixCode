@@ -16,6 +16,12 @@ pub struct Prefs {
     /// Skills pinned to every new message until removed.
     pub skills: Vec<String>,
     pub default_model: String,
+    /// Routes in the order they are shown.
+    pub favourites: Vec<String>,
+    pub recent_models: Vec<String>,
+    pub pinned_chats: Vec<String>,
+    /// Chats taken off the list that the engine still has to delete.
+    pub deleting: Vec<String>,
     pub include_open_file: bool,
     /// What the agent may do without asking: "default", "accept-edits" or "plan".
     pub mode: String,
@@ -25,6 +31,29 @@ pub struct Prefs {
     pub rail_w: f32,
     pub agent_w: f32,
     pub term_h: f32,
+    pub places: crate::docks::Places,
+    pub map: crate::map_view::MapPrefs,
+    /// "dark", "light", "system", or the id of an installed theme. Empty in files from before there was a choice.
+    pub theme: String,
+    // Editor
+    pub code_size: u8,
+    pub tab_size: u8,
+    pub spaces: bool,
+    pub line_numbers: bool,
+    pub guides: bool,
+    pub close_pairs: bool,
+    pub minimap: bool,
+    pub current_line: bool,
+    pub word_choices: bool,
+    pub blanks: bool,
+    pub servers: bool,
+    // Files
+    pub auto_save: bool,
+    pub trim_on_save: bool,
+    pub last_break: bool,
+    // Code suggestions
+    pub suggest: bool,
+    pub suggest_model: String,
 }
 
 impl Default for Prefs {
@@ -38,14 +67,37 @@ impl Default for Prefs {
             mission_rounds: 8,
             skills: Vec::new(),
             default_model: String::new(),
+            favourites: Vec::new(),
+            recent_models: Vec::new(),
+            pinned_chats: Vec::new(),
+            deleting: Vec::new(),
             include_open_file: true,
             mode: "default".into(),
             rail_open: true,
             agent_open: true,
             term_open: true,
-            rail_w: 240.,
+            rail_w: 290.,
             agent_w: 390.,
             term_h: 210.,
+            places: Default::default(),
+            map: Default::default(),
+            theme: String::new(),
+            code_size: 13,
+            tab_size: 4,
+            spaces: true,
+            line_numbers: true,
+            guides: true,
+            close_pairs: true,
+            minimap: true,
+            current_line: true,
+            word_choices: true,
+            blanks: false,
+            servers: true,
+            auto_save: false,
+            trim_on_save: false,
+            last_break: false,
+            suggest: false,
+            suggest_model: String::new(),
         }
     }
 }
@@ -59,10 +111,12 @@ pub const MODES: [(&str, &str, &str); 3] = [
 
 pub const TEXT_MIN: u8 = 12;
 pub const TEXT_MAX: u8 = 18;
+pub const CODE_MIN: u8 = 9;
+pub const CODE_MAX: u8 = 28;
 pub const ROUNDS_MIN: u8 = 1;
 pub const ROUNDS_MAX: u8 = 50;
 
-fn file() -> Option<PathBuf> {
+pub fn file() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("INFAIX_HOME") {
         return Some(PathBuf::from(dir).join("desktop.json"));
     }
@@ -74,8 +128,8 @@ impl Prefs {
     /// Loads the file. A file that does not parse is kept as desktop.json.bad (and reported) before defaults
     /// are used, so the next save never destroys it.
     pub fn load() -> (Self, Option<String>) {
-        let Some(path) = file() else { return (Self::default(), None) };
-        let Ok(text) = std::fs::read_to_string(&path) else { return (Self::default(), None) };
+        let Some(path) = file() else { return ({ let mut p = Self::default(); p.clamp(); p }, None) };
+        let Ok(text) = std::fs::read_to_string(&path) else { return ({ let mut p = Self::default(); p.clamp(); p }, None) };
         match serde_json::from_str::<Prefs>(&text) {
             Ok(mut prefs) => {
                 prefs.clamp();
@@ -112,6 +166,12 @@ impl Prefs {
         self.rail_w = fit(self.rail_w, 170., 480.);
         self.agent_w = fit(self.agent_w, 300., 720.);
         self.term_h = fit(self.term_h, 90., 600.);
+        self.places.repair();
+        self.code_size = self.code_size.clamp(CODE_MIN, CODE_MAX);
+        self.tab_size = self.tab_size.clamp(1, 8);
+        if self.theme.is_empty() {
+            self.theme = if self.light { "light" } else { "dark" }.into();
+        }
     }
 
     /// Up to two initials for the profile avatar; "?" until a name is set (no invented portrait).
@@ -134,5 +194,9 @@ mod tests {
         assert_eq!(Prefs::default().initials(), "?");
         let parsed: Prefs = serde_json::from_str(r#"{"name":"x"}"#).unwrap();
         assert_eq!(parsed.text_size, 14);
+        // A settings file from before themes keeps the look it had.
+        let mut old: Prefs = serde_json::from_str(r#"{"light":true,"code_size":99}"#).unwrap();
+        old.clamp();
+        assert_eq!((old.theme.as_str(), old.code_size), ("light", 28));
     }
 }

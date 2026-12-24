@@ -5,11 +5,17 @@ use crate::http::{Client, json_str};
 use crate::sse::spawn_sse;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 pub enum Cmd {
     Sessions,
+    DeleteChat { id: String },
+    /// The same question to another model, in a chat of its own.
+    Rival { route: String, session: Option<String>, root: String, text: String },
+    /// Runs beside the others, for requests that wait on a provider. `what` may end with whom it is about.
+    Side { method: &'static str, path: String, body: Value, what: String },
     Files { root: String, dir: String },
     Mentions { root: String, query: String },
     File { root: String, path: String },
@@ -44,6 +50,8 @@ pub enum Cmd {
     Image { root: String, path: String },
     /// A plain request whose answer goes back as it is. `what` says what was asked for.
     Api { method: &'static str, path: String, body: Value, what: &'static str },
+    /// For the editor window. These run beside everything else, because Git and models can take a while.
+    Ide { method: &'static str, path: String, body: Value, tag: crate::studio::Tag },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -96,7 +104,12 @@ pub struct ChangeRow {
 pub enum Msg {
     Ready { port: u16 },
     Failed(String),
-    Sessions(Vec<(String, String)>),
+    /// Rows, and when each was last used.
+    /// Id and title, when each last changed, and the ones with an agent at work.
+    Sessions(Vec<(String, String)>, HashMap<String, u64>, Vec<String>),
+    ChatGone { id: String, err: Option<String> },
+    Rival { route: String, session: Option<String>, err: Option<String> },
+    Side { what: String, answer: Result<Value, String> },
     /// Folder listing: (path, name, is_dir) rows for `dir` ("" is the project root).
     Files { dir: String, rows: Vec<(String, String, bool)> },
     Mentions { query: String, paths: Vec<String> },
@@ -120,6 +133,7 @@ pub enum Msg {
     Image(crate::image_view::Picture),
     Nothing,
     Api { what: &'static str, body: Value },
+    Ide { tag: crate::studio::Tag, answer: Result<Value, String> },
     Models(Vec<ModelRow>),
     Usage { today: Spend },
     Decided { id: String, approved: bool },
@@ -148,7 +162,8 @@ pub fn start() -> (Sender<Cmd>, Receiver<Msg>) {
         };
         let _ = msg_tx.send(Msg::Ready { port: discovery.port });
         let (event_tx, event_rx) = mpsc::channel::<Value>();
-        spawn_sse(discovery.port, discovery.token.clone(), None, event_tx);
+        // Only what happens from now on: the lists are asked for on their own.
+        spawn_sse(discovery.port, discovery.token.clone(), Some("now".into()), event_tx);
         let forward = msg_tx.clone();
         thread::spawn(move || {
             while let Ok(event) = event_rx.recv() {
@@ -186,10 +201,43 @@ fn run(client: &Client, cmd: Cmd, early: &Sender<Msg>) -> Msg {
                 rows.iter()
                     .map(|row| (json_str(row, "id"), json_str(row, "title")))
                     .collect(),
+                rows.iter().filter_map(|row| Some((json_str(row, "id"), crate::chats::seconds(&json_str(row, "updatedAt"))?))).collect(),
+                rows.iter().filter(|row| row["running"].as_bool() == Some(true)).map(|row| json_str(row, "id")).collect(),
             ),
-            Ok(_) => Msg::Sessions(Vec::new()),
+            Ok(_) => Msg::Sessions(Vec::new(), HashMap::new(), Vec::new()),
             Err(err) => failed("sessions", err),
         },
+        Cmd::DeleteChat { id } => {
+            let err = client.delete(&format!("/v1/sessions/{}", encode(&id))).err();
+            // Someone else deleted it already.
+            Msg::ChatGone { id, err: err.filter(|err| !err.starts_with("session not found")) }
+        }
+        Cmd::Rival { route, session, root, text } => {
+            let (client, done) = (client.patient(), early.clone());
+            thread::spawn(move || {
+                // Named after the model, so the chats of one question can be told apart.
+                let model = route.rsplit('/').next().unwrap_or(&route);
+                let title = format!("{model}: {}", text.lines().next().unwrap_or("").chars().take(60).collect::<String>());
+                let msg = match open_session(&client, session, &root, &title) {
+                    Err(err) => Msg::Rival { route, session: None, err: Some(err) },
+                    Ok(id) => {
+                        // Plan mode reads and changes nothing, so several models can work in one folder.
+                        let sent = client.post_once(&format!("/v1/sessions/{id}/messages"), json!({ "text": text, "model": route, "mode": "plan" }));
+                        Msg::Rival { route, session: Some(id), err: sent.err() }
+                    }
+                };
+                let _ = done.send(msg);
+            });
+            Msg::Nothing
+        }
+        Cmd::Side { method, path, body, what } => {
+            let (client, done) = (client.patient(), early.clone());
+            thread::spawn(move || {
+                let answer = client.request(method, &path, (!body.is_null()).then_some(body));
+                let _ = done.send(Msg::Side { what, answer });
+            });
+            Msg::Nothing
+        }
         Cmd::Files { root, dir } => match client.get(&format!("/v1/files?root={}&path={}", encode(&root), encode(&dir))) {
             Ok(body) => Msg::Files {
                 rows: body
@@ -399,6 +447,14 @@ fn run(client: &Client, cmd: Cmd, early: &Sender<Msg>) -> Msg {
             Err(err) if matches!(what, "team" | "tools" | "trace") => failed(what, err),
             Err(err) => Msg::Error(err),
         },
+        Cmd::Ide { method, path, body, tag } => {
+            let (client, done) = (client.patient(), early.clone());
+            thread::spawn(move || {
+                let answer = client.request(method, &path, (!body.is_null()).then_some(body));
+                let _ = done.send(Msg::Ide { tag, answer });
+            });
+            Msg::Nothing
+        }
         Cmd::Image { root, path } => {
             // Decoding a large picture takes a while, so it does not hold up other requests.
             let done = early.clone();

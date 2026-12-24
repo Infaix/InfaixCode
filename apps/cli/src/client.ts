@@ -44,7 +44,7 @@ export async function ensureEngine(): Promise<Discovery> {
   const ready = await waitFor(async () => {
     const discovery = readDiscovery();
     return discovery ? alive(discovery) : false;
-  }, 20_000);
+  }, 75_000);
   if (!ready) {
     throw new ApiError(ErrorCodes.ENGINE_DOWN, "engine did not start; see ~/.infaix/logs/engine.log", 503);
   }

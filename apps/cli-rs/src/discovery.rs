@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const ENGINE_WAIT: Duration = Duration::from_secs(20);
+const ENGINE_WAIT: Duration = Duration::from_secs(75);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[derive(Debug, Clone, Deserialize)]

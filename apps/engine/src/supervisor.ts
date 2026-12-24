@@ -18,7 +18,7 @@ export interface SupervisorDeps {
   gateUrl: string;
   /** Run a subagent for a worker's task tool call (HF-08). */
   /** Calls a tool server. Never rejects. */
-  callTool?: (server: string, tool: string, args: unknown) => Promise<{ ok: boolean; output: string }>;
+  callTool?: (server: string, tool: string, args: unknown, request: RunRequest) => Promise<{ ok: boolean; output: string }>;
   runTask?: (parent: RunRequest, task: { subagent: string; prompt: string }) => Promise<{ ok: boolean; output: string }>;
   /** Notification hook point: the agent is waiting on the user (HF-07). */
   onApprovalRequested?: (request: RunRequest, approval: unknown) => void;
@@ -224,7 +224,7 @@ function handleLine(
       // Only what this run was offered.
       const tool = request.mcpTools?.find((other) => other.name === message.name);
       if (!tool || !deps.callTool) return reply(false, "this tool is not available");
-      deps.callTool(tool.server, tool.tool, message.arguments).then((result) => reply(result.ok, result.output));
+      deps.callTool(tool.server, tool.tool, message.arguments, request).then((result) => reply(result.ok, result.output));
       return;
     }
     const { subagent, prompt } = message;

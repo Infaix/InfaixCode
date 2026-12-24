@@ -30,6 +30,7 @@ import { loadInstructionSet } from "./instructions.ts";
 import { loadSettings } from "./settings.ts";
 import type { InfaixSettings } from "./settings.ts";
 import { eccAgents, eccAgentsFor, eccCommands } from "./ecc.ts";
+import { builtinsReady } from "./skills.ts";
 import { loadSubagents, loadSubagentsWithErrors, runTask } from "./subagents.ts";
 import { BUILTIN_COMMANDS, expandCommand, loadCommandsWithErrors } from "./commands.ts";
 import { initProject } from "./init.ts";
@@ -150,6 +151,7 @@ async function handleGlobalRoute(ctx: HarnessRouteContext, req: IncomingMessage,
       return true;
     }
     const root = projectRootParam(url);
+    await builtinsReady();
     const { commands } = loadCommandsWithErrors({ projectRoot: root, userConfigDir: infaixHome(), includeProject: isTrusted(root) });
     const custom = [...commands.values(), ...(ctx.getSettings().ecc ? eccCommands().values() : [])].map((c) => ({ name: `/${c.name}`, description: c.description, argumentHint: c.argumentHint, source: c.scope }));
     sendJson(res, 200, [...builtins, ...custom]);
@@ -255,6 +257,7 @@ async function handleSessionExtras(
     if (getRun(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
     const body = await ctx.readBody(req);
     const name = typeof body.name === "string" ? body.name.replace(/^\//, "") : "";
+    await builtinsReady();
     const trusted = isTrusted(project.rootPath);
     const { commands } = loadCommandsWithErrors({ projectRoot: project.rootPath, userConfigDir: infaixHome(), includeProject: trusted });
     const def = commands.get(name) ?? (ctx.getSettings().ecc ? eccCommands().get(name) : undefined);

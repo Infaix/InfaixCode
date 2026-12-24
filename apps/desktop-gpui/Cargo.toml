@@ -40,6 +40,10 @@ vt100 = "=0.18.1"
 # font-kit draws text on a Mac. runtime_shaders builds the graphics code at start, so Xcode's command line tools are enough.
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
 
+[target.'cfg(windows)'.build-dependencies]
+# Puts the app icon into the program. GPUI already builds with this version.
+embed-resource = "=3.0.12"
+
 [[bin]]
 name = "infaix-desktop"
 path = "src/main.rs"

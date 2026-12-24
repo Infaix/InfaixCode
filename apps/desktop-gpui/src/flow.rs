@@ -11,8 +11,10 @@ const KEEP_TRANSCRIPTS: usize = 20;
 
 #[derive(Clone)]
 pub(crate) enum Undo {
-    Hidden(String),
+    Chats(Vec<String>),
     Card(Card),
+    /// Copies the engine kept of files that were changed, by id.
+    Files(String),
 }
 
 /// Session titles and model names from last time, shown while the engine starts.
@@ -40,12 +42,15 @@ impl Cache {
     }
 }
 
+pub(crate) const EMPTY: &str = "This session has no messages yet.";
+
 impl Tab {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Tab::Chat => "Chat",
-            Tab::Dev => "Dev",
+            Tab::Dev => "Editor",
             Tab::Cowork => "Cowork",
+            Tab::Map => "Map",
             Tab::Settings => "Settings",
         }
     }
@@ -63,6 +68,7 @@ impl Shell {
         self.skills_open = false;
         self.quick_open = false;
         self.model_open = false;
+        self.model_drop = false;
         self.sheet_closing = false;
         self.sheet_grab = None;
         self.aim_wait = None;
@@ -218,6 +224,12 @@ impl Shell {
         }
         self.tab = tab;
         self.palette = false;
+        self.load_tab();
+    }
+
+    /// What the open tab shows. Asked for again once the engine is up, for a tab opened before that.
+    pub(crate) fn load_tab(&mut self) {
+        let tab = self.tab;
         if tab == Tab::Dev && self.files.is_none() && matches!(self.engine, Engine::Ready) {
             self.reload("files");
         }
@@ -228,9 +240,13 @@ impl Shell {
             self.send_cmd(Cmd::Missions);
             self.load_team();
         }
+        if tab == Tab::Map {
+            self.load_map();
+        }
         if tab == Tab::Settings && matches!(self.engine, Engine::Ready) {
             self.send_cmd(Cmd::EngineSettings { ecc: None });
             self.reload("tools");
+            self.load_keys();
         }
     }
 
@@ -293,6 +309,7 @@ impl Shell {
         if ahead || self.session.as_ref() != Some(&session) {
             // Fetched ahead of a click, or an answer for a session you have already left.
             let lines = self.lines_from(&events);
+            self.rival_lines(&session, &events, &lines);
             self.transcripts.insert(session, lines);
             return;
         }
@@ -305,6 +322,7 @@ impl Shell {
             self.lines = fresh;
             self.transcript_scroll.scroll_to_bottom();
         }
+        self.model_of_agent();
         for event in &events {
             let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
             if kind == "todo.updated" || kind.starts_with("approval.") {
@@ -312,10 +330,23 @@ impl Shell {
             }
         }
         if self.lines.is_empty() {
-            self.push_line(Who::Note, "This session has no messages yet.".into());
+            self.push_line(Who::Note, EMPTY.into());
         }
         if self.tab == Tab::Dev {
             self.reload("changes");
+        }
+    }
+
+    /// An agent goes on with the model that answered last in it, until you choose another one.
+    fn model_of_agent(&mut self) {
+        let Some(name) = self.lines.iter().rev().find(|line| line.who == Who::Agent && !line.title.is_empty()).map(|line| line.title.clone()) else { return };
+        let fits = |row: &ModelRow| row.route == name || row.label == name;
+        // The same name can come from two providers. The one chosen now is not swapped for its twin.
+        if self.models.get(self.model_idx).is_some_and(fits) {
+            return;
+        }
+        if let Some(at) = self.models.iter().position(fits) {
+            self.select_model(at);
         }
     }
 
@@ -334,10 +365,8 @@ impl Shell {
 
     pub(crate) fn undo(&mut self, undo: Undo) {
         match undo {
-            Undo::Hidden(id) => {
-                self.collapsing.remove(&id);
-                self.hidden.remove(&id);
-            }
+            Undo::Chats(ids) => self.keep_chats(&ids),
+            Undo::Files(id) => self.file_action("restore", json!({ "id": id })),
             Undo::Card(card) => match self.cards.iter_mut().find(|other| other.id == card.id) {
                 Some(card) => card.deleting = None,
                 None => self.cards.push(Card { deleting: None, ..card }),

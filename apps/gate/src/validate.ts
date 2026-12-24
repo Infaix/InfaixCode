@@ -5,6 +5,17 @@ import { ApiError, ErrorCodes } from "#contracts";
  * so every kind maps to a distinct INFAIX_<KIND>_KEY name. */
 export const PROVIDER_KIND = /^(?=.{1,40}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
+/**
+ * A pasted API key: one word of plain characters. A line break would add a line of its own to the keys file.
+ * The message never repeats what was pasted.
+ */
+export function checkKey(value: unknown): string {
+  const key = typeof value === "string" ? value.trim() : "";
+  if (!key) throw new ApiError(ErrorCodes.BAD_REQUEST, "'apiKey' is required");
+  if (!/^[\x21-\x7e]{1,1000}$/.test(key) || /^["'].*["']$/.test(key)) throw new ApiError(ErrorCodes.BAD_REQUEST, "that is not an API key: paste only the key, without spaces, quotes or line breaks");
+  return key;
+}
+
 /** Spend grant limits (Cedric, 2026-12-21): at most 30 days and $50 per grant. */
 export const MAX_GRANT_DAYS = 30;
 export const MAX_GRANT_USD = 50;
@@ -46,6 +57,20 @@ export function forwardBody(body: Record<string, unknown>, model: string, maxTok
   return { ...rest, model, max_tokens: maxTokens };
 }
 
+
+export interface Fill {
+  prompt: string;
+  suffix: string;
+  stop: string[];
+}
+
+/** Text before and after the cursor, for a model that fills the gap. */
+export function parseFill(body: Record<string, unknown>): Fill {
+  if (typeof body.prompt !== "string" || typeof body.suffix !== "string") throw new ApiError(ErrorCodes.BAD_REQUEST, "'prompt' and 'suffix' are required");
+  if (body.prompt.length + body.suffix.length > 64_000) throw new ApiError(ErrorCodes.BAD_REQUEST, "the text around the cursor is too long");
+  const stop = Array.isArray(body.stop) ? body.stop.filter((text): text is string => typeof text === "string" && text.length > 0 && text.length <= 64).slice(0, 4) : [];
+  return { prompt: body.prompt, suffix: body.suffix, stop };
+}
 
 /** Output cap used for both the cost estimate and the upstream request. Non-numbers fall back to 2048. */
 export function clampMaxTokens(value: unknown): number {

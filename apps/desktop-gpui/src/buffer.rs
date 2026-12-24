@@ -46,6 +46,27 @@ pub struct Buffer {
     /// One indent level. Read once, when the file opens: an edit must not change what the next one does.
     unit: String,
     pub changes: Vec<LineChange>,
+    /// More cursors than the main one: (anchor, cursor) each.
+    extra: Vec<(usize, usize)>,
+    /// Places a snippet still wants filled in, in order.
+    stops: Vec<Range<usize>>,
+}
+
+/// What closes an opening character when it is typed.
+fn closer(open: char) -> Option<char> {
+    Some(match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '"' | '\'' | '`' => open,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Case {
+    Upper,
+    Lower,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -88,7 +109,7 @@ impl Buffer {
         let crlf = breaks > 0 && text.matches("\r\n").count() == breaks;
         let rope = if crlf { Rope::from_str(&text.replace("\r\n", "\n")) } else { Rope::from_str(text) };
         let unit = unit_of(&rope);
-        Self { rope, unit, cursor: 0, anchor: 0, goal: None, undo: Vec::new(), redo: Vec::new(), next: 1, group: 0, saved: 0, crlf, changes: Vec::new() }
+        Self { rope, unit, cursor: 0, anchor: 0, goal: None, undo: Vec::new(), redo: Vec::new(), next: 1, group: 0, saved: 0, crlf, changes: Vec::new(), extra: Vec::new(), stops: Vec::new() }
     }
 
     /// The text as it goes to disk.
@@ -164,6 +185,344 @@ impl Buffer {
     pub fn select(&mut self, anchor: usize, cursor: usize) {
         let end = self.rope.len_chars();
         (self.anchor, self.cursor, self.goal) = (anchor.min(end), cursor.min(end), None);
+        self.extra.clear();
+    }
+
+    // ---------- several cursors ----------
+
+    /// Every cursor's selection, the main one last.
+    pub fn carets(&self) -> Vec<(usize, usize)> {
+        self.extra.iter().copied().chain([(self.anchor, self.cursor)]).collect()
+    }
+
+    /// Back to one cursor. True when there were more.
+    pub fn one_caret(&mut self) -> bool {
+        !std::mem::take(&mut self.extra).is_empty()
+    }
+
+    /// Runs an edit or a move at every cursor, as one undo step.
+    pub fn everywhere(&mut self, op: impl Fn(&mut Self)) {
+        if self.extra.is_empty() {
+            return op(self);
+        }
+        let main = self.carets().len() - 1;
+        let mut todo: Vec<(usize, (usize, usize))> = self.carets().into_iter().enumerate().collect();
+        // From the end of the file to its start, so an edit never moves a place that is still to come.
+        todo.sort_by_key(|(_, (a, c))| std::cmp::Reverse((*a).min(*c)));
+        let outer = self.group;
+        if outer == 0 {
+            self.group = self.next;
+        }
+        let mut done: Vec<(usize, (usize, usize))> = Vec::new();
+        for (index, (anchor, cursor)) in todo {
+            let before = self.rope.len_chars();
+            (self.anchor, self.cursor, self.goal) = (anchor, cursor, None);
+            op(self);
+            let after = self.rope.len_chars();
+            for (_, (a, c)) in &mut done {
+                (*a, *c) = (*a + after - before.min(*a + after), *c + after - before.min(*c + after));
+            }
+            done.push((index, (self.anchor, self.cursor)));
+        }
+        self.group = outer;
+        let (_, (anchor, cursor)) = done.iter().copied().find(|(index, _)| *index == main).unwrap_or(done[0]);
+        (self.anchor, self.cursor) = (anchor, cursor);
+        self.extra = done.into_iter().filter(|(index, _)| *index != main).map(|(_, caret)| caret).collect();
+        self.merge_carets();
+    }
+
+    /// Two cursors that met become one.
+    fn merge_carets(&mut self) {
+        self.extra.sort_unstable();
+        self.extra.dedup();
+        let main = self.selection();
+        self.extra.retain(|(a, c)| {
+            let (from, to) = (*a.min(c), *a.max(c));
+            to < main.start || from > main.end || (from != to && !main.is_empty() && (to == main.start || from == main.end))
+        });
+    }
+
+    pub fn add_caret(&mut self, at: usize) {
+        let at = at.min(self.rope.len_chars());
+        // A second click on a cursor takes it away again.
+        if let Some(known) = self.extra.iter().position(|(a, c)| *a == at && *c == at) {
+            self.extra.remove(known);
+            return;
+        }
+        self.extra.push((self.anchor, self.cursor));
+        (self.anchor, self.cursor, self.goal) = (at, at, None);
+        self.merge_carets();
+    }
+
+    /// Selects the word at the cursor, or adds the next place that has the selected text.
+    pub fn add_next(&mut self) {
+        if self.selection().is_empty() {
+            let word = self.word_at(self.cursor);
+            (self.anchor, self.cursor) = (word.start, word.end);
+            return;
+        }
+        let needle: Vec<char> = self.selected_text().chars().collect();
+        let text: Vec<char> = self.rope.chars().collect();
+        let taken: Vec<usize> = self.carets().iter().map(|(a, c)| *a.min(c)).collect();
+        let from = self.selection().end;
+        let hit = |at: &usize| text.get(*at..at + needle.len()) == Some(&needle[..]) && !taken.contains(at);
+        if let Some(at) = (from..text.len()).chain(0..from).find(hit) {
+            self.extra.push((self.anchor, self.cursor));
+            (self.anchor, self.cursor) = (at, at + needle.len());
+        }
+    }
+
+    pub fn select_all_matches(&mut self) {
+        for _ in 0..1000 {
+            let before = self.extra.len();
+            self.add_next();
+            if self.extra.len() == before && !self.selection().is_empty() {
+                break;
+            }
+        }
+    }
+
+    /// One more cursor on the line above or below the outermost one.
+    pub fn add_line_caret(&mut self, down: bool) {
+        let places = self.carets().into_iter().map(|(_, cursor)| self.place(cursor));
+        let edge = if down { places.max() } else { places.min() };
+        let Some((line, _)) = edge else { return };
+        let goal = self.place(self.cursor).1;
+        if (down && line + 1 < self.lines()) || (!down && line > 0) {
+            self.extra.push((self.anchor, self.cursor));
+            let at = self.at(if down { line + 1 } else { line - 1 }, goal);
+            (self.anchor, self.cursor) = (at, at);
+        }
+    }
+
+    // ---------- typing helpers ----------
+
+    fn char_at(&self, at: usize) -> Option<char> {
+        (at < self.rope.len_chars()).then(|| self.rope.char(at))
+    }
+
+    /// Typed text. With `pairs`, brackets and quotes close themselves, wrap a selection, and are typed over at the end.
+    pub fn type_text(&mut self, text: &str, pairs: bool) {
+        let mut chars = text.chars();
+        let (Some(c), None, true) = (chars.next(), chars.next(), pairs) else { return self.replace(None, text) };
+        let range = self.selection();
+        let (before, next) = (range.start.checked_sub(1).and_then(|at| self.char_at(at)), self.char_at(range.end));
+        let close = closer(c);
+        if !range.is_empty() {
+            let Some(close) = close else { return self.replace(None, text) };
+            let inner = self.selected_text();
+            let (from, to) = (range.start + 1, range.end + 1);
+            let after = if self.anchor <= self.cursor { (from, to) } else { (to, from) };
+            return self.edit(range, &format!("{c}{inner}{close}"), after, false);
+        }
+        let quote = close == Some(c);
+        if next == Some(c) && (quote || matches!(c, ')' | ']' | '}')) {
+            self.cursor += 1;
+            self.anchor = self.cursor;
+            return;
+        }
+        let room = next.is_none_or(|n| n.is_whitespace() || ")]},;:".contains(n));
+        match close {
+            Some(close) if room && (!quote || before.is_none_or(|b| !is_word(b) && b != c)) => {
+                let at = range.start + 1;
+                self.edit(range, &format!("{c}{close}"), (at, at), false);
+            }
+            _ => self.replace(None, text),
+        }
+    }
+
+    /// The bracket at the cursor and the one that belongs to it.
+    pub fn bracket_pair(&self) -> Option<(usize, usize)> {
+        const FAR: usize = 50_000;
+        let at = [Some(self.cursor), self.cursor.checked_sub(1)].into_iter().flatten().find(|at| self.char_at(*at).is_some_and(|c| "()[]{}".contains(c)))?;
+        let mine = self.rope.char(at);
+        let forward = "([{".contains(mine);
+        let other = match mine {
+            '(' => ')',
+            '[' => ']',
+            '{' => '}',
+            ')' => '(',
+            ']' => '[',
+            _ => '{',
+        };
+        let mut depth = 0;
+        let mut visit = |c: char| {
+            depth += if c == mine { 1 } else if c == other { -1 } else { 0 };
+            depth == 0
+        };
+        if forward {
+            self.rope.chars_at(at).take(FAR).position(&mut visit).map(|by| (at, at + by))
+        } else {
+            let mut back = self.rope.chars_at(at + 1);
+            (0..FAR).map_while(|by| back.prev().map(|c| (by, c))).find(|(_, c)| visit(*c)).map(|(by, _)| (at, at - by))
+        }
+    }
+
+    pub fn set_unit(&mut self, unit: String) {
+        self.unit = unit;
+    }
+
+    pub fn unit(&self) -> &str {
+        &self.unit
+    }
+
+    // ---------- whole lines ----------
+
+    fn line_span(&self, lines: Range<usize>) -> Range<usize> {
+        let end = if lines.end < self.lines() { self.rope.line_to_char(lines.end) } else { self.rope.len_chars() };
+        self.rope.line_to_char(lines.start)..end
+    }
+
+    pub fn duplicate_lines(&mut self) {
+        let lines = self.touched();
+        let count = lines.len();
+        let mut text: String = lines.clone().map(|line| self.line(line) + "\n").collect();
+        let at = self.line_span(lines.clone()).end;
+        // The last line of a file may have no line break to copy.
+        if lines.end >= self.lines() && self.rope.len_chars() > 0 && self.char_at(self.rope.len_chars() - 1) != Some('\n') {
+            text = format!("\n{}", text.trim_end_matches('\n'));
+        }
+        let (a, c) = (self.place(self.anchor), self.place(self.cursor));
+        self.edit(at..at, &text, (at, at), false);
+        (self.anchor, self.cursor) = (self.at(a.0 + count, a.1), self.at(c.0 + count, c.1));
+    }
+
+    pub fn delete_lines(&mut self) {
+        let lines = self.touched();
+        let (line, col) = (lines.start, self.place(self.cursor).1);
+        let mut span = self.line_span(lines.clone());
+        // Taking the last line also takes the break before it.
+        if lines.end >= self.lines() && span.start > 0 {
+            span.start -= 1;
+        }
+        self.edit(span.clone(), "", (span.start, span.start), false);
+        let at = self.at(line, col);
+        (self.anchor, self.cursor) = (at, at);
+    }
+
+    pub fn join_lines(&mut self) {
+        let lines = self.touched();
+        let last = if lines.len() == 1 { lines.end + 1 } else { lines.end }.min(self.lines());
+        if last - lines.start < 2 {
+            return;
+        }
+        let from = self.rope.line_to_char(lines.start);
+        let to = self.at(last - 1, usize::MAX);
+        let mut parts: Vec<String> = (lines.start..last).map(|line| self.line(line)).collect();
+        let first = parts.remove(0).trim_end().to_string();
+        let at = from + first.chars().count();
+        let rest: Vec<String> = parts.iter().map(|part| part.trim().to_string()).filter(|part| !part.is_empty()).collect();
+        self.edit(from..to, &[vec![first], rest].concat().join(" "), (at, at), false);
+    }
+
+    pub fn sort_lines(&mut self) {
+        let lines = self.touched();
+        if lines.len() < 2 {
+            return;
+        }
+        let (from, to) = (self.rope.line_to_char(lines.start), self.at(lines.end - 1, usize::MAX));
+        let mut rows: Vec<String> = lines.map(|line| self.line(line)).collect();
+        rows.sort();
+        self.edit(from..to, &rows.join("\n"), (from, to), false);
+    }
+
+    pub fn change_case(&mut self, case: Case) {
+        let range = if self.selection().is_empty() { self.word_at(self.cursor) } else { self.selection() };
+        let text = self.rope.slice(range.clone()).to_string();
+        let text = if case == Case::Upper { text.to_uppercase() } else { text.to_lowercase() };
+        let end = range.start + text.chars().count();
+        self.edit(range.clone(), &text, (range.start, end), false);
+    }
+
+    pub fn select_line(&mut self) {
+        let span = self.line_span(self.touched());
+        self.select(span.start, span.end);
+    }
+
+    /// Spaces at the ends of lines go, and the file ends with one line break. True when something changed.
+    pub fn tidy(&mut self, trim: bool, last_break: bool) -> bool {
+        let before = self.version();
+        let place = (self.place(self.anchor), self.place(self.cursor));
+        self.together(|this| {
+            if trim {
+                for line in (0..this.lines()).rev() {
+                    let text = this.line(line);
+                    let keep = text.trim_end_matches([' ', '\t']).chars().count();
+                    let from = this.rope.line_to_char(line);
+                    let cut = from + keep..from + text.chars().count();
+                    if !cut.is_empty() {
+                        this.edit(cut.clone(), "", (cut.start, cut.start), false);
+                    }
+                }
+            }
+            let end = this.rope.len_chars();
+            if last_break && end > 0 && this.rope.char(end - 1) != '\n' {
+                this.edit(end..end, "\n", (end, end), false);
+            }
+        });
+        (self.anchor, self.cursor) = (self.at(place.0.0, place.0.1), self.at(place.1.0, place.1.1));
+        self.version() != before
+    }
+
+    // ---------- snippets ----------
+
+    /// Puts a snippet in place of `range` and selects the first thing to fill in.
+    pub fn insert_snippet(&mut self, range: Range<usize>, body: &str) {
+        let line = self.line(self.place(range.start).0);
+        let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+        let (text, mut stops) = expand(body, &indent, &self.unit);
+        let start = range.start;
+        let end = start + text.chars().count();
+        self.stops.clear();
+        self.edit(range, &text, (end, end), false);
+        stops.sort_by_key(|(order, _)| if *order == 0 { usize::MAX } else { *order });
+        self.stops = stops.into_iter().map(|(_, stop)| start + stop.start..start + stop.end).collect();
+        self.next_stop();
+    }
+
+    /// Goes to the next place of a snippet. False when there is none left.
+    pub fn next_stop(&mut self) -> bool {
+        if self.stops.is_empty() {
+            return false;
+        }
+        let stop = self.stops.remove(0);
+        self.extra.clear();
+        (self.anchor, self.cursor, self.goal) = (stop.start.min(self.rope.len_chars()), stop.end.min(self.rope.len_chars()), None);
+        true
+    }
+
+    pub fn drop_stops(&mut self) -> bool {
+        !std::mem::take(&mut self.stops).is_empty()
+    }
+
+    /// The letters of the word before the cursor.
+    pub fn prefix(&self) -> Range<usize> {
+        let mut at = self.cursor;
+        while at > 0 && is_word(self.rope.char(at - 1)) {
+            at -= 1;
+        }
+        at..self.cursor
+    }
+
+    /// Words of this file that start like `prefix`, nearest first.
+    pub fn words_like(&self, prefix: &str, limit: usize) -> Vec<String> {
+        let (here, want) = (self.place(self.cursor).0, prefix.to_lowercase());
+        let mut found: Vec<String> = Vec::new();
+        // Far-away parts of a huge file are not worth the wait.
+        let near = here.saturating_sub(3000)..(here + 3000).min(self.lines());
+        let mut lines: Vec<usize> = near.collect();
+        lines.sort_by_key(|line| line.abs_diff(here));
+        for line in lines {
+            for word in self.line(line).split(|c: char| !is_word(c)) {
+                if word.len() > prefix.len() && word.to_lowercase().starts_with(&want) && !word.starts_with(|c: char| c.is_ascii_digit()) && !found.iter().any(|known| known == word) {
+                    found.push(word.to_string());
+                    if found.len() >= limit {
+                        return found;
+                    }
+                }
+            }
+        }
+        found
     }
 
     pub fn select_all(&mut self) {
@@ -282,6 +641,16 @@ impl Buffer {
         let gone = self.rope.char_to_line(at + removed) - first;
         self.rope.remove(at..at + removed);
         self.rope.insert(at, inserted);
+        if !self.stops.is_empty() {
+            let (end, added) = (at + removed, inserted.chars().count());
+            for stop in &mut self.stops {
+                if end <= stop.start && !(at == stop.start && removed == 0) {
+                    *stop = stop.start - removed + added..stop.end - removed + added;
+                } else if at >= stop.start && end <= stop.end {
+                    stop.end = stop.end - removed + added;
+                }
+            }
+        }
         self.changes.push(LineChange { first, removed: gone, added: inserted.matches('\n').count() });
     }
 
@@ -298,6 +667,7 @@ impl Buffer {
         (self.anchor, self.cursor) = after;
         self.goal = None;
         if typing
+            && self.group == 0
             && removed.is_empty()
             && let Some(last) = self.undo.last_mut()
             && last.typing
@@ -318,9 +688,12 @@ impl Buffer {
 
     /// Runs several edits as one undo step.
     fn together(&mut self, edits: impl FnOnce(&mut Self)) {
-        self.group = self.next;
+        let outer = self.group;
+        if outer == 0 {
+            self.group = self.next;
+        }
         edits(self);
-        self.group = 0;
+        self.group = outer;
     }
 
     /// Replaces the selection, or the given range, and leaves the cursor after the new text.
@@ -333,7 +706,10 @@ impl Buffer {
 
     pub fn backspace(&mut self) {
         let mut range = self.selection();
-        if range.is_empty() {
+        let empty_pair = range.is_empty() && self.cursor > 0 && closer(self.rope.char(self.cursor - 1)).is_some_and(|close| self.char_at(self.cursor) == Some(close));
+        if empty_pair {
+            range = self.cursor - 1..self.cursor + 1;
+        } else if range.is_empty() {
             let (line, col) = self.place(self.cursor);
             let before: String = self.line(line).chars().take(col).collect();
             // Spaces that indent a line go one level at a time.
@@ -491,6 +867,8 @@ impl Buffer {
             }
         }
         self.goal = None;
+        self.extra.clear();
+        self.stops.clear();
         true
     }
 
@@ -517,6 +895,20 @@ impl Buffer {
         found
     }
 
+    /// Several replacements as one step, last one first. The cursor stays on its line.
+    pub fn replace_many(&mut self, edits: &[(Range<usize>, String)]) {
+        let place = self.place(self.cursor);
+        self.together(|this| {
+            for (range, text) in edits {
+                let text = text.replace("\r\n", "\n");
+                let end = range.start + text.chars().count();
+                this.edit(range.clone(), &text, (end, end), false);
+            }
+        });
+        let at = self.at(place.0, place.1);
+        (self.anchor, self.cursor) = (at, at);
+    }
+
     pub fn replace_all(&mut self, needle: &str, with: &str) -> usize {
         let found = self.find(needle, usize::MAX);
         self.together(|this| {
@@ -529,9 +921,176 @@ impl Buffer {
     }
 }
 
+/// A snippet body as plain text, with the places to fill in: (order, chars).
+fn expand(body: &str, indent: &str, unit: &str) -> (String, Vec<(usize, Range<usize>)>) {
+    fn walk(chars: &[char], at: &mut usize, nested: bool, out: &mut Vec<char>, stops: &mut Vec<(usize, Range<usize>)>, indent: &str, unit: &str) {
+        while *at < chars.len() {
+            let c = chars[*at];
+            *at += 1;
+            match c {
+                '}' if nested => return,
+                '\\' if chars.get(*at).is_some_and(|n| "$}\\,|".contains(*n)) => {
+                    out.push(chars[*at]);
+                    *at += 1;
+                }
+                '\n' => {
+                    out.push(c);
+                    out.extend(indent.chars());
+                }
+                '\t' => out.extend(unit.chars()),
+                '\r' => {}
+                '$' => {
+                    let brace = chars.get(*at) == Some(&'{');
+                    let from = *at + usize::from(brace);
+                    let mut end = from;
+                    while chars.get(end).is_some_and(|n| n.is_ascii_alphanumeric() || *n == '_') {
+                        end += 1;
+                        // "$1st" is stop 1 and then "st".
+                        if chars[from].is_ascii_digit() && !chars.get(end).is_some_and(char::is_ascii_digit) {
+                            break;
+                        }
+                    }
+                    if end == from {
+                        out.push('$');
+                        continue;
+                    }
+                    let name: String = chars[from..end].iter().collect();
+                    *at = end;
+                    let start = out.len();
+                    if brace {
+                        match chars.get(*at) {
+                            Some(':') => {
+                                *at += 1;
+                                walk(chars, at, true, out, stops, indent, unit);
+                            }
+                            // A list of choices: the first one is put in.
+                            Some('|') => {
+                                *at += 1;
+                                let rest: String = chars[*at..].iter().collect();
+                                let all = rest.split("|}").next().unwrap_or("");
+                                out.extend(all.split(',').next().unwrap_or("").chars());
+                                *at = (*at + all.chars().count() + 2).min(chars.len());
+                            }
+                            _ => {
+                                while *at < chars.len() && chars[*at] != '}' {
+                                    *at += 1;
+                                }
+                                *at += 1;
+                            }
+                        }
+                    }
+                    if let Ok(order) = name.parse::<usize>()
+                        && !stops.iter().any(|(known, _)| *known == order)
+                    {
+                        stops.push((order, start..out.len()));
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+    let (mut out, mut stops, mut at) = (Vec::new(), Vec::new(), 0);
+    walk(&body.chars().collect::<Vec<_>>(), &mut at, false, &mut out, &mut stops, indent, unit);
+    (out.into_iter().collect(), stops)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Buffer, LineChange, Move};
+    use super::{Buffer, Case, LineChange, Move};
+
+    #[test]
+    fn several_cursors_type_delete_and_undo_together() {
+        let mut b = at("foo bar\nfoo baz\nfoo", 1, 1);
+        b.add_next();
+        assert_eq!(b.selected_text(), "foo");
+        b.add_next();
+        b.add_next();
+        b.add_next();
+        assert_eq!(b.carets().len(), 3, "the third time round there is nothing left to add");
+        b.everywhere(|b| b.type_text("x", true));
+        b.everywhere(|b| b.type_text("y", true));
+        assert_eq!(b.to_disk(), "xy bar\nxy baz\nxy");
+        b.everywhere(Buffer::backspace);
+        assert_eq!(b.to_disk(), "x bar\nx baz\nx");
+        b.undo();
+        b.undo();
+        b.undo();
+        assert_eq!((b.to_disk().as_str(), b.dirty(), b.carets().len()), ("foo bar\nfoo baz\nfoo", false, 1));
+        let mut b = at("ab\nc\nabc", 2, 2);
+        b.add_line_caret(true);
+        b.add_line_caret(true);
+        b.everywhere(|b| b.replace(None, "!"));
+        assert_eq!(b.to_disk(), "ab!\nc!\na!bc");
+        b.add_caret(0);
+        b.add_caret(0);
+        assert!(b.one_caret() && !b.one_caret());
+        let mut b = at("a a a", 0, 1);
+        b.select_all_matches();
+        assert_eq!(b.carets().len(), 3);
+        b.everywhere(|b| b.go(Move::LineEnd, false));
+        assert_eq!(b.carets().len(), 1, "cursors that meet become one");
+    }
+
+    #[test]
+    fn brackets_and_quotes_close_wrap_and_are_typed_over() {
+        let mut b = at("f", 1, 1);
+        for c in ["(", "\"", "x", "\"", ")"] {
+            b.type_text(c, true);
+        }
+        assert_eq!((b.to_disk().as_str(), b.cursor()), ("f(\"x\")", 6));
+        let mut b = at("don", 3, 3);
+        b.type_text("'", true);
+        assert_eq!(b.to_disk(), "don'", "an apostrophe is not a quote");
+        let mut b = at("ab c", 0, 2);
+        b.type_text("[", true);
+        assert_eq!((b.to_disk().as_str(), b.selected_text().as_str()), ("[ab] c", "ab"));
+        let mut b = at("()x", 1, 1);
+        b.backspace();
+        assert_eq!(b.to_disk(), "x");
+        let b = at("a(b[c]d)", 1, 1);
+        assert_eq!(b.bracket_pair(), Some((1, 7)));
+        assert_eq!(at("a(b[c]d)", 6, 6).bracket_pair(), Some((5, 3)));
+        assert_eq!(at("(a", 0, 0).bracket_pair(), None);
+    }
+
+    #[test]
+    fn whole_line_commands() {
+        let run = |text: &str, from: usize, to: usize, op: fn(&mut Buffer)| {
+            let mut b = at(text, from, to);
+            op(&mut b);
+            let out = b.to_disk();
+            assert!(b.undo() && b.to_disk() == text);
+            out
+        };
+        assert_eq!(run("a\nb", 0, 0, Buffer::duplicate_lines), "a\na\nb");
+        assert_eq!(run("a\nb", 2, 2, Buffer::duplicate_lines), "a\nb\nb");
+        assert_eq!(run("a\nb\nc", 2, 2, Buffer::delete_lines), "a\nc");
+        assert_eq!(run("a\nb", 2, 2, Buffer::delete_lines), "a");
+        assert_eq!(run("a\n  b\nc", 0, 0, Buffer::join_lines), "a b\nc");
+        assert_eq!(run("c\nb\na\n", 0, 5, Buffer::sort_lines), "a\nb\nc\n");
+        assert_eq!(run("ab cd", 1, 1, |b| b.change_case(Case::Upper)), "AB cd");
+        let mut b = at("a  \n\tb\t", 1, 1);
+        assert!(b.tidy(true, true) && !b.tidy(true, true));
+        assert_eq!(b.to_disk(), "a\n\tb\n");
+    }
+
+    #[test]
+    fn snippets_keep_the_indent_and_step_through_their_places() {
+        let mut b = at("  fo", 4, 4);
+        assert_eq!(b.prefix(), 2..4);
+        b.insert_snippet(2..4, "for (${1:i} of ${2:list}) {\n\t$0\n}\\$ ${3|a,b|}");
+        assert_eq!(b.to_disk(), "  for (i of list) {\n    \n  }$ a");
+        assert_eq!(b.selected_text(), "i");
+        b.replace(None, "item");
+        assert!(b.next_stop());
+        assert_eq!(b.selected_text(), "list");
+        assert!(b.next_stop() && b.next_stop() && !b.next_stop());
+        assert_eq!(b.place(b.cursor()), (1, 4));
+        let mut b = at("alpha alpine beta\nal", 20, 20);
+        assert_eq!(b.words_like("al", 9), ["alpha", "alpine"]);
+        b.select(0, 0);
+        assert!(!b.drop_stops());
+    }
 
     fn at(text: &str, anchor: usize, cursor: usize) -> Buffer {
         let mut buffer = Buffer::new(text);

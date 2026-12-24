@@ -49,6 +49,8 @@ pub struct TextInput {
     last_layout: Option<Laid>,
     /// Rows the box may grow to. One means a single-line field.
     max_rows: usize,
+    /// Holds an API key: shown as stars, never copied out, and only plain characters go in.
+    secret: bool,
     /// How far the text is moved so the caret stays visible.
     scroll: Point<Pixels>,
     last_bounds: Option<Bounds<Pixels>>,
@@ -303,14 +305,14 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.secret {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.secret {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -438,7 +440,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        Some(self.shown()[range].to_string())
     }
 
     fn selected_text_range(
@@ -496,6 +498,7 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let new_text = &*self.allowed(new_text).into_owned();
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -520,6 +523,9 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.secret {
+            return self.replace_text_in_range(range_utf16, new_text, window, cx);
+        }
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -613,7 +619,7 @@ fn styled(input: &TextInput, window: &Window) -> (SharedString, Pixels, Vec<Text
     let (text, color) = if input.content.is_empty() {
         (input.placeholder.clone(), input.colors.placeholder.into())
     } else {
-        (input.content.clone(), style.color)
+        (input.shown(), style.color)
     };
     let run = TextRun { len: text.len(), font: style.font(), color, background_color: None, underline: None, strikethrough: None };
     let runs = match input.marked_range.as_ref().filter(|marked| marked.end <= text.len()) {
@@ -756,7 +762,7 @@ impl Render for TextInput {
             .flex()
             .role(gpui::Role::TextInput)
             .aria_label(self.placeholder.clone())
-            .aria_value(self.content.clone())
+            .aria_value(self.shown())
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
@@ -814,6 +820,7 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             max_rows: 1,
+            secret: false,
             scroll: Point::default(),
             is_selecting: false,
             colors: InputColors::default(),
@@ -823,6 +830,19 @@ impl TextInput {
     /// A box that wraps, takes Shift+Enter, and grows to this many rows before it scrolls.
     pub fn multiline(placeholder: &str, rows: usize, cx: &mut Context<Self>) -> Self {
         Self { max_rows: rows.max(2), ..Self::new(placeholder, cx) }
+    }
+
+    pub fn secret(placeholder: &str, cx: &mut Context<Self>) -> Self {
+        Self { secret: true, ..Self::new(placeholder, cx) }
+    }
+
+    /// What may be seen of the text. As long as the text itself, so places in one are places in the other.
+    fn shown(&self) -> SharedString {
+        if self.secret { "*".repeat(self.content.len()).into() } else { self.content.clone() }
+    }
+
+    fn allowed<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.secret { text.chars().filter(char::is_ascii_graphic).collect::<String>().into() } else { text.into() }
     }
 
     pub fn text(&self) -> SharedString {
