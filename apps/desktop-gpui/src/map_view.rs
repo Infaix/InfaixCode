@@ -505,7 +505,7 @@ impl Shell {
         if !from.is_empty() {
             text += &format!(" It is used by: {}. Say what would break there if it changed.", list(&from));
         }
-        self.tell_agent(&text, window, cx);
+        self.tell_agent(&agent_edits::quoted(&text), window, cx);
     }
 
     /// Puts words into the agent's message box, for you to read and send.

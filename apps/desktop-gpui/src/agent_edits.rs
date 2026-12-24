@@ -451,8 +451,23 @@ impl Shell {
     }
 }
 
+/// Text from a program or a file, for the message box: its "@terminal" and the like attach nothing.
+pub(crate) fn quoted(text: &str) -> String {
+    let mut out = text.to_string();
+    // Again until nothing changes: taking one "@" out of "@@terminal" leaves another.
+    while let Some((name, _)) = THINGS.iter().find(|(name, _)| out.contains(&format!("@{name}"))) {
+        out = out.replace(&format!("@{name}"), name);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quoted_text_attaches_nothing() {
+        assert_eq!(super::quoted("see @@terminal and @problems, mail a@b.c"), "see terminal and problems, mail a@b.c");
+    }
+
     use super::{accept, hunks, mention_of};
 
     #[test]

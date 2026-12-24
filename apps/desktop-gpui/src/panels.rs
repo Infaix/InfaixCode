@@ -845,7 +845,7 @@ impl Shell {
             list = list.child(div().px(px(12.)).pt(px(6.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(path.clone()));
             for (at, problem) in problems.iter().enumerate().take(200) {
                 let (open, line) = (path.clone(), problem.from.0 + 1);
-                let words = format!("Fix this in {path}, line {line}: {}", problem.text);
+                let words = format!("Fix this in {path}, line {line}: {}", agent_edits::quoted(&problem.text));
                 list = list.child(div().flex().items_center().pr(px(12.)).child(
                     control(t, SharedString::from(format!("problem-{path}-{at}")), format!("{} at line {line}: {}", if problem.error { "Error" } else { "Warning" }, problem.text))
                         .flex_1()

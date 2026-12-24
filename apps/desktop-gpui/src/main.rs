@@ -342,6 +342,8 @@ struct Shell {
     approval: Option<Ask>,
     /// What the agent asked you, with answers to pick from.
     question: Option<(String, Vec<String>)>,
+    /// Messages written by hand since the app started. Only in these do "/" and "@" mean something.
+    typed: HashSet<String>,
     usage_report: Option<Value>,
     /// Requests behind the one on screen: subagents can ask at the same time.
     asks: Vec<Ask>,
@@ -1021,7 +1023,10 @@ impl Shell {
         self.models.get(self.model_idx).map(|row| row.route.clone())
     }
 
+    /// Sends words as they are. Commands and "@" names count only when the person typed them: an answer that the
+    /// agent offered must not be able to run a command or attach the terminal.
     fn send_text(&mut self, text: String, cx: &App) {
+        let typed = self.typed.contains(&text);
         if !matches!(self.engine, Engine::Ready) {
             self.toast("The engine is not ready yet. Your message is still in the box.", Tone::Danger);
             return;
@@ -1035,7 +1040,7 @@ impl Shell {
             self.toast("No model is loaded yet. Your message is still in the box.", Tone::Danger);
             return;
         };
-        let command = text.split_whitespace().next().filter(|word| self.commands.iter().any(|(name, _)| name == word)).map(str::to_string);
+        let command = text.split_whitespace().next().filter(|word| typed && self.commands.iter().any(|(name, _)| name == word)).map(str::to_string);
         self.starting = true;
         self.set_status("sending");
         let line = self.push_line(Who::You, text.clone()).id;
@@ -1048,7 +1053,7 @@ impl Shell {
         self.used_model(&model);
         self.settle_carousel(true);
         let comparing = self.tab == Tab::Chat && !self.chats.rivals.is_empty();
-        let extra = self.mentioned(&text, cx);
+        let extra = if typed { self.mentioned(&text, cx) } else { String::new() };
         // Cursor-style context: in the editor, the open file goes with the message unless turned off.
         let open = self.editor().map(|editor| editor.read(cx)).filter(|_| self.tab == Tab::Dev && self.prefs.include_open_file);
         let text = match open {
@@ -1161,6 +1166,7 @@ impl Shell {
         if text.is_empty() {
             return;
         }
+        self.typed.insert(text.clone());
         self.send_text(text, cx);
         // Shown in the conversation already. A failed send puts it back.
         if self.starting && self.pending.is_some() {
@@ -2567,6 +2573,7 @@ fn main() {
                         next_id: 0,
                         approval: None,
                         question: None,
+                        typed: HashSet::new(),
                         usage_report: None,
                         asks: Vec::new(),
                         today_tokens: Tween::new(0.0, 900),

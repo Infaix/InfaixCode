@@ -45,8 +45,9 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 - Desktop: model dropdown over the message box, an agent goes on with its last model, app icon through `build.rs` and `infaix.rc`. New buttons on existing features: Insert, To terminal, Open file, Ask to fix it, Fix a problem, Run again, Run tests, Commit, Ask for a review, read the key file again, check the setup.
 - Slow computers: the app, both CLIs and the engine wait 60 to 75 s instead of 15 to 20 s for a start, and stop waiting when the process has ended. A failed start always offers "Start the engine again".
 - Gate, found by two haiku reviews: a provider entry put at another address before a key was saved got that key. Now `resolveRowKey` gives a key from the keys file or environment only to that kind's own address; any other entry needs the key it was added with. A key for "openai-compatible" needs its address. Ollama outside this computer and its network is no longer free and local. The key change was reviewed again; the Ollama change was not.
+- After the commit review: "/" commands and "@" names now count only in messages typed by hand. An answer the agent offers, and program output put into the message box, are sent as plain words.
 - Known, not changed: NVIDIA, OpenCode and openai-compatible keys cannot be checked, so a mistyped one replaces a good one.
-- Tests: engine and gate 654, Rust CLI 5, desktop 67. Not tried by hand: typing in the dropdown, dragging dots, wheel zoom, sliders with a mouse, Mac, high DPI.
+- Tests: engine and gate 654, Rust CLI 5, desktop 68. Not tried by hand: typing in the dropdown, dragging dots, wheel zoom, sliders with a mouse, Mac, high DPI.
 
 ### 2026-12-24 — deleting chats, model picker, API keys, team room, title bar (Claude)
 - Engine: `DELETE` and `PATCH /v1/sessions/:id`, `running` on session rows, `DELETE /v1/providers/:kind/key`, flow templates (`templates.ts`), copy a flow, delete a run, cost of a run, messages to one teammate. Deleting is refused while a run, goal loop, flow or agent copy uses the chat; spend records stay.
