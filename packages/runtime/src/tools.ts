@@ -2,11 +2,11 @@ import { brokenBy } from "./syntax-check.ts";
 import { changePreview, visibleText } from "./approval-text.ts";
 import fs from "node:fs";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { boxedCommand, isWindows, shellCommand, killTree } from "#platform";
 import type { Box } from "#platform";
-import { endJournal, lockHeld, remember, undo, writeJournal } from "./box-guard.ts";
+import { endJournal, remember, tryLock, undo, writeJournal } from "./box-guard.ts";
 import { evaluateTool, resolveWithin } from "#security";
 import { createEvent } from "#contracts";
 import { replaceExact } from "./edit-text.ts";
@@ -318,11 +318,9 @@ async function runBoxed(command: string, timeoutMs: number, ctx: ToolContext, bo
 
 /** One boxed command at a time in a project, also from other chats: two would take each other's traps for the state to go back to. */
 async function takeTurn(lock: string, waitMs: number, signal?: AbortSignal): Promise<(() => void) | undefined> {
-  fs.mkdirSync(path.dirname(lock), { recursive: true });
-  const mine = `${process.pid} ${randomUUID()}`;
   for (const until = Date.now() + waitMs; ; ) {
-    try {
-      fs.writeFileSync(lock, mine, { flag: "wx" });
+    const free = tryLock(lock);
+    if (free) {
       // A sign of life, because another program can get the number of one that ended.
       const alive = setInterval(() => {
         try {
@@ -334,27 +332,8 @@ async function takeTurn(lock: string, waitMs: number, signal?: AbortSignal): Pro
       alive.unref();
       return () => {
         clearInterval(alive);
-        try {
-          if (fs.readFileSync(lock, "utf8") === mine) fs.rmSync(lock, { force: true });
-        } catch {
-          // gone already
-        }
+        free();
       };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST" && (err as NodeJS.ErrnoException).code !== "EPERM") throw err;
-    }
-    try {
-      const said = fs.readFileSync(lock, "utf8");
-      // Left behind by a worker that was ended.
-      if (!lockHeld(lock)) {
-        // Moved first and looked at again: another chat may have taken its turn in between.
-        const old = `${lock}.${mine.split(" ")[1]}`;
-        fs.renameSync(lock, old);
-        if (fs.readFileSync(old, "utf8") === said) fs.rmSync(old, { force: true });
-        else fs.renameSync(old, lock);
-      }
-    } catch {
-      // just given back
     }
     if (Date.now() > until || signal?.aborted) return undefined;
     await new Promise((resolve) => setTimeout(resolve, 150));

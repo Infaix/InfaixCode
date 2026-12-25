@@ -73,7 +73,9 @@ export function openDisks(): string[] {
 export function boxTemp(root: string): string {
   const name = createHash("sha256").update(path.resolve(root)).digest("hex").slice(0, 16);
   if (process.platform === "win32") return path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "InfaixCode", "box", name);
-  return path.join(fs.realpathSync(os.tmpdir()), `infaix-box-${process.getuid?.() ?? 0}-${name}`);
+  // Not in the shared temp folder: a restart empties that, and with it the note that a command was cut off.
+  const caches = process.platform === "darwin" ? path.join(os.homedir(), "Library", "Caches") : (process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), ".cache"));
+  return path.join(caches, "InfaixCode", "box", name);
 }
 
 /** The box for a project, or why there is none. */

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -193,8 +194,8 @@ export function harmlessConfig(before: string, after: string, module = false): b
  */
 export function writeJournal(temp: string, { root, files, links }: Guarded): void {
   fs.mkdirSync(path.dirname(temp), { recursive: true });
-  // Flag "x": one that is there belongs to an earlier command and must not get lost.
-  fs.writeFileSync(`${temp}.journal`, JSON.stringify({ root, born: fs.statSync(root).birthtimeMs, files: [...files].map(([file, text]) => [file, text.toString("base64")]), links: [...links] }), { mode: 0o600, flag: "wx" });
+  // Flag "x": one that is there belongs to an earlier command and must not get lost. On the disk before the command starts.
+  fs.writeFileSync(`${temp}.journal`, JSON.stringify({ root, files: [...files].map(([file, text]) => [file, text.toString("base64")]), links: [...links] }), { mode: 0o600, flag: "wx", flush: true });
 }
 export const endJournal = (temp: string) => fs.rmSync(`${temp}.journal`, { force: true });
 
@@ -214,23 +215,80 @@ export function boxState(temp: string): "quiet" | "working" | "cut off" {
   return lockHeld(`${temp}.lock`) ? "working" : "cut off";
 }
 
-/** What is different since a command that was cut off began. Empty when there is nothing to look at. Changes no file. */
-export function changedSince(temp: string): string[] {
-  let said: { root: string; born: number; files: Array<[string, string]>; links: string[] };
+/** One try to take the lock of a project, and to clear away one that was left behind. Gives back how to return it. */
+export function tryLock(lock: string): (() => void) | undefined {
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const mine = `${process.pid} ${randomUUID()}`;
+  try {
+    fs.writeFileSync(lock, mine, { flag: "wx" });
+    return () => {
+      try {
+        if (fs.readFileSync(lock, "utf8") === mine) fs.rmSync(lock, { force: true });
+      } catch {
+        // gone already
+      }
+    };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST" && (err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+  }
+  try {
+    const said = fs.readFileSync(lock, "utf8");
+    if (!lockHeld(lock)) {
+      // Moved first and looked at again: another chat may have taken its turn in between.
+      const old = `${lock}.${mine.split(" ")[1]}`;
+      fs.renameSync(lock, old);
+      if (fs.readFileSync(old, "utf8") === said) fs.rmSync(old, { force: true });
+      else fs.renameSync(old, lock);
+    }
+  } catch {
+    // just given back
+  }
+  return undefined;
+}
+
+/** Keeps commands out of the box for the moment it takes to read a project's settings. Undefined while one works there, or was cut off. */
+export function holdBox(temp: string): (() => void) | undefined {
+  for (let left = 5; left > 0; left -= 1) {
+    let free: (() => void) | undefined;
+    try {
+      free = tryLock(`${temp}.lock`);
+    } catch {
+      // Nobody can lock here, so no command can start either.
+      free = () => {};
+    }
+    if (free && !fs.existsSync(`${temp}.journal`)) return free;
+    free?.();
+    if (free) return undefined;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  return undefined;
+}
+
+/**
+ * What we can see that is different since a command that was cut off began, to help you look. It is not everything: Git
+ * is not asked about repositories inside this one. Undefined when the command never began or the project is gone.
+ */
+export function changedSince(temp: string): string[] | undefined {
+  let said: { root: string; files: Array<[string, string]>; links: string[] };
   try {
     said = JSON.parse(fs.readFileSync(`${temp}.journal`, "utf8"));
   } catch {
-    return []; // cut off while it was written, so the command had not begun
+    return undefined; // cut off while it was written
   }
-  const now = fs.statSync(said.root, { throwIfNoEntry: false });
-  if (!now) return []; // deleted or moved
-  const changed = undo({ root: said.root, files: new Map(said.files.map(([file, text]) => [file, Buffer.from(text, "base64")])), links: new Set(said.links) }, undefined, true);
-  // Another project in the same place, or the command set the date of the folder. Nobody can tell, so it counts as a change.
-  return now.birthtimeMs === said.born ? changed : ["the project folder itself", ...changed];
+  if (!fs.existsSync(said.root)) return undefined;
+  return undo({ root: said.root, files: new Map(said.files.map(([file, text]) => [file, Buffer.from(text, "base64")])), links: new Set(said.links) }, undefined, true);
 }
 
+/** What Git writes about a cherry-pick under way, without the settings that name a program or its arguments. */
+const PLAIN_OPTS = /^\s*(\[options\]|(no-commit|edit|allow-empty|allow-empty-message|drop-redundant-commits|keep-redundant-commits|signoff|record-origin|mainline|allow-ff|allow-rerere-auto|default-msg-cleanup)\s*=[^\\]*)?\s*$/;
+
 /** The plan of a rebase or cherry-pick can hold commands, which run when you continue it. */
-const plansCommands = (file: string) => /(^|[\\/])(rebase-merge|rebase-apply|sequencer)[\\/]/.test(file) && (/(^|[\\/])(strategy|strategy_opts|gpg_sign_opt)$/.test(file) || /^\s*(x|exec)\s/im.test(read(file)?.toString("utf8") ?? ""));
+const plansCommands = (file: string) => {
+  if (!/(^|[\\/])(rebase-merge|rebase-apply|sequencer)[\\/]/.test(file)) return false;
+  const text = read(file)?.toString("utf8") ?? "";
+  if (/[\\/]sequencer[\\/]opts$/.test(file)) return !text.split(/\r?\n/).every((line) => PLAIN_OPTS.test(line));
+  return /(^|[\\/])(strategy|strategy_opts|gpg_sign_opt)$/.test(file) || /^\s*(x|exec)\s/im.test(text);
+};
 
 /** Windows and virus scanners hold a file for a moment now and then. */
 function patiently(work: () => void): void {

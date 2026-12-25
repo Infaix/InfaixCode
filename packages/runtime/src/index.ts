@@ -5,6 +5,6 @@ export * from "./compaction.ts";
 export * from "./hooks.ts";
 export * from "./prompt.ts";
 export { GateError, callGate } from "./gate-client.ts";
-export { boxState, changedSince, endJournal } from "./box-guard.ts";
+export { boxState, changedSince, endJournal, holdBox } from "./box-guard.ts";
 export { conversationText, runOutsideAgent } from "./outside-agent.ts";
 export { visibleText } from "./approval-text.ts";

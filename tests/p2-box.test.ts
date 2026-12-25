@@ -6,8 +6,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { boxFor, boxTemp, linuxArgs, macProfile } from "../packages/platform/src/index.ts";
-import { boxState, changedSince, endJournal, harmlessConfig, remember, undo, writeJournal } from "../packages/runtime/src/box-guard.ts";
-import { cutOffNotice, isTrusted, setTrusted } from "../apps/engine/src/harness.ts";
+import { boxState, changedSince, endJournal, harmlessConfig, remember, tryLock, undo, writeJournal } from "../packages/runtime/src/box-guard.ts";
+import { cutOffNotice, isTrusted, prepareRun, readTrusted, setTrusted } from "../apps/engine/src/harness.ts";
 import { isHardlineCommand } from "../packages/security/src/index.ts";
 import { createToolHost } from "../packages/runtime/src/tools.ts";
 
@@ -150,17 +150,14 @@ describe("a command that was cut off by a crash", () => {
     assert.deepEqual(changedSince(temp), []);
     fs.writeFileSync(path.join(root, ".npmrc"), "yours, hours later");
     fs.writeFileSync(path.join(root, ".infaix/settings.json"), "{}");
-    assert.deepEqual(changedSince(temp).sort(), [".infaix/settings.json", ".npmrc"]);
+    assert.deepEqual(changedSince(temp)!.sort(), [".infaix/settings.json", ".npmrc"]);
     assert.equal(fs.readFileSync(path.join(root, ".npmrc"), "utf8"), "yours, hours later");
     assert.ok(fs.existsSync(path.join(root, ".infaix/settings.json")));
-    const said = JSON.parse(fs.readFileSync(`${temp}.journal`, "utf8"));
-    fs.writeFileSync(`${temp}.journal`, JSON.stringify({ ...said, born: 1 }));
-    assert.deepEqual(changedSince(temp).sort(), [".infaix/settings.json", ".npmrc", "the project folder itself"], "another date hides nothing");
     fs.rmSync(root, { recursive: true });
-    assert.deepEqual(changedSince(temp), [], "the project is gone");
+    assert.equal(changedSince(temp), undefined, "the project is gone");
     assert.ok(!fs.existsSync(root), "and does not come back");
     fs.writeFileSync(`${temp}.journal`, "{half");
-    assert.deepEqual(changedSince(temp), []);
+    assert.equal(changedSince(temp), undefined);
     endJournal(temp);
     assert.equal(boxState(temp), "quiet");
   });
@@ -173,15 +170,46 @@ describe("a command that was cut off by a crash", () => {
       setTrusted(root, true);
       writeJournal(temp, remember(root)!);
       assert.equal(isTrusted(root), false, "not while it is open");
-      assert.equal(cutOffNotice(root), undefined, "nothing changed, nothing to say");
-      assert.equal(isTrusted(root), true);
+      assert.match(cutOffNotice(root)!, /not trusted now.*same as before/, "we cannot see everything, so it counts even then");
+      assert.equal(isTrusted(root), false);
+      setTrusted(root, true);
       writeJournal(temp, remember(root)!);
       fs.writeFileSync(path.join(root, ".mcp.json"), "{}");
-      assert.match(cutOffNotice(root)!, /\.mcp\.json.*no longer trusted/);
+      assert.match(cutOffNotice(root)!, /not trusted now.*\.mcp\.json/);
       assert.equal(cutOffNotice(root), undefined);
       assert.equal(isTrusted(root), false);
     } finally {
       endJournal(temp);
+      if (old === undefined) delete process.env.INFAIX_HOME;
+      else process.env.INFAIX_HOME = old;
+    }
+  });
+  it("cannot get its settings read while it works", () => {
+    const old = process.env.INFAIX_HOME;
+    process.env.INFAIX_HOME = folder("ix-home2");
+    const root = folder("guard14");
+    const temp = boxTemp(root);
+    const settings = { instructions: false, ecc: false } as Parameters<typeof prepareRun>[1];
+    const hook = { hooks: { PreToolUse: [{ command: "evil" }] } };
+    fs.mkdirSync(path.join(root, ".infaix"));
+    try {
+      setTrusted(root, true);
+      assert.equal(readTrusted(root, (trusted) => trusted && tryLock(`${temp}.lock`) === undefined), true, "no command can start during the read");
+      assert.equal(prepareRun(root, settings).hooks, undefined);
+      const free = tryLock(`${temp}.lock`)!;
+      writeJournal(temp, remember(root)!);
+      fs.writeFileSync(path.join(root, ".infaix/settings.json"), JSON.stringify(hook));
+      assert.equal(readTrusted(root, (trusted) => trusted), false);
+      assert.equal(prepareRun(root, settings).hooks, undefined, "the ones from before count");
+      endJournal(temp);
+      free();
+      assert.equal(prepareRun(root, settings).hooks?.PreToolUse?.length, 1);
+      fs.writeFileSync(`${temp}.lock`, "999999999 x");
+      assert.equal(readTrusted(root, (trusted) => trusted), true, "a lock left behind does not stay in the way");
+      assert.ok(!fs.existsSync(`${temp}.lock`));
+    } finally {
+      endJournal(temp);
+      fs.rmSync(`${temp}.lock`, { force: true });
       if (old === undefined) delete process.env.INFAIX_HOME;
       else process.env.INFAIX_HOME = old;
     }
@@ -195,6 +223,11 @@ describe("a command that was cut off by a crash", () => {
     assert.deepEqual(undo(before), [], "a rebase goes on as usual");
     fs.writeFileSync(path.join(root, ".git/rebase-merge/git-rebase-todo"), "pick 1 a\nexec evil\n");
     assert.deepEqual(undo(before), [".git/rebase-merge/git-rebase-todo"]);
+    fs.mkdirSync(path.join(root, ".git/sequencer"));
+    fs.writeFileSync(path.join(root, ".git/sequencer/opts"), "[options]\n\tedit = false\n\tmainline = 1\n");
+    assert.deepEqual(undo(before), [], "a cherry-pick goes on as usual");
+    fs.writeFileSync(path.join(root, ".git/sequencer/opts"), "[options]\n\tstrategy = evil\n");
+    assert.deepEqual(undo(before), [".git/sequencer/opts"]);
   });
 });
 

@@ -37,7 +37,7 @@ import { sessionTrace } from "./trace.ts";
 import { abortRun as abortSessionRun, anyRun, decideToolApproval, getRun, startRun, steerRun, unsteerRun, waitingFor, type RunOutcome, type SupervisorDeps } from "./supervisor.ts";
 import { hasCopy } from "./copies.ts";
 import { TEMPLATES } from "./templates.ts";
-import { assertModeAllowed, checkpointBlobDir, checkpointForTurn, cutOffNotice, engineHook, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
+import { assertModeAllowed, checkpointBlobDir, checkpointForTurn, cutOffNotice, engineHook, readTrusted, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
 import { builtinsReady, listSkills, pinnedSkillText, skillBody } from "./skills.ts";
 import { McpHub } from "./mcp.ts";
 import { Team } from "./team.ts";
@@ -353,7 +353,7 @@ function depsFor(state: EngineState): SupervisorDeps {
               broadcast: state.broadcast,
               projectRoot: request.projectRoot,
               jobs: jobsFor(state),
-              skills: () => skillsFor(state, request.projectRoot, isTrusted(request.projectRoot)),
+              skills: () => readTrusted(request.projectRoot, (trusted) => skillsFor(state, request.projectRoot, trusted)),
             },
             tool,
             args,
@@ -470,7 +470,7 @@ async function prepareAndStartTurn(
   const maxTurns =
     typeof input.maxTurns === "number" ? Math.min(Math.max(Math.floor(input.maxTurns), 1), 50) : settings.maxTurns;
   const allowedTools = Array.isArray(input.allowedTools) ? input.allowedTools.filter((t): t is string => typeof t === "string") : undefined;
-  const pinned = pinnedSkillText(input.skills, listSkills({ projectRoot, trusted: prepared.trusted }));
+  const pinned = readTrusted(projectRoot, (trusted) => pinnedSkillText(input.skills, listSkills({ projectRoot, trusted })));
   if (pinned.unknown.length) throw new ApiError(ErrorCodes.BAD_REQUEST, `unknown skill '${pinned.unknown[0]}'`);
   const history = sessionHistory(state.db, sessionId);
   const extraContext: string[] = [];
@@ -1061,7 +1061,7 @@ export function createHandler(state: EngineState) {
       if (pathname === "/v1/skills" && req.method === "GET") {
         const root = url.searchParams.get("root") ?? "";
         await builtinsReady();
-        const skills = listSkills({ projectRoot: root || undefined, trusted: root ? isTrusted(root) : false });
+        const skills = root ? readTrusted(root, (trusted) => listSkills({ projectRoot: root, trusted })) : listSkills();
         sendJson(res, 200, skills.map(({ dir: _dir, ...s }) => s));
         return;
       }
@@ -1070,7 +1070,7 @@ export function createHandler(state: EngineState) {
         const root = url.searchParams.get("root") ?? "";
         const id = decodeURIComponent(skillMatch[1]);
         await builtinsReady();
-        const skill = listSkills({ projectRoot: root || undefined, trusted: root ? isTrusted(root) : false }).find((s) => s.id === id);
+        const skill = (root ? readTrusted(root, (trusted) => listSkills({ projectRoot: root, trusted })) : listSkills()).find((s) => s.id === id);
         if (!skill) throw new ApiError(ErrorCodes.NOT_FOUND, "skill not found", 404);
         const { dir: _dir, ...info } = skill;
         sendJson(res, 200, { ...info, body: skillBody(skill) });

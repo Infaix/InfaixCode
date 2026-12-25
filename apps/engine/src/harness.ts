@@ -24,7 +24,7 @@ import {
 import type { Db } from "#store";
 import { boxTemp, dataPath, infaixHome, killTree, readJson, shellCommand, writeJson } from "#platform";
 import { evaluateTool } from "#security";
-import { boxState, changedSince, endJournal, runHooks } from "#runtime";
+import { boxState, changedSince, endJournal, holdBox, runHooks } from "#runtime";
 import type { HookConfig, HookEvent } from "#runtime";
 import { loadInstructionSet } from "./instructions.ts";
 import { loadSettings } from "./settings.ts";
@@ -153,7 +153,7 @@ async function handleGlobalRoute(ctx: HarnessRouteContext, req: IncomingMessage,
     }
     const root = projectRootParam(url);
     await builtinsReady();
-    const { commands } = loadCommandsWithErrors({ projectRoot: root, userConfigDir: infaixHome(), includeProject: isTrusted(root) });
+    const { commands } = readTrusted(root, (includeProject) => loadCommandsWithErrors({ projectRoot: root, userConfigDir: infaixHome(), includeProject }));
     const custom = [...commands.values(), ...(ctx.getSettings().ecc ? eccCommands().values() : [])].map((c) => ({ name: `/${c.name}`, description: c.description, argumentHint: c.argumentHint, source: c.scope }));
     sendJson(res, 200, [...builtins, ...custom]);
     return true;
@@ -259,9 +259,9 @@ async function handleSessionExtras(
     const body = await ctx.readBody(req);
     const name = typeof body.name === "string" ? body.name.replace(/^\//, "") : "";
     await builtinsReady();
-    const trusted = isTrusted(project.rootPath);
-    const { commands } = loadCommandsWithErrors({ projectRoot: project.rootPath, userConfigDir: infaixHome(), includeProject: trusted });
+    const { trusted, commands } = readTrusted(project.rootPath, (includeProject) => ({ trusted: includeProject, commands: loadCommandsWithErrors({ projectRoot: project.rootPath, userConfigDir: infaixHome(), includeProject }).commands }));
     const def = commands.get(name) ?? (ctx.getSettings().ecc ? eccCommands().get(name) : undefined);
+    if (!def && !trusted && isTrusted(project.rootPath)) throw new ApiError(ErrorCodes.CONFLICT, BUSY, 409);
     if (!def) throw new ApiError(ErrorCodes.NOT_FOUND, `unknown command '/${name}'`, 404);
     const settings = ctx.getSettings();
     const prepared = prepareRun(project.rootPath, settings);
@@ -295,14 +295,29 @@ export interface PreparedRun {
 /** The last settings of each project that no sandboxed command could have touched. */
 const believed = new Map<string, PreparedRun>();
 
+const BUSY = "A command is running in this project's sandbox. Try again when it has finished";
+
+/**
+ * Reads what a project decides, settings and hooks and commands, with no sandboxed command at work: one could have
+ * written them just now, before the clean-up. `read` gets whether it may believe the project's own files.
+ */
+export function readTrusted<T>(projectRoot: string, read: (trusted: boolean) => T): T {
+  const free = isTrusted(projectRoot) ? holdBox(boxTemp(projectRoot)) : undefined;
+  try {
+    return read(Boolean(free));
+  } finally {
+    free?.();
+  }
+}
+
 export function prepareRun(projectRoot: string, dbSettings: Settings, cli?: InfaixSettings): PreparedRun {
-  const prepared = readProject(projectRoot, dbSettings, cli);
+  const trusted = isTrusted(projectRoot);
   // All that the result depends on besides the files.
-  const key = JSON.stringify([projectRoot, prepared.trusted, dbSettings.ecc, dbSettings.instructions, cli]);
-  // Asked after reading: a command that began before could have written what was just read, hooks included.
-  if (prepared.trusted && boxState(boxTemp(projectRoot)) === "working") {
+  const key = JSON.stringify([projectRoot, trusted, dbSettings.ecc, dbSettings.instructions, cli]);
+  const prepared = readTrusted(projectRoot, (quiet) => (quiet || !trusted ? readProject(projectRoot, dbSettings, cli) : undefined));
+  if (!prepared) {
     const before = believed.get(key) ?? [...believed].reverse().find(([known]) => known.startsWith(JSON.stringify([projectRoot, true]).slice(0, -1)))?.[1];
-    if (!before) throw new ApiError(ErrorCodes.CONFLICT, "A command is running in this project's sandbox. Try again when it has finished", 409);
+    if (!before) throw new ApiError(ErrorCodes.CONFLICT, BUSY, 409);
     return before;
   }
   if (believed.size > 200) believed.clear();
@@ -312,18 +327,19 @@ export function prepareRun(projectRoot: string, dbSettings: Settings, cli?: Infa
 }
 
 /**
- * After a crash in the middle of a sandboxed command: what to tell the user, once. The project loses its trust, so
- * nothing in it runs by itself until they have looked. No file is changed.
+ * After a crash in the middle of a sandboxed command: what to tell the user, once. The project always loses its trust,
+ * because we cannot see everything the command may have left. No file is changed.
  */
 export function cutOffNotice(projectRoot: string): string | undefined {
   const temp = boxTemp(projectRoot);
   if (boxState(temp) !== "cut off") return undefined;
   const changed = changedSince(temp);
-  if (changed.length) setTrusted(projectRoot, false);
+  if (changed) setTrusted(projectRoot, false);
   endJournal(temp);
-  if (!changed.length) return undefined;
+  if (!changed) return undefined;
   const more = changed.length > 8 ? ` and ${changed.length - 8} more` : "";
-  return `A command in the sandbox was cut off, and these files are different since it began: ${changed.slice(0, 8).join(", ")}${more}. They can make programs start, and it may have been you or the command. Nothing was changed back, but this folder is no longer trusted. Look at them, trust the folder again in Settings, and send your message once more.`;
+  const seen = changed.length ? `These files are different since it began, by you or by the command: ${changed.slice(0, 8).join(", ")}${more}.` : "The settings we can check are the same as before.";
+  return `A command in the sandbox was cut off before we could clean up after it, so this folder is not trusted now. ${seen} Nothing was changed back. Look at your Git hooks and tool settings, also in repositories inside this one. Then trust the folder again in Settings and send your message once more.`;
 }
 
 function readProject(projectRoot: string, dbSettings: Settings, cli?: InfaixSettings): PreparedRun {
@@ -379,9 +395,7 @@ export function subagentRunner(
   return async (parent, task) => {
     const agents = new Map([
       ...(getSettings(db).ecc ? eccAgents() : []),
-      ...[...loadSubagents({ projectRoot: parent.projectRoot, userConfigDir: infaixHome() })].filter(
-        ([, def]) => def.scope === "user" || isTrusted(parent.projectRoot),
-      ),
+      ...readTrusted(parent.projectRoot, (trusted) => [...loadSubagents({ projectRoot: parent.projectRoot, userConfigDir: infaixHome() })].filter(([, def]) => def.scope === "user" || trusted)),
     ]);
     const result = await runTask(
       { subagent: task.subagent, prompt: task.prompt },
