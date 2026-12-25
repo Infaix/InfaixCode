@@ -2461,7 +2461,7 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     } else if app.running { &[("Esc", "stop"), ("Ctrl+O", "full output")] } else { &[("Ctrl+P", "commands"), ("Ctrl+O", "full output")] };
     let mut right = Vec::new();
     if geo.home {
-        right.push(Span::styled("infaix 0.1.0 ", Style::default().fg(p.muted)));
+        right.push(Span::styled(concat!("infaix ", env!("CARGO_PKG_VERSION"), " "), Style::default().fg(p.muted)));
     } else {
         for (key, what) in hints {
             right.push(Span::styled(key.to_string(), Style::default().fg(p.paper)));

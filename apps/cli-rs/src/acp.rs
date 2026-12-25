@@ -95,7 +95,7 @@ fn initialize_result() -> Value {
             "promptCapabilities": { "image": false, "audio": false, "embeddedContext": false },
             "mcpCapabilities": { "http": false, "sse": false }
         },
-        "agentInfo": { "name": "infaix", "title": "InfaixCode", "version": "0.1.0" },
+        "agentInfo": { "name": "infaix", "title": "InfaixCode", "version": env!("CARGO_PKG_VERSION") },
         "authMethods": []
     })
 }

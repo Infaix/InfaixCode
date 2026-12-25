@@ -194,6 +194,7 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **What was built:** `apps/updater` fetches, fast-forwards and runs `cargo build --locked`. It trusts whatever the configured remote branch holds, so anyone who can push there can run code on every updated computer. Data is backed up first, keys are not copied.
 - **Options:** (a) keep this for a one-person project; (b) only accept signed commits or tags; (c) signed release downloads (needs code signing for Windows and a Mac).
 - **Recommendation:** (a) now, (c) before anyone else uses the app. **Status:** open.
+- **Built since (2026-12-25), after Cedric asked for an installable app:** (c) for Windows. Installed copies take only releases signed with an Ed25519 update key (`apps/updater/src/release.ts`, `docs/RELEASING.md`). Checkouts still use (a). Cedric makes and keeps the key; a Windows certificate is optional and missing.
 
 ### OD-30 — Tool servers (MCP) run outside a sandbox
 - **Issue:** Cedric asked for Playwright and other tools. A tool server is a program that runs with the user's rights; there is no sandbox (OD-21, OD-27).
@@ -251,3 +252,10 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Terms:** Anthropic does not allow other products to offer Claude login or its plan limits without approval. Starting your own Claude Code for yourself is not clearly covered either way, so it has to be settled before friends or the public get this part.
 - **Options:** (a) keep for own use; (b) leave Claude Code out until Anthropic answers; (c) only API keys for Claude.
 - **Recommendation:** (a) now, (b) before the first release to others. **Status:** open.
+
+---
+
+### OD-39 — The repository has no licence
+- **Issue:** the repository is public and v1.0.0 can be installed by anybody, but there is no `LICENSE` file, so nobody is told what they may do with InfaixCode. The Rust packages, Node, the fonts, ECC and the skills inside the installer all allow shipping it; their texts are in `licenses\` of the program folder.
+- **Options:** (a) an open licence such as MIT or Apache-2.0; (b) a licence that lets people use it but not sell or change it; (c) no licence, and keep releases to people Cedric knows.
+- **Recommendation:** decide before the first public release. The installer shows the file as soon as it is there. **Status:** open.

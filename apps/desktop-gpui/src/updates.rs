@@ -1,7 +1,7 @@
 //! The update button. The work is done by apps/updater, a separate program, so it can stop the engine and replace this app.
 //! Sessions, settings, keys and spend records are in the InfaixCode home and are not part of an update.
 use super::*;
-use crate::discovery::{find_repo_root, node};
+use crate::discovery::{find_repo_root, installed, node};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -19,6 +19,8 @@ pub(crate) enum Update {
     Working(String),
     Ready,
     Restarting,
+    /// The installer waits for this app to close, and opens the new one.
+    Installing,
     Failed(String),
 }
 
@@ -46,9 +48,13 @@ fn read_line(line: &str, last: &Update) -> Option<Update> {
     }
     if let Some(result) = data.get("result") {
         if result.get("backup").is_some() {
-            return Some(Update::Restarting);
+            let installer = result.get("installer").and_then(Value::as_bool) == Some(true);
+            return Some(if installer { Update::Installing } else { Update::Restarting });
         }
         let titles = result.get("commits").and_then(Value::as_array).into_iter().flatten().map(|row| worker_text(row, "title")).collect::<Vec<_>>();
+        if result.get("failed").and_then(Value::as_bool) == Some(true) {
+            return Some(Update::Failed(worker_text(result, "reason")));
+        }
         return Some(match result.get("state").and_then(Value::as_str) {
             Some("available") => Update::Available(titles),
             Some("blocked") => Update::Blocked(worker_text(result, "reason")),
@@ -62,6 +68,7 @@ fn read_line(line: &str, last: &Update) -> Option<Update> {
         "download" => format!("Getting {detail}"),
         "build" => detail,
         "undo" => "Going back to the version you had".into(),
+        "verify" => detail,
         "stop" => "Stopping the engine".into(),
         "backup" => "Backing up your data".into(),
         _ => return None,
@@ -116,7 +123,7 @@ fn run(command: &'static str) -> Receiver<Update> {
 
 impl Shell {
     pub(crate) fn check_update(&mut self) {
-        if !matches!(self.updates.state, Update::Checking | Update::Working(_) | Update::Ready | Update::Restarting) {
+        if !matches!(self.updates.state, Update::Checking | Update::Working(_) | Update::Ready | Update::Restarting | Update::Installing) {
             self.updates.state = Update::Checking;
             self.updates.lines = Some(run("check"));
         }
@@ -190,6 +197,9 @@ impl Shell {
         if let Update::Failed(err) = &last {
             self.toast(format!("Update: {err}"), Tone::Danger);
         }
+        if last == Update::Installing {
+            cx.quit();
+        }
         if last == Update::Restarting {
             let started = self.updates.program.as_ref().map(|program| Command::new(program).current_dir(&self.project_root).spawn());
             match started {
@@ -203,7 +213,7 @@ impl Shell {
 
     /// Only there when it has something to do.
     pub(crate) fn update_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let installing = matches!(self.updates.state, Update::Working(_) | Update::Ready | Update::Restarting);
+        let installing = matches!(self.updates.state, Update::Working(_) | Update::Ready | Update::Restarting | Update::Installing);
         if self.updates.stopping.is_some() {
             return Some(div().text_size(px(12.)).text_color(t.muted).child("Restarting the engine").into_any_element());
         }
@@ -213,7 +223,7 @@ impl Shell {
                 ghost(t, "old-engine", "Restart engine")
                     .border_color(t.accent)
                     .text_color(t.accent)
-                    .tooltip(tip(t, "The engine still runs an older version. Your chats and settings stay."))
+                    .tooltip(tip(t, "The engine belongs to another version or copy of InfaixCode. Your chats and settings stay."))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.stop_old_engine(false);
                         cx.notify();
@@ -244,15 +254,20 @@ impl Shell {
 
     pub(crate) fn update_setting(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.updates.state;
+        let release = installed().is_some();
         let (text, color) = match state {
+            Update::Unknown if release => ("Looks for a new release on GitHub.".to_string(), t.muted),
             Update::Unknown => ("Compares this copy with the InfaixCode repository on GitHub.".to_string(), t.muted),
             Update::Checking => ("Looking for a new version.".into(), t.muted),
             Update::Current => ("You have the latest version.".into(), t.ok),
+            Update::Available(_) if release => ("A new version is ready to download.".into(), t.text),
             Update::Available(titles) => (format!("{} new {} on GitHub.", titles.len(), if titles.len() == 1 { "change" } else { "changes" }), t.text),
             Update::Blocked(why) => (why.clone(), t.danger),
+            Update::Working(step) if release => (format!("{step}. You can keep working."), t.muted),
             Update::Working(step) => (format!("{step}. The first build of a new version takes a few minutes; you can keep working."), t.muted),
+            Update::Ready if release => ("The new version is downloaded and checked. Restart to install it.".into(), t.ok),
             Update::Ready => ("The new version is built. Restart to use it.".into(), t.ok),
-            Update::Restarting => ("Restarting.".into(), t.muted),
+            Update::Restarting | Update::Installing => ("Restarting.".into(), t.muted),
             Update::Failed(err) => (err.clone(), t.danger),
         };
         let titles = match state {
@@ -268,7 +283,7 @@ impl Shell {
                 this.restart_updated(cx);
                 cx.notify();
             })),
-            Update::Checking | Update::Working(_) | Update::Restarting => primary(t, "update-busy", "Please wait", false),
+            Update::Checking | Update::Working(_) | Update::Restarting | Update::Installing => primary(t, "update-busy", "Please wait", false),
             _ => ghost(t, "update-check", "Check for updates").on_click(cx.listener(|this, _, _, cx| {
                 this.check_update();
                 cx.notify();
@@ -320,11 +335,13 @@ mod tests {
         let found = r#"{"result":{"state":"available","commits":[{"id":"1","title":"Better editor"}]}}"#;
         assert_eq!(read_line(found, &start), Some(Update::Available(vec!["Better editor".into()])));
         assert_eq!(read_line(r#"{"result":{"state":"blocked","reason":"why","commits":[]}}"#, &start), Some(Update::Blocked("why".into())));
+        assert_eq!(read_line(r#"{"result":{"state":"blocked","failed":true,"reason":"why","commits":[]}}"#, &start), Some(Update::Failed("why".into())));
         assert_eq!(read_line(r#"{"result":{"state":"current","commits":[]}}"#, &start), Some(Update::Current));
         let building = read_line(r#"{"step":"build","detail":"Building the desktop app"}"#, &start).unwrap();
         assert_eq!(building, Update::Working("Building the desktop app".into()));
         assert_eq!(read_line(r#"{"result":{"state":"current","commits":[{"id":"1","title":"x"}]}}"#, &building), Some(Update::Ready));
         assert_eq!(read_line(r#"{"result":{"backup":"x"}}"#, &building), Some(Update::Restarting));
+        assert_eq!(read_line(r#"{"result":{"backup":"x","installer":true}}"#, &building), Some(Update::Installing));
         assert_eq!(read_line(r#"{"error":"no"}"#, &building), Some(Update::Failed("no".into())));
         assert_eq!(read_line("noise", &start), None);
     }

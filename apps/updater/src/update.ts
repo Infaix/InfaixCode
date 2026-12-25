@@ -17,6 +17,8 @@ export interface UpdateState {
   commits: Array<{ id: string; title: string }>;
   /** Files you changed that stay as they are. */
   localEdits: number;
+  /** An installed update did not finish. Told once. */
+  failed?: boolean;
 }
 
 export type Report = (step: string, detail?: string) => void;
@@ -296,7 +298,7 @@ function copyDatabase(file: string, target: string): void {
   fs.chmodSync(target, 0o600);
 }
 
-function recorded(name: string): { pid?: number; port?: number; token?: string } {
+export function recorded(name: string): { pid?: number; port?: number; token?: string; root?: string } {
   try {
     return JSON.parse(fs.readFileSync(dataPath("run", name), "utf8"));
   } catch {
@@ -343,7 +345,7 @@ export async function finish(label: string, report: Report): Promise<string> {
 }
 
 /** Is our own program there? Another one on the same port does not count. Too busy to say so is a reason to stop, not to guess. */
-async function answers(port: number | undefined, service: string, tries = 4): Promise<boolean> {
+export async function answers(port: number | undefined, service: string, tries = 4): Promise<boolean> {
   if (port === undefined) return false;
   for (let left = tries; left > 0; left--) {
     try {

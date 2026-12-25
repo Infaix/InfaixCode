@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createEvent } from "#contracts";
 import type { HistoryMessage, OutsideAgent } from "#contracts";
-import { isSecretPath, isWindows, killTree, startable } from "#platform";
+import { isSecretPath, isWindows, killTree, startable, VERSION } from "#platform";
 import { evaluateTool, redactSecrets, resolveWithin } from "#security";
 import { visibleText } from "./approval-text.ts";
 import type { AgentRunOptions } from "./types.ts";
@@ -395,7 +395,7 @@ async function codex(turn: Turn, prompt: string): Promise<void> {
       else if (method === "thread/tokenUsage/updated") usageOf(turn, Number(params.tokenUsage?.last?.inputTokens ?? 0), Number(params.tokenUsage?.last?.outputTokens ?? 0));
       else if (method === "turn/completed") params.turn?.status === "failed" ? fail(new Error(text(params.turn.error?.message) ?? (problem || "Codex could not finish"))) : done();
     };
-    await lines.request("initialize", { clientInfo: { name: "infaixcode", title: "InfaixCode", version: "0.1.0" } }, START_MS);
+    await lines.request("initialize", { clientInfo: { name: "infaixcode", title: "InfaixCode", version: VERSION } }, START_MS);
     lines.notify("initialized", {});
     const settings = { cwd: options.projectRoot, model: agent.model ?? null, approvalPolicy: "untrusted", sandbox: options.mode === "plan" ? "read-only" : "workspace-write" };
     const started = agent.resume ? await lines.request("thread/resume", { threadId: agent.resume, ...settings }, START_MS).catch(() => undefined) : undefined;
@@ -460,7 +460,7 @@ async function acp(turn: Turn, prompt: string): Promise<void> {
       turn.begin(key, wish.tool === "other" ? wish.name : wish.tool, { path: wish.paths?.join(", ") || undefined, command: wish.command, url: wish.url, title: call.title });
       if (call.status === "completed" || call.status === "failed") turn.end(key, call.status === "completed", words(call.content) || (wish.change ?? ""));
     };
-    const hello = await lines.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "InfaixCode", title: "InfaixCode", version: "0.1.0" } }, START_MS).catch(failed);
+    const hello = await lines.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: { name: "InfaixCode", title: "InfaixCode", version: VERSION } }, START_MS).catch(failed);
     const can = hello.agentCapabilities ?? {};
     const where = { cwd: options.projectRoot, mcpServers: [] };
     const way = agent.resume ? (can.sessionCapabilities?.resume ? "session/resume" : can.loadSession ? "session/load" : undefined) : undefined;

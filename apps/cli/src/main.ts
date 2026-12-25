@@ -5,6 +5,7 @@ import { ensureEngine, EngineClient } from "./client.ts";
 import { formatApproval, runRepl } from "./ui.ts";
 import { runHeadless } from "./headless.ts";
 import { parseSessionArgs, parseHeadlessArgs } from "./args.ts";
+import { VERSION } from "#platform";
 
 function parseFlags(args: string[]): { flags: Record<string, string | boolean>; positional: string[] } {
   const flags: Record<string, string | boolean> = {};
@@ -328,7 +329,7 @@ Headless options:
     }
 
     case "version": {
-      console.log("0.1.0");
+      console.log(VERSION);
       return 0;
     }
     default: {

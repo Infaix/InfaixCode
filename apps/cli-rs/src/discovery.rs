@@ -75,6 +75,10 @@ pub fn health_ok(port: u16) -> bool {
 /// Node by its name, or where Mac and Linux installers put it: an app opened from the Dock has no shell PATH.
 pub fn node() -> PathBuf {
     let name = if cfg!(windows) { "node.exe" } else { "node" };
+    // An installed copy brings its own.
+    if let Some(own) = find_repo_root().map(|root| root.join("runtime").join(name)).filter(|path| path.is_file()) {
+        return own;
+    }
     let on_path = env::var_os("PATH").is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(name).is_file()));
     let places = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
     match places.iter().map(PathBuf::from).find(|path| !on_path && path.is_file()) {
@@ -83,13 +87,22 @@ pub fn node() -> PathBuf {
     }
 }
 
+/// The app folder, when the Windows installer put this program there. A checkout has no release.json.
+pub fn installed() -> Option<PathBuf> {
+    let dir = env::current_exe().ok()?.parent()?.to_path_buf();
+    dir.join("release.json").is_file().then_some(dir)
+}
+
 /// Only where this program was built or put. Never the current folder: a project there could bring its own engine.
 pub fn find_repo_root() -> Option<PathBuf> {
     let mut starts = Vec::new();
     if let Ok(exe) = env::current_exe() {
         starts.push(exe);
     }
-    starts.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    // A damaged install must not go looking where the build computer had its source.
+    if installed().is_none() {
+        starts.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    }
     for start in starts {
         let mut dir = if start.is_file() {
             start.parent()?.to_path_buf()

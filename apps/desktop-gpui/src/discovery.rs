@@ -17,6 +17,11 @@ pub struct Discovery {
     pub pid: u32,
     pub port: u16,
     pub token: String,
+    #[serde(default)]
+    pub version: String,
+    /// The folder it runs from. Engines from before 1.0.0 do not say.
+    #[serde(default)]
+    pub root: Option<PathBuf>,
 }
 
 pub fn infaix_home() -> PathBuf {
@@ -76,6 +81,10 @@ pub fn health_ok(port: u16) -> bool {
 /// Node by its name, or where Mac and Linux installers put it: an app opened from the Dock has no shell PATH.
 pub fn node() -> PathBuf {
     let name = if cfg!(windows) { "node.exe" } else { "node" };
+    // An installed copy brings its own.
+    if let Some(own) = find_repo_root().map(|root| root.join("runtime").join(name)).filter(|path| path.is_file()) {
+        return own;
+    }
     let on_path = env::var_os("PATH").is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(name).is_file()));
     let places = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"];
     match places.iter().map(PathBuf::from).find(|path| !on_path && path.is_file()) {
@@ -84,13 +93,22 @@ pub fn node() -> PathBuf {
     }
 }
 
+/// The app folder, when the Windows installer put this program there. A checkout has no release.json.
+pub fn installed() -> Option<PathBuf> {
+    let dir = env::current_exe().ok()?.parent()?.to_path_buf();
+    dir.join("release.json").is_file().then_some(dir)
+}
+
 /// Only where this program was built or put. Never the current folder: a project there could bring its own engine.
 pub fn find_repo_root() -> Option<PathBuf> {
     let mut starts = Vec::new();
     if let Ok(exe) = env::current_exe() {
         starts.push(exe);
     }
-    starts.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    // A damaged install must not go looking where the build computer had its source.
+    if installed().is_none() {
+        starts.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    }
     for start in starts {
         let mut dir = if start.is_file() {
             start.parent()?.to_path_buf()
@@ -163,6 +181,17 @@ fn spawn_engine(repo_root: &Path) -> Result<std::process::Child, String> {
     }
 }
 
+/// The last error in the engine's log, for people who will not open the file.
+fn last_words(log: &Path) -> Option<String> {
+    let text = fs::read(log).ok()?;
+    let end = String::from_utf8_lossy(&text[text.len().saturating_sub(4000)..]).into_owned();
+    let line = end.lines().rev().map(str::trim).find(|line| line.to_lowercase().contains("error") || line.contains("newer than this build"))?;
+    if line.contains("newer than this build") {
+        return Some("Your data was last used by a newer InfaixCode. Install the newest version.".into());
+    }
+    Some(line.chars().take(200).collect())
+}
+
 /// The newest change to the code that the engine and gate load once, when they start.
 fn newest_code(repo: &Path) -> Option<SystemTime> {
     let mut dirs = vec![repo.join("apps/engine/src"), repo.join("apps/gate/src")];
@@ -192,8 +221,18 @@ fn older_than_code(run: &Path, repo: &Path) -> bool {
         .any(|started| code.duration_since(started).is_ok_and(|gap| gap > Duration::from_secs(2)))
 }
 
+/// Another copy's engine, for instance that of a checkout while this is the installed app, or one of another version.
+fn is_other(engine: &Discovery, root: &Path) -> bool {
+    let same = |left: &Path, right: &Path| left.canonicalize().ok().zip(right.canonicalize().ok()).is_some_and(|(left, right)| left == right);
+    engine.version != env!("CARGO_PKG_VERSION") || engine.root.as_deref().is_some_and(|other| !same(other, root))
+}
+
 pub fn engine_is_old() -> bool {
-    find_repo_root().is_some_and(|repo| older_than_code(&infaix_home().join("run"), &repo))
+    let Some(repo) = find_repo_root() else { return false };
+    if installed().is_some() {
+        return read_discovery().is_some_and(|engine| is_other(&engine, &repo));
+    }
+    older_than_code(&infaix_home().join("run"), &repo)
 }
 
 pub fn ensure_engine() -> Result<Discovery, String> {
@@ -220,7 +259,7 @@ pub fn ensure_engine() -> Result<Discovery, String> {
         }
         thread::sleep(Duration::from_millis(200));
     }
-    Err(format!("What went wrong is at the end of {}", log_path().display()))
+    Err(format!("{}The whole story is in {}", last_words(&log_path()).map(|line| format!("{line} ")).unwrap_or_default(), log_path().display()))
 }
 
 #[cfg(test)]
@@ -231,6 +270,25 @@ mod tests {
     fn discovery_path_ends_with_engine_json() {
         let path = discovery_path();
         assert!(path.ends_with("engine.json"));
+    }
+
+    #[test]
+    fn tells_the_engine_of_another_copy_apart() {
+        let here = env::temp_dir();
+        let engine = |version: &str, root: Option<PathBuf>| Discovery { pid: 1, port: 1, token: "t".into(), version: version.into(), root };
+        assert!(!is_other(&engine(env!("CARGO_PKG_VERSION"), Some(here.join("."))), &here));
+        assert!(is_other(&engine(env!("CARGO_PKG_VERSION"), Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")))), &here));
+        assert!(is_other(&engine("0.1.0", None), &here));
+    }
+
+    #[test]
+    fn says_what_the_engine_said_last() {
+        let log = env::temp_dir().join(format!("infaix-log-{}", std::process::id()));
+        fs::write(&log, "all good\nError: database schema 9 is newer than this build knows (7)\n    at x\n").unwrap();
+        assert!(last_words(&log).unwrap().contains("newer InfaixCode"));
+        fs::write(&log, "fine\nError: port taken\n    at y\n").unwrap();
+        assert_eq!(last_words(&log).unwrap(), "Error: port taken");
+        let _ = fs::remove_file(log);
     }
 
     #[test]

@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ApiError, ErrorCodes, createEvent } from "#contracts";
 import type { InfaixEvent, McpTool } from "#contracts";
-import { dataPath, isWindows, killTree, keepWhole, readJsonOrSetAside, shellCommand, writeJson } from "#platform";
+import { dataPath, isWindows, killTree, keepWhole, readJsonOrSetAside, shellCommand, writeJson, VERSION, findCommand } from "#platform";
 import { redactSecrets } from "#security";
 import { cleanEnv } from "./supervisor.ts";
 
@@ -58,6 +58,8 @@ function program(command: string, args: string[]): { file: string; args: string[
     const base = path.dirname(process.execPath);
     const cli = [path.join(base, "node_modules/npm/bin/npx-cli.js"), path.join(base, "../lib/node_modules/npm/bin/npx-cli.js")].find((file) => fs.existsSync(file));
     if (cli) return { file: process.execPath, args: [cli, ...args] };
+    // An installed copy brings Node, but not npm with it.
+    if (!findCommand("npx")) throw new Error("This tool server is downloaded with npm, which is not on this computer. Install Node.js from nodejs.org, then turn it on again.");
   }
   if (isWindows() && !/\.(exe|com)$/i.test(command)) {
     // cmd reads these characters as its own, even inside quotes.
@@ -149,7 +151,7 @@ class Connection {
   }
 
   async open(): Promise<void> {
-    await this.request("initialize", { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: "infaixcode", version: "0.1.0" } }, START_MS);
+    await this.request("initialize", { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: "infaixcode", version: VERSION } }, START_MS);
     this.write({ jsonrpc: "2.0", method: "notifications/initialized" });
     let cursor: unknown;
     let pages = 0;

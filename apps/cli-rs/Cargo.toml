@@ -1,6 +1,6 @@
 [package]
 name = "infaix-cli"
-version = "0.1.0"
+version = "1.0.0"
 description = "InfaixCode Rust CLI and TUI client"
 authors = ["Infaix"]
 edition = "2021"

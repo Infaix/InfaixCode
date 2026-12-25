@@ -3,6 +3,8 @@
 //!
 //! Engine I/O runs on `worker`; this file only renders state and turns input into `Cmd`s.
 //! Motion lives in `motion` and is time based: frames are requested only while something moves.
+// No console window behind the app when it is started from a shortcut.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod agent_edits;
 mod agents_view;
 mod chats;
@@ -2546,13 +2548,36 @@ impl Shell {
 
 }
 
+/// The project to open. An installed app that is started from a shortcut gets a folder that is no project, such as your
+/// whole home folder. It then opens what was open last, or a new folder of its own in Documents.
+fn start_folder(given: Option<std::path::PathBuf>, last: &str, installed: Option<&std::path::Path>) -> String {
+    use std::path::{Path, PathBuf};
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let Some(app) = installed else { return given.as_deref().map(text).unwrap_or_else(|| ".".into()) };
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
+    let shared = |path: &Path| {
+        path == home || path.parent().is_none() || path.starts_with(app.parent().unwrap_or(app)) || std::env::var_os("SystemRoot").is_some_and(|windows| path.starts_with(windows))
+    };
+    if let Some(path) = given.filter(|path| !shared(path)) {
+        return text(&path);
+    }
+    let last = PathBuf::from(last);
+    if last.is_absolute() && last.is_dir() && !shared(&last) {
+        return text(&last);
+    }
+    let fresh = home.join("Documents").join("InfaixCode");
+    if std::fs::create_dir_all(&fresh).is_ok() { text(&fresh) } else { text(&home) }
+}
+
 fn main() {
-    let project_root = std::env::current_dir()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| ".".into());
     let reduced = std::env::var("INFAIX_REDUCED_MOTION").is_ok_and(|value| value == "1");
 
-    let (prefs, prefs_warning) = Prefs::load();
+    let (mut prefs, prefs_warning) = Prefs::load();
+    let project_root = start_folder(std::env::current_dir().ok(), &prefs.last_folder, discovery::installed().as_deref());
+    if prefs.last_folder != project_root {
+        prefs.last_folder = project_root.clone();
+        let _ = prefs.save();
+    }
     let reduced = reduced || prefs.reduced;
 
     application().run(move |cx: &mut App| {
@@ -2884,6 +2909,21 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn a_shortcut_opens_a_project_and_not_the_program_folder() {
+        let dir = std::env::temp_dir().join(format!("infaix-start-{}", std::process::id()));
+        let (app, project) = (dir.join("Programs/InfaixCode/app"), dir.join("project"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let start = |given: &std::path::Path, last: &str| super::start_folder(Some(given.to_path_buf()), last, Some(&app));
+        assert_eq!(start(&project, ""), text(&project));
+        assert_eq!(start(&app, &text(&project)), text(&project));
+        assert_eq!(start(app.parent().unwrap(), &text(&project)), text(&project));
+        assert_eq!(super::start_folder(Some(app.clone()), "", None), text(&app), "a checkout opens what it is given");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn model_row(route: &str, label: &str) -> ModelRow {
         ModelRow { route: route.into(), label: label.into(), free: false, context: None, price_in: None, price_out: None, efforts: Vec::new(), effort_default: None, effort: None }

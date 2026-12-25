@@ -13,6 +13,8 @@ import {
   randomToken,
   readJson,
   writeJson,
+  APP_ROOT,
+  VERSION,
 } from "#platform";
 import { ApiError, ErrorCodes, errorBody, ulid } from "#contracts";
 import { redactSecrets } from "#security";
@@ -50,7 +52,6 @@ import {
 
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.INFAIX_GATE_PORT ?? 4319);
-const VERSION = "0.1.0";
 
 const adminToken =
   process.env.INFAIX_GATE_ADMIN_TOKEN ??
@@ -652,7 +653,7 @@ server.listen(PORT, HOST, () => {
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : PORT;
   ensureDir(dataPath("run"));
-  writeJson(dataPath("run", "gate.json"), { port, pid: process.pid, startedAt: new Date().toISOString() }, { mode: 0o600 });
+  writeJson(dataPath("run", "gate.json"), { port, pid: process.pid, root: APP_ROOT, startedAt: new Date().toISOString() }, { mode: 0o600 });
   console.log(`[gate] listening on http://${HOST}:${port}`);
   autoSync.start();
 });

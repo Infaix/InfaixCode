@@ -1,6 +1,6 @@
 {
   "name": "infaixcode",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "InfaixCode - local AI coding harness (engine + spend gate + worker + CLI + web app)",
@@ -20,6 +20,11 @@
     "engine": "node apps/engine/src/main.ts",
     "gate": "node apps/gate/src/main.ts",
     "cli": "node apps/cli/src/main.ts",
-    "infaix": "node apps/cli/src/main.ts"
+    "infaix": "node apps/cli/src/main.ts",
+    "version:check": "node scripts/release/version.mjs check",
+    "version:set": "node scripts/release/version.mjs set",
+    "release:key": "node scripts/release/key.mjs",
+    "package:windows": "node scripts/release/package.mjs",
+    "test:installer": "node scripts/release/try-installer.mjs"
   }
 }

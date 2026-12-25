@@ -7,6 +7,7 @@ import { isVariant, lmModels, lmRoom, runsElsewhere, tidyVariants } from "./loca
 import type { Fill } from "./validate.ts";
 import { lmLevels, ollamaLevels, openRouterLevels, withLevel } from "./effort.ts";
 import type { Levels } from "./effort.ts";
+import { VERSION } from "#platform";
 
 export interface ProviderModel extends Levels {
   model: string;
@@ -39,7 +40,7 @@ export const DEFAULT_BASE_URLS: Record<string, string> = {
 };
 
 const OPENCODE_GO_MODELS = "https://opencode.ai/inference/go/v1/models";
-const INFAIX_UA = "InfaixCode/0.1";
+const INFAIX_UA = `InfaixCode/${VERSION}`;
 
 const LOCAL_KINDS = new Set(["echo", "ollama", "llama.cpp", "lmstudio"]);
 

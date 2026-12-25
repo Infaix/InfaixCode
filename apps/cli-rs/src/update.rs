@@ -4,10 +4,11 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 
-fn run(command: &str) -> Result<Value, String> {
+fn run(command: &[&str]) -> Result<Value, String> {
     let repo = find_repo_root().ok_or("the InfaixCode folder was not found")?;
     let mut child = Command::new(node())
-        .args(["apps/updater/src/main.ts", command])
+        .arg("apps/updater/src/main.ts")
+        .args(command)
         .current_dir(repo)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -46,12 +47,16 @@ pub fn run_update(args: &[String]) -> i32 {
 }
 
 fn finish() -> Result<String, String> {
-    let saved = run("finish")?;
+    // The desktop app was not open for this, so the installer does not open it either.
+    let saved = run(&["finish", "--quiet"])?;
+    if saved.get("installer").and_then(Value::as_bool) == Some(true) {
+        return Ok("The new version is being installed now. It takes about a minute; then start infaix again. Your data was backed up first.".into());
+    }
     Ok(format!("Updated. Your data was backed up to {}.", saved.get("backup").and_then(Value::as_str).unwrap_or("the backups folder")))
 }
 
 fn update(only_check: bool) -> Result<String, String> {
-    let found = run(if only_check { "check" } else { "apply" })?;
+    let found = run(&[if only_check { "check" } else { "apply" }])?;
     let commits: Vec<&str> = found.get("commits").and_then(Value::as_array).into_iter().flatten().filter_map(|row| row.get("title")?.as_str()).collect();
     for title in &commits {
         println!("  + {title}");

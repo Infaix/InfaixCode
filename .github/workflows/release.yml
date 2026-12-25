@@ -1,0 +1,95 @@
+# Makes a release when a version tag is pushed, for example v1.0.0. The result is a draft: nobody gets it, and no
+# installed copy sees it, until you look at it on GitHub and press "Publish release". See docs/RELEASING.md.
+name: Release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # Runs code of other people: build scripts and tests of the Rust packages. So it gets no secret and may change nothing.
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      # Tests must never find or change a real InfaixCode home.
+      INFAIX_HOME: ${{ github.workspace }}\.ci-home
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # The same as packaging/node.json: this one goes into the installer.
+          node-version: 24.19.0
+      - name: The tag and every version number agree
+        shell: pwsh
+        run: |
+          $version = node scripts/release/version.mjs check
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { Write-Error "The tag is $env:GITHUB_REF_NAME, but the source says $version"; exit 1 }
+      - name: Install NSIS
+        run: choco install nsis --version=3.11.0 --yes --no-progress --allow-downgrade
+      - name: Build the programs
+        run: npm run package:windows -- --build-only
+      - name: Collect what goes into the installer
+        run: npm run package:windows -- --skip-build --collect
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app
+          path: dist/app
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+      - name: Test the engine, the updater and the packaging
+        run: npm test
+      - name: Test the programs
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path apps/cli-rs/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo test --release --locked --manifest-path apps/desktop-gpui/Cargo.toml
+      - name: Install, update and remove it for real
+        run: npm run test:installer
+
+  # A fresh computer that runs only this repository's own scripts. It checks every collected file against its own checkout.
+  release:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 30
+    # Holds the signing key. Set "Required reviewers" on it, so a pushed tag alone cannot use the key.
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.19.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app
+          path: dist/app
+      - name: Install NSIS
+        run: choco install nsis --version=3.11.0 --yes --no-progress --allow-downgrade
+      - name: Make and sign the installer
+        run: npm run package:windows -- --from-app
+        env:
+          INFAIX_UPDATE_KEY: ${{ secrets.INFAIX_UPDATE_KEY }}
+      - name: Make the draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/release/notes.mjs | Out-File notes.md -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $files = Get-ChildItem dist -File | ForEach-Object FullName
+          gh release create $env:GITHUB_REF_NAME $files --repo $env:GITHUB_REPOSITORY --draft --verify-tag --title "InfaixCode $env:GITHUB_REF_NAME" --notes-file notes.md

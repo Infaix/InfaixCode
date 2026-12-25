@@ -20,14 +20,14 @@ import {
   spawnNode,
   waitFor,
   writeJson,
+  VERSION,
+  APP_ROOT,
 } from "#platform";
 import { acquireLock, releaseLock, removeDiscovery, writeDiscovery } from "./discovery.ts";
 import { sweepOutputs } from "./outputs.ts";
 import { createHandler, checkerFor, jobsFor, mcpFor, missionsFor, teamFor, type EngineState } from "./server.ts";
 import { stopChecks } from "./missions.ts";
 import { anyRun, shutdownRuns } from "./supervisor.ts";
-
-const VERSION = "0.1.0";
 
 async function gateAlive(url: string): Promise<boolean> {
   try {
@@ -128,7 +128,7 @@ async function main(): Promise<void> {
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : 0;
   state.port = port;
-  writeDiscovery({ pid: process.pid, port, token: state.token, version: VERSION, startedAt: new Date().toISOString() });
+  writeDiscovery({ pid: process.pid, port, token: state.token, version: VERSION, root: APP_ROOT, startedAt: new Date().toISOString() });
   console.log(`[engine] listening on http://127.0.0.1:${port}`);
   // Missions are persistent: the ones that were running when the engine stopped carry on.
   sweepOutputs();

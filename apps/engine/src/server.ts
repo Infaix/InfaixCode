@@ -30,7 +30,7 @@ import { redactSecrets } from "#security";
 import { GateError, callGate } from "#runtime";
 import { Selector, readOrder } from "./selector.ts";
 import type { ModelRoute } from "./harness.ts";
-import { boxFor, dataPath, ensureKeysFolder, keysFilePath, keysFolder, openDisks, openPath, pickFolder, unmark } from "#platform";
+import { boxFor, dataPath, ensureKeysFolder, keysFilePath, keysFolder, openDisks, openPath, pickFolder, unmark, VERSION } from "#platform";
 import { codeMap } from "./codemap.ts";
 import { listProjectFiles, mentionProjectFiles, openProjectFile, readProjectFile, requireProjectDir, saveProjectFile } from "./files.ts";
 import { sessionTrace } from "./trace.ts";
@@ -49,7 +49,6 @@ import { Jobs } from "./jobs.ts";
 import { DRAFT_GUIDE, DRAFT_REQUEST, decideDraft, decideNote, forgetNote, notesText, notesView, readDrafts, writeNote } from "./learn.ts";
 import { forgetOutputs, outputDir } from "./outputs.ts";
 
-const VERSION = "0.1.0";
 const PUBLIC_DIR = fileURLToPath(new URL("../public/", import.meta.url));
 const STATIC_FILES: Record<string, { file: string; type: string }> = {
   "/": { file: "index.html", type: "text/html; charset=utf-8" },

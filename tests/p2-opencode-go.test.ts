@@ -7,6 +7,7 @@ import { ApiError, ErrorCodes } from "#contracts";
 import { ensureKeysFolder, parseKeysFile, readProviderKeyFromFile } from "../packages/platform/src/keysfile.ts";
 import { DEFAULT_BASE_URLS, chat, listModels } from "../apps/gate/src/providers.ts";
 import { FEATURED_PROVIDERS } from "../apps/gate/src/catalog.ts";
+import { VERSION } from "../packages/platform/src/version.ts";
 
 const originalFetch = globalThis.fetch;
 const originalHome = process.env.INFAIX_HOME;
@@ -37,7 +38,7 @@ describe("OpenCode Go provider", () => {
       assert.equal(url, "https://opencode.ai/inference/go/v1/models");
       const headers = new Headers(init?.headers);
       assert.equal(headers.get("authorization"), `Bearer ${FAKE_KEY}`);
-      assert.equal(headers.get("user-agent"), "InfaixCode/0.1");
+      assert.equal(headers.get("user-agent"), `InfaixCode/${VERSION}`);
       return jsonResponse({
         data: [
           {
@@ -99,7 +100,7 @@ describe("OpenCode Go provider", () => {
     );
     assert.equal(url, "https://opencode.ai/inference/go/openai/v1/chat/completions");
     assert.equal(headers.get("authorization"), `Bearer ${FAKE_KEY}`);
-    assert.equal(headers.get("user-agent"), "InfaixCode/0.1");
+    assert.equal(headers.get("user-agent"), `InfaixCode/${VERSION}`);
     assert.equal(headers.get("x-opencode-session"), "01TESTSESSIONID000000000001");
   });
 

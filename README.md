@@ -7,6 +7,10 @@
 
 API keys: paste them in the app under **Providers**, or edit `%USERPROFILE%\InfaixCode\api-keys.env` in Notepad and click **Reload keys**. `infaix keys` prints that path. OpenCode Go uses `OPENCODE_API_KEY`. Open a local folder from the top bar (**Open** / **Browse**); the Files rail lists it.
 
+## Install on Windows
+
+Once there is a release: download `InfaixCode-Setup-x.y.z.exe` from the [releases page](https://github.com/Infaix/InfaixCode/releases) and open it. It needs 64-bit Windows 10 (version 1903) or newer and no administrator rights. The update button in the app gets later versions. Building and publishing releases: [`docs/RELEASING.md`](docs/RELEASING.md).
+
 ## Start here
 
 | You are… | Read |
@@ -26,7 +30,8 @@ apps/cli/         Node infaix CLI: REPL, headless -p, engine client
 apps/cli-rs/      Rust infaix CLI/TUI: same engine over HTTP+SSE
 apps/desktop/     Tauri 2 shell around the engine web UI
 apps/desktop-gpui/ Rust GPUI desktop: Chat, Dev, Cowork. Terminal client stays apps/cli-rs
-apps/updater/     Gets the newest version from GitHub and builds it; never touches your data
+apps/updater/     Updates: an installed copy from signed GitHub releases, a checkout through git; never touches your data
+packaging/        Windows installer (NSIS), pinned Node, licences    scripts/release/  version, key, package, installer test
 packages/         contracts, platform, security, store (+ migrations), runtime (agent loop, tools, compaction, hooks)
 tests/            node:test suites incl. tests/e2e-harness.test.ts (real processes)
 docs/             audit, plan, decisions, HARNESS_FEATURES, CLIENTS_SPEC; docs/ai/ = agent working files

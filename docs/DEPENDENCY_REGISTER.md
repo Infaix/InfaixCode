@@ -62,6 +62,8 @@ Pin policy (OD-13): runtime-critical packages are pinned **exactly**; dev toolin
 |---|---|---|---|---|
 | D-35 | `embed-resource` | **3.0.12** | MIT | Build only, Windows only: puts the app icon into the desktop program. GPUI already builds with this version |
 | D-36 | `windows-sys` | **0.61.2** | MIT/Apache-2.0 | Windows only: the calls for the command sandbox in the Rust CLI. crossterm already builds with this version |
+| D-37 | NSIS | **3.11** | zlib | Build only: makes the Windows installer. Its small stub is inside the installer, which the licence allows |
+| D-38 | Node.js `node.exe` | **24.19.0** | MIT and others, see `packaging/licenses/node.txt` | Shipped in the Windows installer, pinned by SHA-256 in `packaging/node.json`. Raise it when Node publishes a security release |
 | DV-01 | `typescript` | pin at P1-01 | Apache-2.0 | strict ESM |
 | DV-02 | `turbo` | 2.11.14 | MIT | task runner |
 | DV-03 | `vitest` | 5.1.2 | MIT | unit / contract / integration (engines `^22.12 \|\| ^24`) |

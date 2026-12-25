@@ -40,7 +40,7 @@ fn main() {
         return;
     }
     if parsed.version {
-        println!("InfaixCode CLI 0.1.0");
+        println!("InfaixCode CLI {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 

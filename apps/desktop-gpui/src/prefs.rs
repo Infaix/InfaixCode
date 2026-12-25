@@ -51,6 +51,8 @@ pub struct Prefs {
     pub auto_save: bool,
     pub trim_on_save: bool,
     pub last_break: bool,
+    /// Where the app opens when it was started from a shortcut.
+    pub last_folder: String,
     // Code suggestions
     pub suggest: bool,
     pub suggest_model: String,
@@ -96,6 +98,7 @@ impl Default for Prefs {
             auto_save: false,
             trim_on_save: false,
             last_break: false,
+            last_folder: String::new(),
             suggest: false,
             suggest_model: String::new(),
         }

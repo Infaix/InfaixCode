@@ -6,6 +6,8 @@ export interface Discovery {
   port: number;
   token: string;
   version: string;
+  /** Where this engine runs from. A checkout and an installed copy share one home, so an app has to tell them apart. */
+  root?: string;
   startedAt: string;
 }
 

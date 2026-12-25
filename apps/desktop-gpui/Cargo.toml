@@ -1,6 +1,6 @@
 [package]
 name = "infaix-desktop-gpui"
-version = "0.1.0"
+version = "1.0.0"
 description = "InfaixCode native desktop: Chat, Dev, Cowork"
 authors = ["Infaix"]
 edition = "2024"

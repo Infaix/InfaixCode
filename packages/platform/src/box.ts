@@ -7,8 +7,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { keysFolder } from "./keysfile.ts";
+import { APP_ROOT } from "./version.ts";
+import { keysFolder, releaseKeyFolder } from "./keysfile.ts";
 import { infaixHome } from "./paths.ts";
 import { findProgram, shellCommand } from "./process.ts";
 
@@ -23,7 +23,7 @@ export interface Box {
 
 export type BoxAnswer = { box: Box; missing?: undefined } | { box?: undefined; missing: string };
 
-const REPO = fileURLToPath(new URL("../../..", import.meta.url));
+const REPO = APP_ROOT;
 
 const inside = (folder: string, file: string) => {
   const way = path.relative(path.resolve(folder), path.resolve(file));
@@ -36,11 +36,12 @@ export function keyFolders(home = os.homedir()): string[] {
   const usual = [".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".config/gcloud", ".config/gh", "AppData/Roaming/gcloud", "AppData/Roaming/GitHub CLI"].map((name) => path.join(home, name));
   // Copies of projects that agents work in lie in our own folder, and they must stay open.
   const own = fs.existsSync(infaixHome()) ? fs.readdirSync(infaixHome()).filter((name) => name !== "copies").map((name) => path.join(infaixHome(), name)) : [];
-  return [...own, keysFolder(), ...usual, ...files].filter((folder) => fs.existsSync(folder));
+  return [...own, keysFolder(), releaseKeyFolder(), ...usual, ...files].filter((folder) => fs.existsSync(folder));
 }
 
 function helperOnWindows(): string | undefined {
-  return ["release", "debug"].map((kind) => path.join(REPO, "apps/cli-rs/target", kind, "infaix.exe")).find((file) => {
+  // An installed copy has it beside the app, a checkout where cargo puts it.
+  return [path.join(REPO, "infaix.exe"), ...["release", "debug"].map((kind) => path.join(REPO, "apps/cli-rs/target", kind, "infaix.exe"))].find((file) => {
     try {
       // An older build does not know the question and answers something else.
       return /^(true|false)$/.test(execFileSync(file, ["box-check", REPO], { encoding: "utf8", windowsHide: true, timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] }).trim());
