@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ensureDir, infaixHome } from "./paths.ts";
+import { dataPath, ensureDir, infaixHome } from "./paths.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { isWindows } from "./process.ts";
 
@@ -63,6 +63,9 @@ export function keysFolder(): string {
   }
   return path.join(os.homedir(), "InfaixCode");
 }
+
+/** Where scripts/release/key.mjs puts the private key that signs updates. Who has it can send programs to every user. */
+export const releaseKeyFolder = () => path.join(os.homedir(), "InfaixCode-release");
 
 export function keysFilePath(): string {
   return path.join(keysFolder(), "api-keys.env");
@@ -200,4 +203,35 @@ export function clearProviderKeyInFile(kind: string): void {
 
 export function keysFileHasKind(kind: string): boolean {
   return Boolean(readProviderKeyFromFile(kind));
+}
+
+/** The native call also expands short Windows names such as CEWET~1. For a new file, its folder is what counts. */
+function realPath(target: string): string {
+  const parent = path.dirname(target);
+  return fs.existsSync(target) || parent === target ? fs.realpathSync.native(target) : path.join(realPath(parent), path.basename(target));
+}
+
+/** Windows opens "secrets.json::$DATA" as secrets.json, and some programs "secrets.json." as well. */
+const plainPath = (target: string) => (isWindows() ? target.split(path.sep).map((part, index) => (index ? part.split(":")[0].replace(/[. ]+$/, "") : part)).join(path.sep) : target);
+
+/**
+ * Whether this is the keys folder, a saved key or an access token, under any name. Neither the editor nor an agent may
+ * open those, also when the project is your whole home folder.
+ */
+export function isSecretPath(target: string): boolean {
+  // Only looking at \\host\share makes Windows sign in there. Our folders have no such name, and nobody waves it through.
+  if (isWindows() && path.resolve(target).startsWith("\\\\")) return false;
+  const real = plainPath(realPath(path.resolve(target)));
+  for (const secret of [keysFolder(), releaseKeyFolder(), dataPath("run"), dataPath("secrets.json")]) {
+    const way = path.relative(realPath(secret), real);
+    if (way.split(path.sep)[0] !== ".." && !path.isAbsolute(way)) return true;
+  }
+  // A hard link is a second name for the same file, so no path gives it away.
+  const stat = fs.statSync(real, { bigint: true, throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.nlink < 2n) return false;
+  const inFolder = (folder: string) => (fs.existsSync(folder) ? fs.readdirSync(folder).map((name) => path.join(folder, name)) : []);
+  return [...inFolder(keysFolder()), ...inFolder(releaseKeyFolder()), ...inFolder(dataPath("run")), dataPath("secrets.json")].some((secret) => {
+    const other = fs.statSync(secret, { bigint: true, throwIfNoEntry: false });
+    return other !== undefined && other.ino === stat.ino && other.dev === stat.dev;
+  });
 }

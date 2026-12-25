@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isSecretPath } from "#platform";
 import { parseFrontmatter } from "./subagents.ts";
 
 export interface CommandDefinition {
@@ -278,7 +279,7 @@ export function expandFileRefs(text: string, root: string, maxBytes = 100_000): 
         const isAllowed =
           normalizedTarget === normalizedRoot || normalizedTarget.startsWith(normalizedRoot + path.sep);
 
-        if (!isAllowed) {
+        if (!isAllowed || isSecretPath(normalizedTarget)) {
           return prefix + "@" + fileStr + " (not found or outside project)";
         }
 

@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createEvent } from "#contracts";
 import type { HistoryMessage, OutsideAgent } from "#contracts";
-import { isWindows, killTree, startable } from "#platform";
+import { isSecretPath, isWindows, killTree, startable } from "#platform";
 import { evaluateTool, redactSecrets, resolveWithin } from "#security";
 import { visibleText } from "./approval-text.ts";
 import type { AgentRunOptions } from "./types.ts";
@@ -201,6 +201,7 @@ class Turn {
       return false;
     };
     if (this.options.signal.aborted) return no("stopped");
+    if ((wish.paths ?? []).some((file) => isSecretPath(path.resolve(projectRoot, file)))) return no("the keys folder and access tokens cannot be opened here");
     // Your hook sees every file, not only the first.
     // Rules go by the names our own tools have. One about "edit" or "read" means every tool of that kind, and an agent
     // that only says "edit" may well write a whole file.

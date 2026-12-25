@@ -106,7 +106,8 @@ export function startRun(
 
   const child = spawnNode(WORKER_PATH, {
     cwd: request.projectRoot,
-    env: cleanEnv(),
+    // Where our own folder is: the worker keeps agents out of the keys in there.
+    env: { ...cleanEnv(), INFAIX_HOME: process.env.INFAIX_HOME },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const run: RunState = { sessionId: request.sessionId, root: parent?.root ?? request.sessionId, child, routeToken: request.routeToken, finished: false, aborting: false, children: new Set(), deaf: Boolean(request.compactOnly), unread: new Map(), asked: new Map(), finish: () => {} };

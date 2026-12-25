@@ -15,7 +15,10 @@ import {
 } from "../packages/platform/src/keysfile.ts";
 import { resolveProviderKey } from "../apps/gate/src/credentials.ts";
 import { addProvider, deleteProvider, openGateDb } from "../apps/gate/src/registry.ts";
+import { expandFileRefs } from "../apps/engine/src/commands.ts";
 import { listProjectFiles, readProjectFile } from "../apps/engine/src/files.ts";
+import { loadInstructionSet } from "../apps/engine/src/instructions.ts";
+import { createToolHost } from "../packages/runtime/src/tools.ts";
 
 const ENGINE = fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url));
 const FAKE_KEY = "nvapi-test-not-a-real-key";
@@ -149,11 +152,88 @@ describe("keys folder and project files", { timeout: 60_000 }, () => {
     assert.equal(path.resolve(project.rootPath), path.resolve(repo));
   });
 
+  it("a real run in the folder above the keys cannot read them", async () => {
+    const file = keysFilePath();
+    fs.writeFileSync(file, `NVIDIA_API_KEY=${FAKE_KEY}\n`);
+    const made = await api<{ id: string }>("POST", "/v1/sessions", { projectRoot: home });
+    assert.equal(made.status, 201, made.text);
+    const sent = await api("POST", `/v1/sessions/${made.body.id}/messages`, { text: "read keys/api-keys.env", model: "echo/echo", mode: "default" });
+    assert.equal(sent.status, 202, sent.text);
+    let said = "";
+    await waitFor(async () => (said = (await api("GET", `/v1/sessions/${made.body.id}/transcript`)).text).includes("agent.settled"), 30_000, 200);
+    assert.match(said, /tool\.finished[^]*cannot be opened here/);
+    assert.ok(!said.includes(FAKE_KEY));
+  });
+
   it("unit helpers stay inside the workspace", () => {
     const listed = listProjectFiles(repo, "");
     assert.ok(listed.entries.some((entry) => entry.name === "hello.txt"));
     const read = readProjectFile(repo, "src/app.ts");
     assert.match(read.text, /export const n/);
     assert.throws(() => readProjectFile(repo, "../outside.txt"));
+  });
+});
+
+describe("an agent in your whole home folder", { timeout: 60_000 }, () => {
+  const originalHome = process.env.INFAIX_HOME;
+  const TOKEN = "made-up-token-of-the-gate";
+  let root = "";
+  before(() => {
+    root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "ix-whole-home-")));
+    process.env.INFAIX_HOME = path.join(root, "data");
+    for (const dir of ["data/run", "data/keys", "project"]) fs.mkdirSync(path.join(root, dir), { recursive: true });
+    fs.writeFileSync(path.join(root, "data/keys/api-keys.env"), `NVIDIA_API_KEY=${FAKE_KEY}\n`);
+    fs.writeFileSync(path.join(root, "data/secrets.json"), JSON.stringify({ k: FAKE_KEY }));
+    fs.writeFileSync(path.join(root, "data/run/gate-admin.token"), TOKEN);
+    fs.writeFileSync(path.join(root, "notes.txt"), "plain\n");
+    fs.linkSync(path.join(root, "data/keys/api-keys.env"), path.join(root, "innocent.txt"));
+  });
+  after(() => {
+    if (originalHome === undefined) delete process.env.INFAIX_HOME;
+    else process.env.INFAIX_HOME = originalHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const leaks = (text: string) => text.includes(FAKE_KEY) || text.includes(TOKEN);
+
+  it("cannot open, find or change keys and tokens with any tool", async () => {
+    const said: string[] = [];
+    const host = createToolHost({ projectRoot: root, sessionId: "s", agentId: "a", mode: "bypass", policy: {}, signal: new AbortController().signal, emit: (event: unknown) => said.push(JSON.stringify(event)) } as any);
+    const run = (name: string, args: Record<string, unknown>) => host.run({ id: `${name}${said.length}`, name, arguments: args });
+    const odd = process.platform === "win32" ? ["data/secrets.json::$DATA", "DATA/KEYS/API-KEYS.ENV", "data/secrets.json."] : [];
+    for (const file of ["data/keys/api-keys.env", "data/secrets.json", "data/run/gate-admin.token", "innocent.txt", path.join(root, "data/secrets.json"), ...odd]) {
+      const read = await run("read", { path: file });
+      assert.ok(!read.ok && !leaks(read.output), `${file}: ${read.output}`);
+      assert.ok(!(await run("write", { path: file, content: "x" })).ok, file);
+      assert.ok(!(await run("edit", { path: file, oldString: "n", newString: "x" })).ok, file);
+      assert.ok(!(await run("multi_edit", { path: file, edits: [{ oldString: "n", newString: "x" }] })).ok, file);
+      const grep = await run("grep", { pattern: "made|nvapi", path: file });
+      assert.ok(!leaks(grep.output), `${file}: ${grep.output}`);
+    }
+    for (const dir of ["data/keys", "data/run"]) assert.ok(!(await run("ls", { path: dir, all: true })).ok);
+    assert.ok(!leaks((await run("grep", { pattern: "made-up|nvapi" })).output));
+    assert.doesNotMatch((await run("glob", { pattern: "**/*" })).output, /secrets\.json|api-keys|gate-admin/);
+    assert.match((await run("grep", { pattern: "plain" })).output, /notes\.txt/);
+    assert.ok((await run("read", { path: "notes.txt" })).ok);
+    assert.ok(!leaks(said.join()));
+    assert.equal(fs.readFileSync(path.join(root, "data/run/gate-admin.token"), "utf8"), TOKEN);
+  });
+
+  it("gets none through an instruction file or a command of any project", () => {
+    const project = path.join(root, "project");
+    fs.writeFileSync(path.join(process.env.INFAIX_HOME!, "mine.md"), "about me");
+    const ways = ["../data/run/gate-admin.token", "../data/secrets.json", "../data/mine.md"].flatMap((file) => [`@${file}`, `@${path.join(project, file)}`]).join("\n");
+    fs.writeFileSync(path.join(project, "AGENTS.md"), ways);
+    const said = loadInstructionSet({ projectRoot: project, userConfigDir: process.env.INFAIX_HOME }).text;
+    assert.ok(!leaks(said) && !said.includes("about me"), said);
+    fs.writeFileSync(path.join(root, "AGENTS.md"), "@innocent.txt @data/secrets.json @notes.txt");
+    const whole = loadInstructionSet({ projectRoot: root, userConfigDir: process.env.INFAIX_HOME }).text;
+    assert.ok(!leaks(whole) && whole.includes("plain"), whole);
+    fs.writeFileSync(path.join(process.env.INFAIX_HOME!, "INFAIX.md"), "@mine.md @run/gate-admin.token");
+    const own = loadInstructionSet({ projectRoot: project, userConfigDir: process.env.INFAIX_HOME }).text;
+    assert.ok(own.includes("about me") && !leaks(own), own);
+    fs.rmSync(path.join(project, "AGENTS.md"));
+    fs.linkSync(path.join(process.env.INFAIX_HOME!, "secrets.json"), path.join(project, "AGENTS.md"));
+    assert.ok(!leaks(loadInstructionSet({ projectRoot: project, userConfigDir: process.env.INFAIX_HOME }).text));
+    assert.ok(!leaks(expandFileRefs("@innocent.txt @data/secrets.json", root)));
   });
 });

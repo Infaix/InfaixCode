@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { boxedCommand, isWindows, shellCommand, killTree } from "#platform";
+import { boxedCommand, isSecretPath, isWindows, shellCommand, killTree } from "#platform";
 import type { Box } from "#platform";
 import { endJournal, remember, tryLock, undo, writeJournal } from "./box-guard.ts";
 import { evaluateTool, resolveWithin } from "#security";
@@ -68,7 +68,7 @@ function walk(root: string, dir: string, visit: (file: string) => void, depth = 
     if (entry.name.startsWith(".") && entry.name !== ".env.example") continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (SKIP_DIRS.has(entry.name)) continue;
+      if (SKIP_DIRS.has(entry.name) || isSecretPath(full)) continue;
       walk(root, full, visit, depth + 1);
     } else if (entry.isFile()) {
       visit(full);
@@ -200,7 +200,10 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
           walk(ctx.projectRoot, target, (file) => {
             if (hits.length >= 200) return;
             try {
-              if (fs.statSync(file).size > MAX_SEARCH_BYTES) {
+              const about = fs.statSync(file);
+              // Folders with keys were left out already. That leaves the one key file outside of them, and second names.
+              if ((about.nlink > 1 || path.basename(file).toLowerCase() === "secrets.json") && isSecretPath(file)) return;
+              if (about.size > MAX_SEARCH_BYTES) {
                 skipped += 1;
                 return;
               }

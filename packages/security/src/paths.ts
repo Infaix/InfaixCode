@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ApiError, ErrorCodes } from "#contracts";
+import { isSecretPath } from "#platform";
 
 function realpathLoose(target: string): string {
   let current = path.resolve(target);
@@ -19,7 +20,7 @@ function realpathLoose(target: string): string {
   return rest.length > 0 ? path.join(real, ...rest) : real;
 }
 
-/** Resolve a tool path inside the workspace, following symlinks. Escapes throw. */
+/** Resolve a tool path inside the workspace, following symlinks. Escapes throw, and so do saved keys and access tokens. */
 export function resolveWithin(root: string, candidate: string): string {
   const realRoot = fs.realpathSync(root);
   const absolute = path.isAbsolute(candidate) ? candidate : path.resolve(realRoot, candidate);
@@ -35,5 +36,6 @@ export function resolveWithin(root: string, candidate: string): string {
   if (!inside) {
     throw new ApiError(ErrorCodes.BAD_REQUEST, `path escapes workspace: ${candidate}`);
   }
+  if (isSecretPath(realTarget)) throw new ApiError(ErrorCodes.BAD_REQUEST, "the keys folder and access tokens cannot be opened here");
   return realTarget;
 }

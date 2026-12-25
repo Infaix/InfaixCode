@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { dataPath, infaixHome } from "#platform";
+import { dataPath, infaixHome, isSecretPath } from "#platform";
 
 const MAX_FILE = 20_000;
 const MAX_INSTRUCTION_TEXT = 60_000;
@@ -61,7 +61,7 @@ export function expandImports(
           normalizedTarget === root || normalizedTarget.startsWith(root + path.sep),
         );
 
-        if (!isAllowed) {
+        if (!isAllowed || isSecretPath(normalizedTarget)) {
           return prefix + "@" + fileStr + " (import blocked)";
         }
 
@@ -121,7 +121,7 @@ export function loadSubdirInstructions(
   // Process from root-nearest to leaf (reverse order)
   for (const dir of dirs.reverse()) {
     const infraixPath = path.join(dir, "INFAIX.md");
-    if (!alreadyLoaded.has(infraixPath) && fs.existsSync(infraixPath)) {
+    if (!alreadyLoaded.has(infraixPath) && fs.existsSync(infraixPath) && !isSecretPath(infraixPath)) {
       try {
         const text = fs.readFileSync(infraixPath, "utf8");
         const relPath = path.relative(normalizedRoot, infraixPath);
@@ -149,14 +149,17 @@ export function loadInstructionSet(opts: {
   const sources: InstructionSource[] = [];
   const parts: string[] = [];
   const userConfigDir = opts.userConfigDir || infaixHome();
-  const allowedRoots = [path.resolve(opts.projectRoot), path.resolve(userConfigDir)];
+  const userDir = path.resolve(userConfigDir);
+  const projectDir = path.resolve(opts.projectRoot);
 
+  // Your own file may bring in both. One that came with a project gets nothing from your own folder.
   const tryAdd = (filePath: string, scope: InstructionSource["scope"]) => {
-    if (!fs.existsSync(filePath)) return false;
+    // It could be a link to a key file.
+    if (!fs.existsSync(filePath) || isSecretPath(filePath)) return false;
     try {
       const text = fs.readFileSync(filePath, "utf8");
       const relPath = path.relative(opts.projectRoot, filePath);
-      const expanded = expandImports(text.slice(0, MAX_FILE), path.dirname(filePath), allowedRoots, 4);
+      const expanded = expandImports(text.slice(0, MAX_FILE), path.dirname(filePath), scope === "user" ? [projectDir, userDir] : [projectDir], 4);
       parts.push(`# Instructions from ${relPath}\n${expanded}`);
       sources.push({ path: filePath, scope });
       return true;
