@@ -229,3 +229,25 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Known limit:** without a sandbox (OD-21, OD-27), an agent that may run shell commands could write these files itself.
 - **Options:** (a) keep as the first step and let the Brain take the notes over; (b) replace it when Phase 5 starts.
 - **Recommendation:** (a). **Status:** open.
+
+### OD-36 — What happens when a guard hook fails
+- **Issue:** a `PreToolUse` or `UserPromptSubmit` hook blocks with exit 2 or a "block" answer. HF-07 does not say what happens when the hook itself times out, crashes or ends with another code. Until now the tool then ran. A reviewer (2026-12-25) rated that high, because a broken guard protects nothing.
+- **Options:** (a) keep it: a broken hook never stops your work, as in Claude Code; (b) block: safer, but one broken hook stops every tool until it is fixed; (c) block, with a setting per hook to let it pass.
+- **What was built (2026-12-25):** (c). A guard that fails now blocks, also with exit code 1, and `"onFailure": "allow"` in the hook lets it pass. Hooks written for the old behaviour may need that line.
+- **Recommendation:** keep (c). **Status:** open, built as recommended.
+
+### OD-37 — A sandbox for agent commands
+- **Issue:** Cedric (2026-12-25) asked for the sandbox of DeepSeek Harness and Hermes. OD-21 left it out, OD-27 plans whole boxes (microsandbox, BoxLite) for Cowork. Those need a download and virtualisation.
+- **What was built:** a fence of the operating system around single commands, off until turned on. Inside it commands run without asking; `outside: true` asks as before. It does not unlock bypass mode, which stays disabled. Changes to `.infaix`, Git's hooks and settings and other agents' settings are undone after each command; what was there is kept beside the temp folder. One sandboxed command at a time per project.
+- **Limits on Windows:** reads of other files, the network and logins that Windows keeps for you stay open. A disk without permissions (FAT32, exFAT) cannot be fenced, so a project there keeps asking, and commands elsewhere can still write to that disk. The project folder and the folders with keys keep a mark that programs of low integrity respect; turning the sandbox off takes it off the projects. A project that contains the running InfaixCode is refused. Installing Git hooks (husky) is undone, so that has to run outside. Code an agent wrote still runs unfenced when you build the project yourself, or when the editor's own language server does. The checks for agents use servers without build scripts, macros or a compiler from the project.
+- **Limits elsewhere:** the plans for macOS and Linux have tests for their rules, but never ran.
+- **Options:** (a) keep it off by default; (b) on by default for trusted projects; (c) wait for OD-27.
+- **Recommendation:** (a) now, (b) after some weeks of real use. **Status:** open.
+
+### OD-38 — Other agents inside InfaixCode
+- **Issue:** Cedric chose "both" on 2026-12-24 and asked for Claude Code, Codex and others in the same list on 2026-12-25. They have their own logins, costs and rules.
+- **What was built:** InfaixCode starts the program that is already installed and talks to it. It never sees a login, passes no key on, and offers no sign-in. Off until turned on per agent. Their questions go through our rules and our question box. In a folder that is not trusted, Claude Code and OpenCode ignore the project's own settings.
+- **Known limits:** our spending caps cannot stop them. Rules in their own settings can let steps through without a question. Undo covers the files they name before a change.
+- **Terms:** Anthropic does not allow other products to offer Claude login or its plan limits without approval. Starting your own Claude Code for yourself is not clearly covered either way, so it has to be settled before friends or the public get this part.
+- **Options:** (a) keep for own use; (b) leave Claude Code out until Anthropic answers; (c) only API keys for Claude.
+- **Recommendation:** (a) now, (b) before the first release to others. **Status:** open.

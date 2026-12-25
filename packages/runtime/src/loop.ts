@@ -1,7 +1,7 @@
 // The agent loop: ask the model, run the tools it calls, repeat until it answers.
 // Recovery rules follow DeepSeek Harness (prune, then compact, then retry on overflow) and Hermes (cut-off replies,
 // empty replies, repeated calls, one last answer at the step limit).
-import { createEvent, modelText, whyText } from "#contracts";
+import { ADDED, createEvent, modelText, whyText } from "#contracts";
 import type { Failure, Why } from "#contracts";
 import { compactMessages, estimateTokens, pruneToolResults, shouldCompact } from "./compaction.ts";
 import type { ContextUsage } from "./compaction.ts";
@@ -27,8 +27,11 @@ export interface AgentResult {
 const OUTPUT_TOKENS = 4_096;
 const MAX_OUTPUT_TOKENS = 16_384;
 const MAX_CONTINUATIONS = 3;
+/** How long a finished answer waits for checks that are still going on. */
+const LAST_CHECK_MS = 8_000;
 const MAX_TOOL_OUTPUT = 64 * 1024;
-const MAX_PARALLEL_TASKS = 3;
+/** Steps that only read, and subagents, run side by side when the model asks for several at once, up to this many. */
+const SIDE_BY_SIDE: Record<string, number> = { task: 3, read: 8, ls: 8, glob: 8, grep: 8, web_fetch: 8, web_search: 8 };
 
 const CONTINUE = "Your reply was cut off at the length limit. Continue from exactly where it stopped, without repeating anything.";
 const EMPTY = "Your last reply was empty. Continue the task, or give your final answer.";
@@ -193,6 +196,7 @@ class AgentRun {
 
     while (turns < this.opts.maxTurns) {
       turns += 1;
+      this.hear();
       const turn = await this.ask(this.host.specs);
       if (turn.content) lastText = cutOff + turn.content;
 
@@ -220,9 +224,35 @@ class AgentRun {
         // Reporting success with no answer would hide the failure from the user and from mission loops.
         if (!lastText) throw new Error("the model returned an empty reply twice");
       }
+      // A check that was still going on when it finished. Errors it brought in are part of the job.
+      const late = turns < this.opts.maxTurns && !this.opts.signal.aborted ? await this.host.late?.(LAST_CHECK_MS) : undefined;
+      if (late) {
+        this.emit("check.found", { text: late });
+        this.messages.push({ role: "assistant", content: cutOff + turn.content }, { role: "user", content: `${ADDED}\n${late}\nFix what your change broke, then finish. If it is not from your change, say so.` });
+        cutOff = "";
+        continue;
+      }
+      // Something was written while it answered: that is the next thing to do, not a new run.
+      if (turns < this.opts.maxTurns && this.hear(turn.content)) {
+        cutOff = "";
+        continue;
+      }
       return { text: lastText, usage: this.total, turns, stopReason: "done" };
     }
     return { text: await this.lastAnswer(turns, lastText), usage: this.total, turns, stopReason: "max_turns" };
+  }
+
+  /** Takes what the user wrote meanwhile into the conversation. `said` is the answer that came just before it. */
+  private hear(said?: string): boolean {
+    // A stopped run must not take words along that nobody will answer.
+    this.throwIfAborted();
+    const words = this.opts.heard?.() ?? [];
+    if (words.length && said?.trim()) this.messages.push({ role: "assistant", content: said });
+    for (const { id, text, context } of words) {
+      this.messages.push({ role: "user", content: context ? `${text}\n\n${ADDED}\n${context}` : text });
+      this.emit("message.user", { text, during: id });
+    }
+    return words.length > 0;
   }
 
   /** The step limit is reached: one more request without tools, so the user gets a summary instead of silence. */
@@ -369,9 +399,10 @@ class AgentRun {
     });
     for (let i = 0; i < calls.length; ) {
       this.throwIfAborted();
-      // Subagents have their own context and budget, so neighbouring task calls run side by side. Everything else runs in order.
+      // Neighbours of the same kind: subagents with subagents, reads with reads. Everything else runs in order.
       let end = i + 1;
-      if (calls[i].name === "task") while (end < calls.length && end - i < MAX_PARALLEL_TASKS && calls[end].name === "task") end += 1;
+      const most = SIDE_BY_SIDE[calls[i].name] ?? 1;
+      while (end < calls.length && end - i < most && SIDE_BY_SIDE[calls[end].name] === most) end += 1;
       const batch = calls.slice(i, end);
       const outputs = await Promise.all(batch.map((call) => this.runTool(call)));
       batch.forEach((call, n) => this.messages.push({ role: "tool", tool_call_id: call.id, content: outputs[n] }));
@@ -394,6 +425,11 @@ class AgentRun {
         output += `\n${savedNote(saved)}`;
         logged += `\n${savedNote(saved)}`;
       }
+    }
+    const late = await this.host.late?.(0);
+    if (late) {
+      output += `\n\n${late}`;
+      logged += `\n\n${late}`;
     }
     this.emit("tool.finished", { id: call.id, name: call.name, ok: result.ok, output: logged });
     return note ? `${output}\n\n${note}` : output;

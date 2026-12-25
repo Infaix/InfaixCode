@@ -80,6 +80,6 @@ export class Selector {
 
 /** What the user sent as an order, cleaned. Undefined when it is no list of model names. */
 export function readOrder(value: unknown): string[] | undefined {
-  if (!Array.isArray(value) || !value.every((model) => typeof model === "string" && model.includes("/") && model.length <= 200)) return undefined;
+  if (!Array.isArray(value) || !value.every((model) => typeof model === "string" && model.includes("/") && !model.startsWith("agent/") && model.length <= 200)) return undefined;
   return [...new Set(value as string[])].slice(0, MAX_ORDER);
 }

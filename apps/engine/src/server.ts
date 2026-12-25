@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import { agentFor, agentList, agentModels, isAgentRoute } from "./agents.ts";
+import { Checker } from "./checks.ts";
 import { timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ApiError, AUTO, ErrorCodes, createEvent, errorBody, modelText, whyText } from "#contracts";
+import { ApiError, AUTO, ErrorCodes, createEvent, ulid, errorBody, modelText, whyText } from "#contracts";
 import type { InfaixEvent, RunRequest, Settings } from "#contracts";
 import {
   appendEvent,
@@ -28,11 +30,11 @@ import { redactSecrets } from "#security";
 import { GateError, callGate } from "#runtime";
 import { Selector, readOrder } from "./selector.ts";
 import type { ModelRoute } from "./harness.ts";
-import { dataPath, ensureKeysFolder, keysFilePath, keysFolder, openPath, pickFolder } from "#platform";
+import { boxFor, dataPath, ensureKeysFolder, keysFilePath, keysFolder, openDisks, openPath, pickFolder, unmark } from "#platform";
 import { codeMap } from "./codemap.ts";
 import { listProjectFiles, mentionProjectFiles, openProjectFile, readProjectFile, requireProjectDir, saveProjectFile } from "./files.ts";
 import { sessionTrace } from "./trace.ts";
-import { abortRun as abortSessionRun, anyRun, decideToolApproval, getRun, startRun, type RunOutcome, type SupervisorDeps } from "./supervisor.ts";
+import { abortRun as abortSessionRun, anyRun, decideToolApproval, getRun, startRun, steerRun, unsteerRun, waitingFor, type RunOutcome, type SupervisorDeps } from "./supervisor.ts";
 import { hasCopy } from "./copies.ts";
 import { TEMPLATES } from "./templates.ts";
 import { assertModeAllowed, checkpointBlobDir, checkpointForTurn, engineHook, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
@@ -75,6 +77,7 @@ function ideFor(state: EngineState): Ide {
       createRoute: (sessionId, model, budgetUsd) => createRoute(state, sessionId, model, budgetUsd),
       revokeRoute: (token) => depsFor(state).revokeRoute(token),
       mcp: mcpFor(state),
+      jobs: () => jobsFor(state),
       model: () => getSettings(state.db).model,
       pick: (model) => (model === AUTO ? readyModels(state)[0] : model),
       // A command left running keeps files of its folder open.
@@ -245,6 +248,7 @@ async function createRoute(
   budgetUsd?: number,
   parentSessionId?: string,
 ): Promise<ModelRoute> {
+  if (isAgentRoute(model)) throw new ApiError(ErrorCodes.BAD_REQUEST, "Another agent cannot do this. Choose a model first");
   const [first, ...others] = model === AUTO ? readyModels(state) : [model];
   const route = await gateAdmin<{ token: string; contextTokens?: number; otherTokens?: Array<number | null> }>(state, "/routes", {
     method: "POST",
@@ -311,6 +315,13 @@ function serveStatic(pathname: string, res: ServerResponse): boolean {
   }
 }
 
+const checkers = new WeakMap<EngineState, Checker>();
+export function checkerFor(state: EngineState): Checker {
+  let checker = checkers.get(state);
+  if (!checker) checkers.set(state, (checker = new Checker()));
+  return checker;
+}
+
 function depsFor(state: EngineState): SupervisorDeps {
   return {
     db: state.db,
@@ -331,6 +342,7 @@ function depsFor(state: EngineState): SupervisorDeps {
         message: "InfaixCode needs your approval",
         approval,
       }).catch(() => undefined),
+    checkFile: (request, file, before, after) => checkerFor(state).check(request.projectRoot, file, before, after),
     callTool: async (server, tool, args, request) =>
       server === OWN_SERVER
         ? callOwnTool(
@@ -461,23 +473,46 @@ async function prepareAndStartTurn(
   const history = sessionHistory(state.db, sessionId);
   const extraContext: string[] = [];
   if (pinned.text) extraContext.push(pinned.text);
+  const first: string[] = [];
   if (history.length === 0) {
     const started = await engineHook(state.broadcast, "SessionStart", prepared.hooks, sessionId, projectRoot);
-    extraContext.push(...started.additionalContext);
+    first.push(...started.additionalContext);
   }
   const submit = await engineHook(state.broadcast, "UserPromptSubmit", prepared.hooks, sessionId, projectRoot, { input: text, prompt: text });
   if (submit.blocked) throw new ApiError(ErrorCodes.BAD_REQUEST, `prompt blocked by hook: ${submit.reason ?? "no reason given"}`);
-  extraContext.push(...submit.additionalContext);
+  const now = [...submit.additionalContext];
   if (input.draft) extraContext.push(DRAFT_GUIDE);
   // A chat without a project has nothing its notes could be about.
-  extraContext.push(project ? notesText(projectRoot) : "", jobsFor(state).note(sessionId));
+  extraContext.push(project ? notesText(projectRoot) : "");
+  now.unshift(...first);
+  now.push(jobsFor(state).note(sessionId));
 
   const onFinish = (result: RunOutcome) => {
     void engineHook(state.broadcast, "Stop", prepared.hooks, sessionId, projectRoot).catch(() => undefined);
     input.onSettled?.(result);
+    if (result.unread?.length) goOnWith(state, sessionId, result, input);
     if (result.ok && !result.aborted && !result.cut && !input.onSettled && !input.draft) offerSkill(state, sessionId, asked);
   };
   let asked = "";
+  if (isAgentRoute(model)) {
+    if (allowedTools) throw new ApiError(ErrorCodes.BAD_REQUEST, "This limits which tools may be used, and another agent cannot promise that. Choose a model");
+    const agent = agentFor(model, settings, mode, prepared.trusted);
+    agent.resume = ownConversation(state, sessionId, agent.id);
+    const userEvent = createEvent("message.user", { text, agent: agent.id }, { sessionId, projectId: project?.id });
+    state.broadcast(userEvent);
+    asked = userEvent.id;
+    jobsFor(state).heard(sessionId);
+    if (session.title === "New session") renameSession(state.db, sessionId, text.slice(0, 60));
+    const started = startRun(depsFor(state), {
+      type: "run", sessionId, projectId: project?.id, projectRoot, text, history, model, mode, maxTurns,
+      gateUrl: "", routeToken: "", instructions: "",
+      // It has its own instructions. It gets what you pinned, and the project's notes the first time.
+      context: [...now, pinned.text, project && !agent.resume ? notesText(projectRoot) : ""].filter(Boolean).join("\n\n") || undefined,
+      policy: prepared.policy, hooks: prepared.hooks, checkpoint: checkpointForTurn(state.db, sessionId, userEvent.id), outside: agent,
+    }, onFinish);
+    if (!started) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+    return;
+  }
   const servers = allowedTools || mode === "plan" ? { tools: [], allow: [] } : await mcpFor(state).tools();
   const background = !allowedTools && mode !== "plan";
   const own = allowedTools ? [] : ownTools({ watched: !input.onSettled, skills: skillsFor(state, projectRoot, prepared.trusted), notes: Boolean(project) && mode !== "plan", background, draft: input.draft });
@@ -500,10 +535,15 @@ async function prepareAndStartTurn(
       maxTurns,
       gateUrl: state.gateUrl,
       routeToken,
+      // The same from message to message, so a provider that remembers the beginning of a request can use it again.
       instructions: [prepared.instructions, ...extraContext].filter(Boolean).join("\n\n"),
+      context: now.filter(Boolean).join("\n\n") || undefined,
       policy: { ...prepared.policy, allow: [...(prepared.policy.allow ?? []), ...servers.allow, ...own.map((tool) => tool.name)] },
       mcpTools: [...own, ...servers.tools],
       background,
+      // The servers build the project, so only where its code may run.
+      box: settings.box ? boxFor(projectRoot).box : undefined,
+      checks: prepared.trusted && settings.checks && mode !== "plan" ? checkerFor(state).endings() : undefined,
       outputDir: own.length ? outputDir(sessionId) : undefined,
       hooks: prepared.hooks,
       checkpoint: checkpointForTurn(state.db, sessionId, userEvent.id),
@@ -511,6 +551,46 @@ async function prepareAndStartTurn(
       tools: allowedTools,
     };
   }, onFinish);
+}
+
+/** The conversation another agent has of this chat. Only while nobody else answered in between and nothing was taken back. */
+function ownConversation(state: EngineState, sessionId: string, agent: string): string | undefined {
+  const last = (type: string) => state.db.prepare("SELECT id, payload_json AS payload FROM events WHERE session_id = ? AND type = ? ORDER BY id DESC LIMIT 1").get(sessionId, type) as { id: string; payload: string } | undefined;
+  const [own, said, rewound] = [last("agent.session"), last("message.user"), last("session.rewound")];
+  if (!own || !said || (rewound && rewound.id > own.id) || JSON.parse(said.payload).agent !== agent) return undefined;
+  // Stopped before it had heard the last message: then it must be told.
+  if (own.id < said.id) return undefined;
+  const { agent: of, id } = JSON.parse(own.payload) as { agent: string; id: string };
+  // It becomes an argument of a program.
+  return of === agent && /^[\w-]{1,100}$/.test(id) ? id : undefined;
+}
+
+/** Words that came too late for the run: they start the next one, or go back into the box when the run was stopped or failed. */
+function goOnWith(state: EngineState, sessionId: string, result: RunOutcome, input: TurnInput): void {
+  const text = result.unread!.join("\n\n");
+  const giveBack = () => state.broadcast(createEvent("message.unheard", { text }, { sessionId }));
+  // A goal loop or a team flow starts its own next turn; two at once would collide.
+  if (!result.ok || result.aborted || input.onSettled) return giveBack();
+  // The run is taken off the list right after this.
+  setImmediate(() => void startTurn(state, sessionId, { ...input, text, draft: undefined }).catch(giveBack));
+}
+
+/** A message for an agent that is working. It reads it before its next step. False when no run can take it. */
+async function steer(state: EngineState, sessionId: string, text: string): Promise<boolean> {
+  if (!text.trim()) throw new ApiError(ErrorCodes.BAD_REQUEST, "'text' is required");
+  if (text.length > 100_000) throw new ApiError(ErrorCodes.BAD_REQUEST, "the message is too long");
+  if (!getRun(sessionId)) return false;
+  const session = getSession(state.db, sessionId);
+  const project = session?.projectId ? getProject(state.db, session.projectId) : undefined;
+  const projectRoot = project?.rootPath ?? process.cwd();
+  // The same guard as for any other message.
+  const { hooks } = prepareRun(projectRoot, getSettings(state.db));
+  const submit = await engineHook(state.broadcast, "UserPromptSubmit", hooks, sessionId, projectRoot, { input: text, prompt: text });
+  if (submit.blocked) throw new ApiError(ErrorCodes.BAD_REQUEST, `prompt blocked by hook: ${submit.reason ?? "no reason given"}`);
+  const id = ulid();
+  if (!steerRun(sessionId, id, text.trim(), submit.additionalContext.join("\n") || undefined)) return false;
+  state.broadcast(createEvent("message.waiting", { id, text: text.trim() }, { sessionId }));
+  return true;
 }
 
 /**
@@ -879,6 +959,7 @@ export function createHandler(state: EngineState) {
           const prepared = prepareRun(projectRoot, settings);
           if (getRun(sessionId) || startingTurns.has(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
           const model = wanted ?? prepared.model ?? settings.model;
+          if (isAgentRoute(model)) throw new ApiError(ErrorCodes.BAD_REQUEST, "This agent looks after its own memory. There is nothing to summarise here");
           // Reserved like a message, so that one sent at the same moment is refused before it is stored.
           startingTurns.add(sessionId);
           await startWithRoute(state, sessionId, model, ({ token: routeToken, model }) => ({
@@ -901,8 +982,17 @@ export function createHandler(state: EngineState) {
       };
       if (await handleHarnessRoute(harnessCtx, req, res, url)) return;
       if (await handleLearnRoute(state, req, res, url)) return;
+      const waitingMatch = /^\/v1\/sessions\/([^/]+)\/steer\/([^/]+)$/.exec(pathname);
+      if (waitingMatch && req.method === "DELETE") {
+        const [sessionId, id] = [decodeURIComponent(waitingMatch[1]), decodeURIComponent(waitingMatch[2])];
+        const text = await unsteerRun(sessionId, id);
+        if (text === undefined) throw new ApiError(ErrorCodes.CONFLICT, "the agent has read it already", 409);
+        state.broadcast(createEvent("message.taken", { id }, { sessionId }));
+        sendJson(res, 200, { text });
+        return;
+      }
 
-      const sessionMatch = /^\/v1\/sessions\/([^/]+)(?:\/(messages|abort|transcript|trace))?$/.exec(pathname);
+      const sessionMatch = /^\/v1\/sessions\/([^/]+)(?:\/(messages|steer|abort|transcript|trace))?$/.exec(pathname);
       if (sessionMatch) {
         const sessionId = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2] ?? "";
@@ -939,6 +1029,16 @@ export function createHandler(state: EngineState) {
         if (action === "abort" && req.method === "POST") {
           const aborted = abortSessionRun(depsFor(state), sessionId);
           sendJson(res, 200, { ok: true, aborted });
+          return;
+        }
+        if (action === "steer" && req.method === "GET") {
+          sendJson(res, 200, { waiting: waitingFor(sessionId) });
+          return;
+        }
+        if (action === "steer" && req.method === "POST") {
+          const body = await readBody(req);
+          if (!(await steer(state, sessionId, typeof body.text === "string" ? body.text : ""))) throw new ApiError(ErrorCodes.CONFLICT, "the agent is not working any more", 409, { reason: "no_run" });
+          sendJson(res, 202, { sessionId, accepted: true });
           return;
         }
         if (action === "messages" && req.method === "POST") {
@@ -1044,7 +1144,7 @@ export function createHandler(state: EngineState) {
         sendJson(
           res,
           200,
-          rows.map((row) => ({
+          [...rows.map((row) => ({
             provider: row.kind,
             providerName: row.provider_name,
             providerId: row.provider_id,
@@ -1056,8 +1156,16 @@ export function createHandler(state: EngineState) {
             priceOut: row.price_out,
             verifiedAt: row.verified_at,
             contextTokens: row.context_tokens ?? undefined,
-          })),
+            efforts: row.efforts ?? undefined,
+            effortDefault: row.effort_default ?? undefined,
+            effort: row.effort ?? undefined,
+          })), ...agentModels(getSettings(state.db))],
         );
+        return;
+      }
+      if (pathname === "/v1/models/effort" && req.method === "PUT") {
+        const body = await readBody(req);
+        sendJson(res, 200, await gateAdmin(state, "/effort", { method: "PUT", body: JSON.stringify({ model: body.model, level: body.level ?? null }) }));
         return;
       }
       if (pathname === "/v1/models/order" && req.method === "GET") {
@@ -1166,6 +1274,18 @@ export function createHandler(state: EngineState) {
         return;
       }
 
+      if (pathname === "/v1/outside-agents" && req.method === "GET") {
+        sendJson(res, 200, { agents: agentList(getSettings(state.db)) });
+        return;
+      }
+      // Whether commands can run in a box for this project, and why not.
+      if (pathname === "/v1/box" && req.method === "GET") {
+        const root = url.searchParams.get("root") ?? "";
+        if (!path.isAbsolute(root) || !fs.existsSync(root)) throw new ApiError(ErrorCodes.NOT_FOUND, "no such folder");
+        const { box, missing } = boxFor(root);
+        sendJson(res, 200, { on: getSettings(state.db).box, works: Boolean(box), missing, network: box?.kind === "windows", open: box?.kind === "windows" ? openDisks() : [] });
+        return;
+      }
       if (pathname === "/v1/settings" && req.method === "GET") {
         sendJson(res, 200, getSettings(state.db));
         return;
@@ -1181,7 +1301,11 @@ export function createHandler(state: EngineState) {
         if (typeof body.maxTurns === "number") patch.maxTurns = Math.min(Math.max(Math.floor(body.maxTurns), 1), 50);
         if (typeof body.instructions === "boolean") patch.instructions = body.instructions;
         if (typeof body.ecc === "boolean") patch.ecc = body.ecc;
+        if (typeof body.checks === "boolean") patch.checks = body.checks;
+        if (typeof body.box === "boolean") patch.box = body.box;
+        if (Array.isArray(body.agents)) patch.agents = agentList(getSettings(state.db)).map((agent) => agent.id).filter((id) => (body.agents as unknown[]).includes(id));
         if (typeof body.compactAt === "number" && body.compactAt >= 0.4 && body.compactAt <= 0.95) patch.compactAt = body.compactAt;
+        if (patch.box === false && getSettings(state.db).box) unmark(listProjects(state.db).map((project) => project.rootPath));
         sendJson(res, 200, putSettings(state.db, patch));
         return;
       }

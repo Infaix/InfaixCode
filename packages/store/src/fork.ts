@@ -48,6 +48,8 @@ export function forkSession(db: Db, sessionId: string, fromEventId: string, titl
     }
     for (const event of sourceEvents) {
       if (event.id > fromEventId) break;
+      // Another agent's own conversation belongs to the first chat. Here it starts anew and is told what was said.
+      if (event.type === "agent.session") continue;
       const newEventId = ulid();
       db.prepare(
         "INSERT INTO events (id, type, ts, session_id, task_id, agent_id, project_id, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

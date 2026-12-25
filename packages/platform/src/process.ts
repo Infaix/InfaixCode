@@ -67,6 +67,26 @@ export function findProgram(name: string, envPath = process.env.PATH ?? process.
   return undefined;
 }
 
+/** How to start a program, also one that is a script on Windows. Its arguments must be ours, never someone's text. */
+export function startable(file: string, args: string[]): { file: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  if (!isWindows() || /\.(exe|com)$/i.test(file)) return { file, args };
+  // cmd reads these characters as its own, even inside quotes.
+  const odd = [file, ...args].find((part) => /["%!^&|<>\r\n]/.test(part));
+  if (odd !== undefined) throw new Error(`"${odd.slice(0, 60)}" has a character Windows commands cannot take here`);
+  return shellCommand([file, ...args].map((part) => `"${part}"`).join(" "));
+}
+
+/** Like findProgram, and also finds the ".cmd" files that npm puts on PATH. Those have to be started through the shell. */
+export function findCommand(name: string, envPath = process.env.PATH ?? process.env.Path ?? ""): string | undefined {
+  const exe = findProgram(name, envPath);
+  if (exe || !isWindows()) return exe;
+  return envPath
+    .split(path.delimiter)
+    .filter((dir) => path.isAbsolute(dir) && !/["%!^&|<>]/.test(dir))
+    .map((dir) => path.join(dir, `${name}.cmd`))
+    .find((file) => fs.existsSync(file));
+}
+
 export function killTree(child: ChildProcess | undefined): void {
   if (!child || child.pid === undefined || child.killed) return;
   if (isWindows()) {

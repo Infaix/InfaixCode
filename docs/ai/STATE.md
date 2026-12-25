@@ -39,7 +39,22 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
-### 2026-12-25 — Harness: tool work kept between messages, notes, skills, background commands (Claude, UNCOMMITTED)
+### 2026-12-25 (2) — Claude: the rest of the harness and IDE report
+- **Built:** a sandbox for commands (`apps/cli-rs/src/boxed.rs`, `packages/platform/src/box.ts`, `packages/runtime/src/box-guard.ts`), other agents in the model menu (`packages/runtime/src/outside-agent.ts`, `apps/engine/src/agents.ts`), language server errors for the agent (`apps/engine/src/checks.ts`), taking back a waiting message, reads side by side, daily tidying (`apps/engine/src/tidy.ts`), guard hooks that block when they fail. Settings pages "Other agents" and "Sandbox and checks".
+- **Reviews:** seven haiku reviews, four of them of fixes, and two rounds of the automatic security review. Fixed among others: a boxed command could replace the program that builds the box, Git settings in unusual places, a request that calls itself "read" but runs a command, a fork that shared the other agent's conversation, first errors lost when a file changed twice, sentences starting with "/" that the CLI swallowed.
+- **Known, not done:** no real agent, model, language server, Mac or Linux was used. The browser version has no pages for this. OD-37 and OD-38 need Cedric.
+
+### 2026-12-25 — "/" commands, effort levels, build and test, messages during a run (Claude, UNCOMMITTED)
+- Report: `docs/HARNESS_AND_IDE_REPORT.md` (DeepSeek Harness, Hermes, OpenCode, Pi, Void, VS Code against ours). Ideas only, no code copied.
+- Gate: `effort.ts` (levels per model from OpenRouter, LM Studio, Ollama and DeepSeek; NVIDIA and OpenCode Go publish none), more room for the answer at high levels (counted before the budget check), a provider that is silent for 3 minutes counts as down, two indexes on the usage table.
+- Engine: `build.ts` (listed commands only, trusted folders only, problems from the output) with `/v1/tasks` and `/v1/build`; `POST /v1/sessions/:id/steer`: words for a working agent, read between two steps, same prompt hook. Unread words start the next turn or come back as `message.unheard`.
+- Runtime: edits forgive spaces, look-alike signs and a shared indentation when exactly one place fits; `syntax-check.ts` after a change; search says when it is incomplete; per-message context left the instructions, so they stay the same between messages. A hook answer that is cut off blocks.
+- Desktop: `slash.rs`, `effort.rs`, `steps.rs`, `build_view.rs`. Rust CLI: the same commands with values, `/effort`, `/build`, `/test`, `/run`, `/update`. Node CLI: Tab completes commands, answers and messages work during a run (they used to wait for its end).
+- Two haiku reviewers, 19 findings: 14 fixed, most with tests. Kept on purpose: a failed guard hook lets the tool run (OD-36), a build error is hidden when a language server reports the same line, switching chats while an agent works.
+- Not tried: a real model or provider, a Mac, a real compiler other than through npm scripts.
+
+
+### 2026-12-25 — Harness: tool work kept between messages, notes, skills, background commands (Claude, commit `570dbbb`)
 - From five haiku studies of Hermes and DeepSeek Harness (ideas only): `packages/store/src/history.ts` rebuilds the tool calls and results for the next message (24,000 characters, newest first); `search_sessions` also finds what the agent wrote; `find_skills`/`load_skill`; `apps/engine/src/learn.ts` (project notes and skill drafts, both only after the user's yes, OD-35); `jobs.ts` (bash `background: true`, `background_command`); `outputs.ts` (`read_output`).
 - Desktop: `learn_view.rs`, a bar above the message box and Settings, Memory. The CLIs and the web app have no screens for these yet.
 - Three haiku reviewers; fixed with tests: NUL in a background command took the engine down; `resolveWithin` looked at `\\\\host\\share` paths before refusing them (Windows would sign in to that host); forking copied only the first 5,000 events; a summary dropped the last tool steps; damaged note files. Skill search re-ranked (rare words count more).

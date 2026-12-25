@@ -7,6 +7,17 @@ pub const PAGE: usize = 8;
 pub const MAX_PINNED: usize = 4;
 
 impl Shell {
+    /// Pins a skill to every message, or takes it off again.
+    pub(crate) fn pin_skill(&mut self, id: &str) {
+        if let Some(i) = self.pinned.iter().position(|p| p == id) {
+            self.pinned.remove(i);
+        } else if self.pinned.len() < MAX_PINNED {
+            self.pinned.push(id.to_string());
+        } else {
+            self.toast("Four skills at most. Remove one first.", Tone::Info);
+        }
+    }
+
     pub(crate) fn open_skills(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = !self.skills_open;
         self.close_sheets();
@@ -72,13 +83,7 @@ impl Shell {
                                 div().pt(px(2.)).child(
                                     checkbox(t, SharedString::from(format!("skill-{}", row.id)), format!("Pin skill {}", row.name), checked)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(i) = this.pinned.iter().position(|p| p == &id) {
-                                                this.pinned.remove(i);
-                                            } else if this.pinned.len() < MAX_PINNED {
-                                                this.pinned.push(id.clone());
-                                            } else {
-                                                this.toast("Four skills at most. Remove one first.", Tone::Info);
-                                            }
+                                            this.pin_skill(&id);
                                             cx.notify();
                                         })),
                                 ),

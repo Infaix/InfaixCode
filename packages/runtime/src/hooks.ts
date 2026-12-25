@@ -8,6 +8,11 @@ export interface HookSpec {
   matcher?: string;
   command: string;
   timeoutMs?: number;
+  /**
+   * PreToolUse and UserPromptSubmit are guards: one that crashes, times out or ends with an unknown code stops the
+   * step, because it could not look. "allow" lets the step go on instead.
+   */
+  onFailure?: "allow";
 }
 
 export type HookConfig = Partial<Record<HookEvent, HookSpec[]>>;
@@ -78,6 +83,9 @@ function matchesPattern(matcher: string | undefined, toolName: string | undefine
   }
 }
 
+/** After a hook has ended, how long its last output may take. A program it left running can hold the pipes open for ever. */
+const LAST_OUTPUT_MS = 2_000;
+
 interface HookOutcome {
   exitCode: number | null;
   durationMs: number;
@@ -112,10 +120,14 @@ async function runHook(
   return new Promise((resolve) => {
     let settled = false;
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    let lastOutput: ReturnType<typeof setTimeout> | undefined;
     const finish = (result: HookOutcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      clearTimeout(lastOutput);
+      child?.stdout?.destroy();
+      child?.stderr?.destroy();
       resolve(result);
     };
     const elapsed = () => Date.now() - startMs;
@@ -140,7 +152,11 @@ async function runHook(
           reason = json.reason;
         }
       } catch {
-        // not JSON; that's ok
+        // Plain text is no decision. Half an answer may have been a "block", so where a hook guards something it counts as one.
+        if (stdout.trimStart().startsWith("{") && (event === "PreToolUse" || event === "UserPromptSubmit")) {
+          decision = "block";
+          reason = "the hook's answer could not be read";
+        }
       }
       finish({
         exitCode: code,
@@ -174,13 +190,11 @@ async function runHook(
       child.stdin?.write(JSON.stringify({ event, ...payload, input: currentInput }));
       child.stdin?.end();
 
-      child.stdout?.on("data", (chunk: Buffer) => {
-        const s = chunk.toString();
-        if (stdout.length + s.length <= 65536) stdout += s;
+      child.stdout?.setEncoding("utf8").on("data", (s: string) => {
+        if (stdout.length <= 65536) stdout += s;
       });
 
-      child.stderr?.on("data", (chunk: Buffer) => {
-        const s = chunk.toString();
+      child.stderr?.setEncoding("utf8").on("data", (s: string) => {
         if (stderr.length + s.length <= 65536) stderr += s;
       });
 
@@ -190,7 +204,11 @@ async function runHook(
         if (child?.pid === undefined) finishWith(null);
       });
 
-      child.on("exit", (code) => finishWith(code));
+      // "exit" can come before the output is read: a "block" still in the pipe must not be missed. "close" comes after it.
+      child.on("exit", (code) => {
+        if (timedOut) finishWith(code);
+        else lastOutput = setTimeout(() => finishWith(code), LAST_OUTPUT_MS);
+      });
       child.on("close", (code) => finishWith(code));
     } catch (err) {
       finish({
@@ -282,7 +300,13 @@ export async function runHooks(
       }
     }
 
-    // Other exit codes / spawn error: record but continue (non-blocking)
+    // Anything else means the hook itself failed. It is recorded, and a guard that could not look stops the step.
+    if (result.exitCode !== 0 && (event === "PreToolUse" || event === "UserPromptSubmit") && spec.onFailure !== "allow") {
+      blocked = true;
+      const how = result.timedOut ? "took too long" : result.error ? `did not run (${result.error})` : `ended with code ${result.exitCode ?? "none"}`;
+      blockReason = `the hook "${spec.command.slice(0, 80)}" ${how}, so it could not check this. Fix it, or add "onFailure": "allow" to it in your settings`;
+      break;
+    }
   }
 
   return {

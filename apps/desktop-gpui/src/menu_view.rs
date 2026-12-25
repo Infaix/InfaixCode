@@ -39,10 +39,10 @@ pub(crate) fn key_hint(t: &Theme, keys: &'static str) -> gpui::Div {
         .py(px(1.))
         .rounded(px(3.))
         .border_1()
-        .border_color(t.line)
+        .border_color(t.edge())
         .bg(t.bg_soft)
         .font_family(MONO)
-        .text_size(px(11.))
+        .text_size(px(12.))
         .text_color(t.muted)
         .child(widgets::shortcut(keys))
 }

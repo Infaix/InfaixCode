@@ -1,16 +1,23 @@
 // The part of the API behind the editor window: Git, search, file actions, extensions and short model answers.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, ErrorCodes } from "#contracts";
 import { Completer } from "./complete.ts";
 import type { CompleteDeps } from "./complete.ts";
 import { bringBack, discardCopy, listCopies, makeCopy, takeBack } from "./copies.ts";
 import { Extensions } from "./extensions.ts";
+import { requireProjectDir } from "./files.ts";
 import { gitAction, gitBranches, gitCommitFiles, gitDiffText, gitHub, gitLines, gitLog, gitSides, gitStatus, restoreCopies } from "./git.ts";
 import type { McpHub } from "./mcp.ts";
-import { deleteFile, editFiles, makeFolder, moveFile, projectTasks, replaceInProject, searchProject } from "./search.ts";
+import { findProblems, pickTask, projectTasks } from "./build.ts";
+import type { Jobs } from "./jobs.ts";
+import { deleteFile, editFiles, makeFolder, moveFile, replaceInProject, searchProject } from "./search.ts";
 
 export interface IdeDeps extends CompleteDeps {
   mcp: McpHub;
+  jobs: () => Jobs;
   /** Starts an empty session for a project folder and returns its id. */
   newSession: (projectRoot: string, title: string) => string;
   busy: (sessionId: string) => boolean;
@@ -19,6 +26,9 @@ export interface IdeDeps extends CompleteDeps {
   /** The model that Automatic means right now. Suggestions and commit messages do not move on to another by themselves. */
   pick: (model: string) => string;
 }
+
+/** Builds are kept beside the agents' background commands, under the folder they belong to. */
+const buildOf = (folder: string) => `build:${folder}`;
 
 export class Ide {
   private deps: IdeDeps;
@@ -32,6 +42,17 @@ export class Ide {
 
   private get extensions(): Extensions {
     return (this.found ??= new Extensions());
+  }
+
+  /** The last build of a folder: whether it runs, what it printed last, and the problems in it. */
+  private build(folder: string): unknown {
+    const job = this.deps.jobs().list(buildOf(folder), 60_000)[0];
+    if (!job) return { build: null };
+    // null: still running, or stopped before it could end by itself.
+    const ended = /^exit (\d+)$/.exec(job.exit ?? "");
+    // A command that is printed can look like an error in a file that is not there.
+    const problems = findProblems(folder, job.tail).filter((problem) => fs.existsSync(path.join(folder, problem.file)));
+    return { build: { root: folder, command: job.command, startedAt: job.startedAt, running: job.running, exit: ended ? Number(ended[1]) : null, output: job.tail.slice(-20_000), problems } };
   }
 
   /** Answers a request, or returns undefined when it is for someone else. */
@@ -99,7 +120,25 @@ export class Ide {
         return deleteFile(body.root, body.path);
       }
       case "GET tasks":
-        return { tasks: projectTasks(root) };
+        return { tasks: projectTasks(root, get("file")) };
+      case "POST build": {
+        const body = await readBody();
+        const folder = requireProjectDir(text(body.root));
+        const task = pickTask(folder, body.command, body.file);
+        fs.mkdirSync(path.join(os.tmpdir(), "infaix-build"), { recursive: true });
+        const jobs = this.deps.jobs();
+        jobs.stopChat(buildOf(folder));
+        const started = jobs.start(buildOf(folder), task.command, folder);
+        if (!started.ok) throw new ApiError(ErrorCodes.CONFLICT, started.output, 409);
+        return this.build(folder);
+      }
+      case "GET build":
+        return this.build(requireProjectDir(text(root)));
+      case "POST build/stop": {
+        const folder = requireProjectDir(text((await readBody()).root));
+        this.deps.jobs().stopChat(buildOf(folder));
+        return this.build(folder);
+      }
       case "GET extensions":
         return { extensions: this.extensions.list() };
       case "GET extensions/search":

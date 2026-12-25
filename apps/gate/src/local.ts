@@ -55,7 +55,7 @@ export interface LmModel {
   type?: string;
   key: string;
   max_context_length?: number;
-  capabilities?: { trained_for_tool_use?: boolean };
+  capabilities?: { trained_for_tool_use?: boolean; reasoning?: { allowed_options?: unknown; default?: unknown } };
   loaded_instances?: Array<{ id: string; config?: { context_length?: number } }>;
 }
 

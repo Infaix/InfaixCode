@@ -9,7 +9,7 @@ export interface InfaixSettings {
     allow?: string[];
     deny?: string[];
   };
-  hooks?: Record<string, Array<{ matcher?: string; command: string; timeoutMs?: number }>>;
+  hooks?: Record<string, Array<{ matcher?: string; command: string; timeoutMs?: number; onFailure?: "allow" }>>;
   env?: Record<string, string>;
   statusLine?: { command: string };
 }
@@ -148,6 +148,7 @@ export function validateSettings(raw: unknown, source: string): InfaixSettings {
           matcher: typeof hook.matcher === "string" ? hook.matcher : undefined,
           command: hook.command,
           timeoutMs: typeof hook.timeoutMs === "number" ? hook.timeoutMs : undefined,
+          onFailure: hook.onFailure === "allow" ? ("allow" as const) : undefined,
         };
       });
     }
@@ -220,7 +221,7 @@ export function mergeSettings(layers: InfaixSettings[]): InfaixSettings {
   const result: InfaixSettings = {};
   const allowList: Set<string> = new Set();
   const denyList: Set<string> = new Set();
-  const hooksMap: Record<string, Array<{ matcher?: string; command: string; timeoutMs?: number }>> = {};
+  const hooksMap: Record<string, Array<{ matcher?: string; command: string; timeoutMs?: number; onFailure?: "allow" }>> = {};
   const envMap: Record<string, string> = {};
 
   for (const layer of layers) {

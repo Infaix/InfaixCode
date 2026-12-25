@@ -310,7 +310,7 @@ fn inline(text: &str) -> Vec<Seg> {
 pub fn command_word(text: &str) -> Option<&str> {
     let word = text.split_whitespace().next()?;
     let tail = word.strip_prefix('/')?;
-    if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | ':')) {
+    if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '_' | '.')) {
         Some(word)
     } else {
         None
@@ -364,12 +364,35 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// Commands that start with the typed input, while the input is a bare "/word".
-pub fn slash_matches<'a>(input: &str, commands: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
-    if !input.starts_with('/') || input.contains(char::is_whitespace) {
-        return Vec::new();
+/// How well a name fits what was typed, lowest first. None when it does not.
+pub fn fit(name: &str, about: &str, typed: &str) -> Option<u8> {
+    let (name, typed) = (name.trim_start_matches('/').to_lowercase(), typed.trim().to_lowercase());
+    if typed.is_empty() || name == typed {
+        return Some(0);
     }
-    commands.iter().copied().filter(|(cmd, _)| cmd.starts_with(input)).collect()
+    if name.starts_with(&typed) {
+        return Some(1);
+    }
+    if name.split([':', '-', '_', '/', ' ', '.']).any(|part| part.starts_with(&typed)) {
+        return Some(2);
+    }
+    if name.contains(&typed) {
+        return Some(3);
+    }
+    // Letters in order, as in "cmit" for "commit". The first letter has to be right, or everything matches.
+    let mut letters = name.chars();
+    if typed.len() > 1 && name.chars().next() == typed.chars().next() && typed.chars().all(|c| letters.any(|n| n == c)) {
+        return Some(4);
+    }
+    let about = about.to_lowercase();
+    (typed.len() > 2 && typed.split_whitespace().all(|word| about.contains(word) || name.contains(word))).then_some(5)
+}
+
+/// The rows that fit, best first. Rows that fit equally well keep their order.
+pub fn best_fits<'a>(typed: &str, rows: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut found: Vec<(u8, (&str, &str))> = rows.iter().filter_map(|row| Some((fit(row.0, row.1, typed)?, *row))).collect();
+    found.sort_by_key(|(fits, _)| *fits);
+    found.into_iter().map(|(_, row)| row).collect()
 }
 
 /// Rows of an approval request, each value wrapped under a label. Nothing is cut: the view scrolls instead.
@@ -540,7 +563,7 @@ mod tests {
         assert_eq!(command_word("/ecc:plan the login page"), Some("/ecc:plan"));
         assert_eq!(command_word("/usr/bin is missing"), None);
         assert_eq!(command_word("/"), None);
-        assert_eq!(command_word("/a1"), None);
+        assert_eq!(command_word("/a1"), Some("/a1"));
         assert_eq!(command_word("hello /x"), None);
     }
 
@@ -554,11 +577,14 @@ mod tests {
     }
 
     #[test]
-    fn slash_matches_only_bare_words() {
-        let commands = [("/model", "m"), ("/mode", "x"), ("/quit", "q")];
-        assert_eq!(slash_matches("/mo", &commands).len(), 2);
-        assert!(slash_matches("/mo ", &commands).is_empty());
-        assert!(slash_matches("mo", &commands).is_empty());
+    fn the_closest_command_comes_first() {
+        let commands = [("/model", "m"), ("/mode", "x"), ("/ecc:code-review", "q"), ("/preview", "p"), ("/cost", "tokens used")];
+        let names = |typed: &str| best_fits(typed, &commands).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names("mo"), ["/model", "/mode"]);
+        assert_eq!(names("mode")[0], "/mode");
+        assert_eq!(names("review"), ["/ecc:code-review", "/preview"]);
+        assert_eq!(names("tokens"), ["/cost"]);
+        assert!(names("zzz").is_empty());
     }
 
     #[test]

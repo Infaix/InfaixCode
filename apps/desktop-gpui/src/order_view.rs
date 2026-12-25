@@ -61,7 +61,7 @@ impl Order {
         events
             .iter()
             .rev()
-            .find(|event| event.get("type").and_then(Value::as_str) == Some("message.user"))
+            .find(|event| event.get("type").and_then(Value::as_str) == Some("message.user") && event.pointer("/payload/during").is_none())
             .and_then(|event| event.pointer("/payload/auto"))
             .and_then(Value::as_bool)
             .unwrap_or(false)
@@ -81,7 +81,7 @@ impl Order {
 }
 
 pub(crate) fn auto_row() -> ModelRow {
-    ModelRow { route: AUTO.into(), label: "Automatic".into(), free: false, context: None, price_in: None, price_out: None }
+    ModelRow { route: AUTO.into(), label: "Automatic".into(), free: false, context: None, price_in: None, price_out: None, efforts: Vec::new(), effort_default: None, effort: None }
 }
 
 pub(crate) fn read_order(body: &Value) -> Vec<Step> {

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { createEvent } from "#contracts";
+import { ApiError, ErrorCodes, createEvent } from "#contracts";
 import type { Failure, InfaixEvent, RunRequest, Why, WorkerLine } from "#contracts";
 import { killTree, logPath, spawnNode, ensureDir } from "#platform";
 import { createApproval, decideApproval, expireApprovals, getApproval, markBashAfter, mirrorUsage, recordCheckpointFile, saveTodos, updateSessionStatus } from "#store";
@@ -21,6 +21,8 @@ export interface SupervisorDeps {
   callTool?: (server: string, tool: string, args: unknown, request: RunRequest) => Promise<{ ok: boolean; output: string }>;
   /** Takes over a command the user allowed to run in the background. */
   startJob?: (request: RunRequest, command: string) => { ok: boolean; output: string };
+  /** New errors after a change, for the agent. */
+  checkFile?: (request: RunRequest, file: string, before: string | undefined, after: string) => Promise<string | undefined>;
   runTask?: (parent: RunRequest, task: { subagent: string; prompt: string }) => Promise<{ ok: boolean; output: string }>;
   /** Notification hook point: the agent is waiting on the user (HF-07). */
   onApprovalRequested?: (request: RunRequest, approval: unknown) => void;
@@ -28,7 +30,7 @@ export interface SupervisorDeps {
   onModel?: (model: string, failure?: Failure) => void;
 }
 
-export type RunOutcome = { ok: boolean; text?: string; error?: string; aborted?: boolean; /** Ended at the step limit, not because it was done. */ cut?: boolean; model?: string; why?: Why; retryAt?: string };
+export type RunOutcome = { ok: boolean; text?: string; error?: string; aborted?: boolean; /** Ended at the step limit, not because it was done. */ cut?: boolean; /** What the user wrote during the run and the agent never read. */ unread?: string[]; model?: string; why?: Why; retryAt?: string };
 
 interface RunState {
   sessionId: string;
@@ -38,6 +40,12 @@ interface RunState {
   routeToken: string;
   finished: boolean;
   aborting: boolean;
+  /** Only summarises older messages: nobody reads new ones. */
+  deaf: boolean;
+  /** Written by the user during the run and not read by the agent yet, by id. */
+  unread: Map<string, string>;
+  /** Words the user wants back: called with whether the agent had not read them yet. */
+  asked: Map<string, (taken: boolean) => void>;
   /** Sessions of subagents started by this run. Stopping the run stops them too. */
   children: Set<string>;
   finish: (result: RunOutcome) => void;
@@ -101,14 +109,16 @@ export function startRun(
     env: cleanEnv(),
     stdio: ["pipe", "pipe", "pipe"],
   });
-  const run: RunState = { sessionId: request.sessionId, root: parent?.root ?? request.sessionId, child, routeToken: request.routeToken, finished: false, aborting: false, children: new Set(), finish: () => {} };
+  const run: RunState = { sessionId: request.sessionId, root: parent?.root ?? request.sessionId, child, routeToken: request.routeToken, finished: false, aborting: false, children: new Set(), deaf: Boolean(request.compactOnly), unread: new Map(), asked: new Map(), finish: () => {} };
   runs.set(request.sessionId, run);
   parent?.children.add(request.sessionId);
 
   const finish = (run.finish = (result: RunOutcome) => {
     if (run.finished) return;
     run.finished = true;
-    onFinish?.(result);
+    for (const answer of run.asked.values()) answer(false);
+    const unread = [...run.unread.values()];
+    onFinish?.(unread.length ? { ...result, unread } : result);
     if (runs.get(request.sessionId) === run) runs.delete(request.sessionId);
     parent?.children.delete(request.sessionId);
     for (const child of run.children) abortRun(deps, child);
@@ -183,6 +193,8 @@ function handleLine(
   }
   if (message.type === "event") {
     deps.broadcast(message.event);
+    const during = message.event.type === "message.user" ? (message.event.payload as { during?: string }).during : undefined;
+    if (during) runs.get(request.sessionId)?.unread.delete(during);
     recordSideEffects(deps.db, request, message.event);
     if (message.event.type === "model.switched") {
       const { from, why, retryAt } = message.event.payload as { from: string; why: Why; retryAt?: string };
@@ -218,11 +230,15 @@ function handleLine(
     deps.onApprovalRequested?.(request, approval);
     return;
   }
+  if (message.type === "unsteered") {
+    runs.get(request.sessionId)?.asked.get(String(message.id))?.(message.taken === true);
+    return;
+  }
   if (message.type === "approval.expired") {
     closeApprovals(deps, request.sessionId, root, String(message.id));
     return;
   }
-  if (message.type === "task.request" || message.type === "mcp.request" || message.type === "job.request") {
+  if (message.type === "task.request" || message.type === "mcp.request" || message.type === "job.request" || message.type === "check.request") {
     const { id } = message;
     const reply = (ok: boolean, output: string) => {
       try {
@@ -232,6 +248,17 @@ function handleLine(
         // worker gone
       }
     };
+    if (message.type === "check.request") {
+      const { before, after } = message;
+      try {
+        const file = resolveWithin(request.projectRoot, String(message.path));
+        if (!request.checks?.includes(path.extname(file).toLowerCase()) || !deps.checkFile) return reply(false, "");
+        deps.checkFile(request, file, before, String(after)).then((said) => reply(true, said ?? ""), () => reply(false, ""));
+      } catch {
+        reply(false, "");
+      }
+      return;
+    }
     if (message.type === "job.request") {
       try {
         const started = request.background ? deps.startJob?.(request, String(message.command)) : undefined;
@@ -285,6 +312,39 @@ function recordSideEffects(db: Db, request: RunRequest, event: InfaixEvent): voi
   } catch (err) {
     logLine(`[supervisor] side effect for ${event.type} failed: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+/** Hands words to a run that is going on. False when there is none that can still read them. */
+export function steerRun(sessionId: string, id: string, text: string, context?: string): boolean {
+  const run = runs.get(sessionId);
+  if (run?.deaf) throw new ApiError(ErrorCodes.CONFLICT, "The conversation is being summarised. Send it again in a moment.", 409);
+  if (!run || run.finished || run.aborting || !run.child.stdin?.writable) return false;
+  if (run.unread.size >= 20) throw new ApiError(ErrorCodes.CONFLICT, "20 messages are waiting already. Let the agent read them first.", 409);
+  run.unread.set(id, text);
+  run.child.stdin.write(`${JSON.stringify({ type: "steer", id, text, context })}\n`);
+  return true;
+}
+
+/** What a working agent has not read yet, oldest first. */
+export const waitingFor = (sessionId: string) => [...(runs.get(sessionId)?.unread ?? [])].map(([id, text]) => ({ id, text }));
+
+/** Takes words back that the agent has not read. Their text, or undefined when it was too late. */
+export function unsteerRun(sessionId: string, id: string): Promise<string | undefined> {
+  const run = runs.get(sessionId);
+  const text = run?.unread.get(id);
+  if (!run || text === undefined || run.finished || !run.child.stdin?.writable) return Promise.resolve(undefined);
+  if (run.asked.has(id)) throw new ApiError(ErrorCodes.CONFLICT, "It is being taken back already.", 409);
+  return new Promise((resolve) => {
+    const done = (taken: boolean) => {
+      clearTimeout(timer);
+      run.asked.delete(id);
+      if (taken) run.unread.delete(id);
+      resolve(taken ? text : undefined);
+    };
+    const timer = setTimeout(() => done(false), 15_000);
+    run.asked.set(id, done);
+    run.child.stdin!.write(`${JSON.stringify({ type: "unsteer", id })}\n`);
+  });
 }
 
 export function abortRun(deps: SupervisorDeps, sessionId: string): boolean {

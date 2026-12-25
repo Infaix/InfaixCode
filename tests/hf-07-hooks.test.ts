@@ -491,6 +491,40 @@ process.exit(0);`,
   });
 });
 
+describe("HF-07 a hook's last words", () => {
+  const run = async (body: string) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ix-hook-last-"));
+    const script = path.join(dir, "hook.mjs");
+    fs.writeFileSync(script, body);
+    const start = Date.now();
+    const result = await runHooks("PreToolUse", { toolName: "bash", input: {} }, { PreToolUse: [{ command: `node "${script}"` }] }, { cwd: dir, trusted: true });
+    return { result, ms: Date.now() - start };
+  };
+
+  test("a block at the end of a long answer is not missed", async () => {
+    const { result } = await run('process.stdout.write(JSON.stringify({ note: "x".repeat(60000), decision: "block", reason: "no" }));');
+    assert.equal(result.blocked, true);
+    assert.equal(result.reason, "no");
+  });
+
+  test("half an answer, or one that is too long, blocks", async () => {
+    for (const body of ['process.stdout.write(\'{"decision":"blo\');', 'process.stdout.write(JSON.stringify({ note: "x".repeat(200000), decision: "block" }));']) {
+      const { result } = await run(body);
+      assert.equal(result.blocked, true);
+      assert.match(result.reason ?? "", /could not be read/);
+    }
+    assert.equal((await run('process.stdout.write("all fine");')).result.blocked, false);
+  });
+
+  test("a program the hook left running does not hold the run up", async () => {
+    const { result, ms } = await run(`import { spawn } from "node:child_process";
+      spawn(process.execPath, ["-e", "setTimeout(() => {}, 9000)"], { stdio: ["ignore", "inherit", "inherit"], detached: true }).unref();
+      process.stdout.write('{"decision":"block","reason":"held"}');`);
+    assert.equal(result.reason, "held");
+    assert.ok(ms < 8000, `${ms} ms`);
+  });
+});
+
 describe("HF-07 hooks end-to-end secret isolation", () => {
   test("a running hook cannot see secret-shaped env vars", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ix-hook-env-"));
@@ -508,5 +542,19 @@ describe("HF-07 hooks end-to-end secret isolation", () => {
     const keys = result.additionalContext.join(",");
     assert.ok(keys.includes("INFAIX_HOOK_EVENT"));
     assert.ok(!/FOO_API_KEY|GITHUB_TOKEN/.test(keys), keys);
+  });
+});
+
+describe("a guard that fails", () => {
+  const run = (event: "PreToolUse" | "UserPromptSubmit" | "PostToolUse", spec: object) =>
+    runHooks(event, { toolName: "bash", input: { command: "x" } }, { [event]: [{ command: "exit 1", timeoutMs: 5000, ...spec }] }, { cwd: os.tmpdir(), trusted: true });
+  test("stops the step, unless the settings say otherwise", async () => {
+    const guard = await run("PreToolUse", {});
+    assert.equal(guard.blocked, true);
+    assert.match(guard.reason!, /ended with code 1.*onFailure/);
+    assert.equal((await run("UserPromptSubmit", {})).blocked, true);
+    assert.equal((await run("PreToolUse", { onFailure: "allow" })).blocked, false);
+    assert.equal((await run("PostToolUse", {})).blocked, false, "after the step there is nothing left to guard");
+    assert.match((await run("PreToolUse", { command: `"${process.execPath}" -e "setTimeout(()=>{},9000)"`, timeoutMs: 400 })).reason!, /took too long/);
   });
 });

@@ -1,3 +1,4 @@
+import type { Box } from "#platform";
 import type { HistoryMessage, InfaixEvent } from "#contracts";
 import type { PermissionMode, ToolPolicy } from "#security";
 
@@ -24,6 +25,8 @@ export interface ToolResult {
 export interface ToolHost {
   specs: ToolSpec[];
   run(call: ToolCallRequest): Promise<ToolResult>;
+  /** What checks of earlier changes found meanwhile, each told once. Waits up to this long for those still going on. */
+  late?(waitMs: number): Promise<string | undefined>;
 }
 
 /** What the user is shown before saying yes. Only fields the tool really declares are filled. */
@@ -58,6 +61,10 @@ export interface ToolContext {
   startBackground?: (command: string) => Promise<ToolResult>;
   /** Saves output that is too long to show, and returns the name to read it back by. */
   saveOutput?: (text: string) => string | undefined;
+  /** Asks for new errors after a change. Undefined when there are none, or nobody can tell. */
+  checkFile?: AgentRunOptions["checkFile"];
+  /** Commands run in here without asking. Those that need to get out ask first. */
+  box?: Box;
   /** When set, only these tool names are offered and runnable (subagents, --allowed-tools). */
   allowedTools?: string[];
 }
@@ -96,9 +103,14 @@ export interface AgentRunOptions {
   extraTools?: ToolContext["extraTools"];
   allowedTools?: ToolContext["allowedTools"];
   startBackground?: ToolContext["startBackground"];
+  box?: Box;
   saveOutput?: ToolContext["saveOutput"];
   /** Model context window in tokens (default 32k) and auto-compaction threshold (default 0.85), HF-04. */
   contextLimit?: number;
+  /** Asks for new errors after a change. Undefined when there are none, or nobody can tell. */
+  checkFile?: (abs: string, before: string | undefined, after: string) => Promise<string | undefined>;
+  /** What the user wrote since the run began, each once. The model reads it before its next step. */
+  heard?: () => Array<{ id: string; text: string; context?: string }>;
   /** Go on with these, in order, when the model cannot answer. */
   fallbacks?: Array<{ model: string; contextLimit?: number }>;
   compactThreshold?: number;

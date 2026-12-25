@@ -1,9 +1,12 @@
+import { brokenBy } from "./syntax-check.ts";
 import { changePreview, visibleText } from "./approval-text.ts";
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { shellCommand, killTree } from "#platform";
+import { boxedCommand, isAlive, shellCommand, killTree } from "#platform";
+import type { Box } from "#platform";
+import { remember, undo } from "./box-guard.ts";
 import { evaluateTool, resolveWithin } from "#security";
 import { createEvent } from "#contracts";
 import { replaceExact } from "./edit-text.ts";
@@ -15,6 +18,16 @@ import * as multiEditTool from "./tools/multi-edit.ts";
 import * as notebookEditTool from "./tools/notebook-edit.ts";
 import * as todoWriteTool from "./tools/todo-write.ts";
 import { webFetch, webFetchSpec } from "./tools/web.ts";
+
+/** How long an edit waits for the language server. Rust always takes longer, so there it is not waited for. */
+const CHECK_WAIT_MS = 1_500;
+interface Check {
+  done: boolean;
+  /** The file as it was when the agent last heard about it. */
+  before?: string;
+  said?: string;
+  work?: Promise<unknown>;
+}
 
 const MUTATING_TOOLS = new Set(["write", "edit", "multi_edit", "notebook_edit"]);
 
@@ -174,6 +187,7 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
       const pattern = new RegExp(asString(args.pattern), "i");
       const target = args.path ? resolveWithin(ctx.projectRoot, asString(args.path)) : ctx.projectRoot;
       const hits: string[] = [];
+      let skipped = 0;
       try {
         const stat = fs.statSync(target);
         if (stat.isFile()) {
@@ -186,7 +200,10 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
           walk(ctx.projectRoot, target, (file) => {
             if (hits.length >= 200) return;
             try {
-              if (fs.statSync(file).size > MAX_SEARCH_BYTES) return;
+              if (fs.statSync(file).size > MAX_SEARCH_BYTES) {
+                skipped += 1;
+                return;
+              }
               const text = fs.readFileSync(file, "utf8");
               text.split(/\r?\n/).forEach((line, index) => {
                 if (hits.length < 200 && pattern.test(line)) hits.push(`${relative(ctx.projectRoot, file)}:${index + 1}: ${line.trim()}`);
@@ -199,7 +216,9 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
       } catch {
         return { ok: false, output: "path not found" };
       }
-      return { ok: true, output: hits.length > 0 ? truncate(hits.join("\n")) : "no matches" };
+      // Said out loud, so half a result is not taken for all of it.
+      const notes = [hits.length >= 200 ? "[Stopped at 200 matches. There may be more: narrow the pattern or the path.]" : "", skipped ? `[${skipped} file${skipped === 1 ? "" : "s"} too large to search left out.]` : ""].filter(Boolean);
+      return { ok: true, output: [hits.length > 0 ? truncate(hits.join("\n")) : "no matches", ...notes].join("\n") };
     }
     case "glob": {
       return globWorkspace(fs.realpathSync(ctx.projectRoot), asString(args.pattern));
@@ -283,12 +302,97 @@ export function savedNote(id: string): string {
   return `${SAVED_NOTE}${id}. Read the part you need with read_output, by line or by a word to look for.]`;
 }
 
-function runBash(command: string, timeoutMs: number, ctx: ToolContext): Promise<ToolResult> {
+const FENCED = /access is denied|permission denied|operation not permitted|read-only file system|EPERM|EACCES|EROFS|os error 5\b|could not resolve host|ENOTFOUND|network is unreachable/i;
+
+/** Runs a command in the box, and undoes what it changed in files that decide what runs outside of it. */
+async function runBoxed(command: string, timeoutMs: number, ctx: ToolContext, box: Box): Promise<ToolResult> {
+  const free = await takeTurn(`${box.temp}.lock`, timeoutMs, ctx.signal);
+  if (ctx.signal?.aborted) return free?.(), { ok: false, output: "aborted" };
+  if (!free) return { ok: false, output: "another chat is still running a command in the sandbox of this project. Try again when it has finished" };
+  try {
+    return await runGuarded(command, timeoutMs, ctx, box);
+  } finally {
+    free();
+  }
+}
+
+/** One boxed command at a time in a project, also from other chats: two would take each other's traps for the state to go back to. */
+async function takeTurn(lock: string, waitMs: number, signal?: AbortSignal): Promise<(() => void) | undefined> {
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const mine = `${process.pid} ${randomUUID()}`;
+  for (const until = Date.now() + waitMs; ; ) {
+    try {
+      fs.writeFileSync(lock, mine, { flag: "wx" });
+      // A sign of life, because another program can get the number of one that ended.
+      const alive = setInterval(() => {
+        try {
+          fs.utimesSync(lock, new Date(), new Date());
+        } catch {
+          // taken away
+        }
+      }, 5_000);
+      alive.unref();
+      return () => {
+        clearInterval(alive);
+        try {
+          if (fs.readFileSync(lock, "utf8") === mine) fs.rmSync(lock, { force: true });
+        } catch {
+          // gone already
+        }
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST" && (err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+    }
+    try {
+      const said = fs.readFileSync(lock, "utf8");
+      // Left behind by a worker that was ended.
+      if (!isAlive(Number(said.split(" ")[0])) || Date.now() - fs.statSync(lock).mtimeMs > 60_000) {
+        // Moved first and looked at again: another chat may have taken its turn in between.
+        const old = `${lock}.${mine.split(" ")[1]}`;
+        fs.renameSync(lock, old);
+        if (fs.readFileSync(old, "utf8") === said) fs.rmSync(old, { force: true });
+        else fs.renameSync(old, lock);
+      }
+    } catch {
+      // just given back
+    }
+    if (Date.now() > until || signal?.aborted) return undefined;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+}
+
+async function runGuarded(command: string, timeoutMs: number, ctx: ToolContext, box: Box): Promise<ToolResult> {
+  const guarded = remember(ctx.projectRoot);
+  if (!guarded) return { ok: false, output: "the box cannot watch over the settings in this project: a file in .infaix or .git is in use, or there are too many. Try again, or run it with outside set to true" };
+  let start: ReturnType<typeof boxedCommand>;
+  try {
+    start = boxedCommand(box, ctx.projectRoot, command, process.env);
+  } catch (err) {
+    return { ok: false, output: `the box could not be made: ${err instanceof Error ? err.message : String(err)}` };
+  }
+  const notes: string[] = [];
+  const result = await runBash(command, timeoutMs, ctx, start, () => {
+    try {
+      const kept = `${box.temp}-undone/${new Date().toISOString().replace(/[:.]/g, "-")}`;
+      const undone = undo(guarded, kept);
+      if (undone.length) notes.push(`[Undone: ${undone.slice(0, 10).join(", ")}. A command in the box may not change what runs outside of it. What was there is kept in ${kept}.]`);
+    } catch (err) {
+      // From here on commands ask again.
+      ctx.box = undefined;
+      notes.push(`[Look at these before you do anything else in this project: ${err instanceof Error ? err.message : String(err)}. They can decide what runs outside the box, and the box is off for the rest of this answer.]`);
+    }
+  });
+  if (/^exit 125\n[^]*infaix box: /.test(result.output)) return { ok: false, output: [`the sandbox itself failed, so the command did not run: ${result.output.split("infaix box: ")[1].slice(0, 300)}`, ...notes].join("\n") };
+  if (!result.ok && FENCED.test(result.output)) notes.push("[It ran in a box that can write only to the project. If the command needs more, run it again with outside set to true. The user is asked then.]");
+  return { ...result, output: [result.output, ...notes].join("\n") };
+}
+
+function runBash(command: string, timeoutMs: number, ctx: ToolContext, boxed?: ReturnType<typeof boxedCommand>, ended: () => void = () => {}): Promise<ToolResult> {
   const cwd = ctx.projectRoot;
   const signal = ctx.signal ?? new AbortController().signal;
   return new Promise((resolve) => {
-    const shell = shellCommand(command);
-    const child = spawn(shell.file, shell.args, { cwd, windowsHide: true, windowsVerbatimArguments: shell.windowsVerbatimArguments, stdio: ["ignore", "pipe", "pipe"] });
+    const shell = boxed ?? shellCommand(command);
+    const child = spawn(shell.file, shell.args, { cwd, env: boxed?.env as NodeJS.ProcessEnv | undefined, windowsHide: true, windowsVerbatimArguments: shell.windowsVerbatimArguments, stdio: ["ignore", "pipe", "pipe"] });
     const stdout = new HeadTailBuffer(8 * 1024, 24 * 1024);
     const stderr = new HeadTailBuffer(8 * 1024, 24 * 1024);
     // Decode as text streams, so a character split across two chunks survives.
@@ -308,15 +412,23 @@ function runBash(command: string, timeoutMs: number, ctx: ToolContext): Promise<
       settled = true;
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
+      ended();
       resolve(result);
     };
-    const timer = setTimeout(() => {
+    // What a boxed command changed is only undone once it can change nothing more.
+    let stopping = false;
+    const stop = (result: () => ToolResult) => {
       killTree(child);
-      finish({ ok: false, output: `command timed out after ${timeoutMs} ms${ctx.startBackground ? ". If it is meant to keep running, start it with background: true" : ""}\n${combined()}` });
+      if (!boxed) return finish(result());
+      stopping = true;
+      const last = setTimeout(() => finish(result()), 4_000);
+      child.once("close", () => (clearTimeout(last), finish(result())));
+    };
+    const timer = setTimeout(() => {
+      stop(() => ({ ok: false, output: `command timed out after ${timeoutMs} ms${ctx.startBackground ? ". If it is meant to keep running, start it with background: true" : ""}\n${combined()}` }));
     }, timeoutMs);
     const onAbort = () => {
-      killTree(child);
-      finish({ ok: false, output: "aborted" });
+      stop(() => ({ ok: false, output: "aborted" }));
     };
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) onAbort();
@@ -330,7 +442,9 @@ function runBash(command: string, timeoutMs: number, ctx: ToolContext): Promise<
     });
     child.on("error", (err) => finish({ ok: false, output: `spawn failed: ${err.message}` }));
     child.on("close", (code) => {
-      if (settled) return;
+      // Stopped, and it may have written something until the very end.
+      if (settled) return ended();
+      if (stopping) return;
       finish({ ok: code === 0, output: `exit ${code}\n${combined()}` });
     });
   });
@@ -362,10 +476,27 @@ function withBackground(spec: ToolSpec): ToolSpec {
   };
 }
 
+/** Commands run in the box, and the agent can ask to leave it. */
+function withOutside(spec: ToolSpec): ToolSpec {
+  const parameters = spec.function.parameters as { properties: Record<string, unknown> };
+  return {
+    ...spec,
+    function: {
+      ...spec.function,
+      description: `${spec.function.description} Commands run in a box that can write only to the project and the temp folder. Only when a command needs more, set outside to true: the user is asked first.`,
+      parameters: { ...parameters, properties: { ...parameters.properties, outside: { type: "boolean" } } },
+    },
+  };
+}
+
 export function createToolHost(ctx: ToolContext): ToolHost {
   const emit = (type: string, payload: unknown) => ctx.emit(createEvent(type, payload, { sessionId: ctx.sessionId }));
   const extra = new Map((ctx.extraTools ?? []).map((tool) => [tool.spec.function.name, tool]));
-  const own = specs.map((spec) => (spec.function.name === "bash" && ctx.startBackground ? withBackground(spec) : spec));
+  const own = specs.map((spec) => {
+    if (spec.function.name !== "bash") return spec;
+    const more = ctx.startBackground ? withBackground(spec) : spec;
+    return ctx.box ? withOutside(more) : more;
+  });
   const allSpecs = [...own, exitPlanSpec, ...[...extra.values()].map((tool) => tool.spec)];
   const schemas = new Map(allSpecs.map((spec) => [spec.function.name, spec.function.parameters]));
   const offered = allSpecs.filter(
@@ -374,6 +505,25 @@ export function createToolHost(ctx: ToolContext): ToolHost {
   const snapshotted = new Set<string>();
   /** Files this run has read or written, with a hash of what it saw (read-before-overwrite, from DeepSeek Harness). */
   const observed = new Map<string, string>();
+  /** Calls that were let through because they run in the box. */
+  const boxedCalls = new Set<string>();
+  const checks = new Map<string, Check>();
+  /** Finished checks, each told once. Waits for the others for so long. */
+  async function collect(waitMs: number, only?: string): Promise<string | undefined> {
+    const wanted = () => [...checks].filter(([file]) => only === undefined || file === only);
+    if (waitMs > 0 && wanted().some(([, check]) => !check.done)) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([Promise.all(wanted().map(([, check]) => check.work)), new Promise((resolve) => (timer = setTimeout(resolve, waitMs)))]);
+      clearTimeout(timer);
+    }
+    const said: string[] = [];
+    for (const [file, check] of wanted()) {
+      if (!check.done) continue;
+      checks.delete(file);
+      if (check.said) said.push(check.said);
+    }
+    return said.length ? said.join("\n") : undefined;
+  }
   // Mode can change inside a run only through an approved exit_plan (HF-09).
   let mode = ctx.mode;
 
@@ -421,8 +571,7 @@ export function createToolHost(ctx: ToolContext): ToolHost {
     if (call.name === "bash") {
       const timeoutMs = Math.min(Math.max(Number(call.arguments.timeoutMs ?? 120_000), 1_000), 600_000);
       if (call.arguments.background === true && ctx.startBackground) return ctx.startBackground(asString(call.arguments.command));
-      // shortcut: commands run unsandboxed in the project cwd; wrap with sandbox-runtime when available.
-      return runBash(asString(call.arguments.command), timeoutMs, ctx);
+      return boxedCalls.delete(call.id) ? runBoxed(asString(call.arguments.command), timeoutMs, ctx, ctx.box!) : runBash(asString(call.arguments.command), timeoutMs, ctx);
     }
     if (call.name === "web_fetch") {
       return webFetch({ url: asString(call.arguments.url), maxBytes: Number(call.arguments.maxBytes) || undefined }, { signal: ctx.signal });
@@ -433,11 +582,35 @@ export function createToolHost(ctx: ToolContext): ToolHost {
       snapshotted.add(abs);
       await ctx.beforeMutation(abs);
     }
-    return execute(call, ctx);
+    if (!MUTATING_TOOLS.has(call.name)) return execute(call, ctx);
+    const text = () => {
+      try {
+        return fs.readFileSync(abs, "utf8");
+      } catch {
+        return undefined;
+      }
+    };
+    const before = text();
+    const result = await execute(call, ctx);
+    const broken = result.ok ? brokenBy(abs, before, text() ?? "") : undefined;
+    if (broken) return { ...result, output: `${result.output}\n${broken}` };
+    if (!result.ok || !ctx.checkFile) return result;
+    // A compiler may need long. What is not ready soon comes with a later step, so an edit never waits for it.
+    // Changed again before it heard the verdict: then everything since is judged together, or the first errors would be lost.
+    const untold = checks.get(abs);
+    const check: Check = { done: false, before: untold ? untold.before : before };
+    check.work = ctx.checkFile(abs, check.before, text() ?? "").then((said) => {
+      check.done = true;
+      check.said = said;
+    }, () => (check.done = true));
+    checks.set(abs, check);
+    const said = await collect(/\.rs$/i.test(abs) ? 0 : CHECK_WAIT_MS, abs);
+    return said ? { ...result, output: `${result.output}\n${said}` } : result;
   }
 
   return {
     specs: offered,
+    late: collect,
     async run(original: ToolCallRequest): Promise<ToolResult> {
       // Fix the spelling first ("Read", "multi-edit"), so every check below sees the tool that would really run.
       let call = { ...original, name: canonicalName(original.name, schemas) };
@@ -485,7 +658,11 @@ export function createToolHost(ctx: ToolContext): ToolHost {
         emit("tool.denied", { id: call.id, name: call.name, reason: verdict.reason });
         return { ok: false, output: `denied: ${verdict.reason}` };
       }
-      if (verdict.decision === "ask") {
+      const wants = { background: call.arguments.background === true, outside: call.arguments.outside === true };
+      if (verdict.decision === "ask" && call.name === "bash" && ctx.box && !wants.background && !wants.outside) {
+        boxedCalls.add(call.id);
+        emit("tool.boxed", { id: call.id });
+      } else if (verdict.decision === "ask") {
         const approved = ctx.requestApproval
           ? await ctx.requestApproval({
               tool: visibleText(request.tool),
@@ -494,7 +671,7 @@ export function createToolHost(ctx: ToolContext): ToolHost {
               url: visibleText(request.url),
               query: visibleText(request.query),
               change: visibleText(changePreview(call.name, call.arguments, properties)),
-              reason: visibleText(call.name === "bash" && call.arguments.background === true ? `${verdict.reason}. It keeps running after the answer, until you or the agent stop it` : verdict.reason),
+              reason: visibleText(call.name === "bash" && call.arguments.background === true ? `${verdict.reason}. It keeps running after the answer, until you or the agent stop it` : call.name === "bash" && wants.outside && ctx.box ? `${verdict.reason}. It would run outside the box, with all your files and the network` : verdict.reason),
             })
           : false;
         if (!approved) {

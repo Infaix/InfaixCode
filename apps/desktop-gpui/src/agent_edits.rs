@@ -430,8 +430,9 @@ impl Shell {
             out.push_str(&format!("\n\n[{title}]\n{body}"));
         };
         if names.contains(&"problems") {
-            let rows = self.studio.problems.iter().flat_map(|(path, list)| list.iter().map(move |problem| format!("{path}:{}: {}: {}", problem.from.0 + 1, if problem.error { "error" } else { "warning" }, problem.text)));
-            add("Problems from the language servers", rows.take(200).collect::<Vec<_>>().join("\n"));
+            let found = self.all_problems();
+            let rows = found.iter().flat_map(|(path, list)| list.iter().map(move |problem| format!("{path}:{}: {}: {}", problem.from.0 + 1, if problem.error { "error" } else { "warning" }, problem.text)));
+            add("Problems from the language servers and the last build", rows.take(200).collect::<Vec<_>>().join("\n"));
         }
         if names.contains(&"changes") {
             let rows = |key: &str| self.studio.status.iter().flat_map(|status| status[key].as_array().into_iter().flatten()).map(|row| format!("{}: {}", s(row, "state"), s(row, "path"))).collect::<Vec<_>>();

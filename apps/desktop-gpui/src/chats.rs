@@ -330,7 +330,12 @@ impl Shell {
     pub(crate) fn save_title(&mut self, cx: &mut Context<Self>) {
         self.chats.renaming = false;
         let title = self.chats.title.read(cx).text().split_whitespace().collect::<Vec<_>>().join(" ");
-        let Some(id) = self.session.clone().filter(|_| !title.is_empty()) else { return };
+        if let Some(id) = self.session.clone().filter(|_| !title.is_empty()) {
+            self.rename_chat(id, title);
+        }
+    }
+
+    pub(crate) fn rename_chat(&mut self, id: String, title: String) {
         if let Some(row) = self.sessions.iter_mut().flatten().find(|(row, _)| *row == id) {
             row.1 = title.clone();
         }
@@ -394,7 +399,7 @@ impl Shell {
                     this.show_view(View::Agent, window, cx);
                     cx.notify();
                 })))
-                .child(small("chat-goal", "Make it a goal", "Opens the goal loop with your last message as the goal. Nothing starts until you press Start loop").on_click(cx.listener(|this, _, window, cx| {
+                .child(small("chat-goal", "Run as a goal", "Opens the goal loop with your last message as the goal. Nothing starts until you press Start loop").on_click(cx.listener(|this, _, window, cx| {
                     let goal = this.lines.iter().rev().find(|line| line.who == Who::You).map(|line| line.text.clone()).unwrap_or_default();
                     let goal = if this.typed.contains(&goal) { goal } else { agent_edits::harmless(&goal) };
                     this.composer.update(cx, |input, cx| input.set_text(&goal, cx));
@@ -469,7 +474,8 @@ impl Shell {
     pub(crate) fn rival_lines(&mut self, session: &str, events: &[Value], lines: &[Line]) {
         let Some(rival) = self.chats.rivals.iter_mut().find(|rival| rival.session.as_deref() == Some(session)) else { return };
         let count = |kind: &str| events.iter().filter(|event| event.get("type").and_then(Value::as_str) == Some(kind)).count();
-        let (asked, settled) = (count("message.user"), count("agent.settled"));
+        let during = events.iter().filter(|event| event.pointer("/payload/during").is_some()).count();
+        let (asked, settled) = (count("message.user") - during, count("agent.settled"));
         if asked >= rival.lines.iter().filter(|line| line.who == Who::You).count() {
             rival.lines = lines.to_vec();
             rival.busy = settled < asked;

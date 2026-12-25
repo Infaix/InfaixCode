@@ -270,14 +270,15 @@ fn decode(text: &str, start: Instant, reduced: bool) -> String {
 }
 
 const MODES: [&str; 3] = ["default", "accept-edits", "plan"];
-const SLASH: [(&str, &str); 25] = [
+const SLASH: [(&str, &str); 31] = [
     ("/help", "this list"),
     ("/new", "start a new session"),
     ("/sessions", "pick another session"),
     ("/open", "switch session: /open <id>"),
     ("/resume", "same as /sessions"),
     ("/fork", "fork current session"),
-    ("/model", "show or set the model route"),
+    ("/model", "choose the model that answers"),
+    ("/effort", "how long the model thinks before it answers"),
     ("/mode", "default | accept-edits | plan"),
     ("/cost", "usage for this session"),
     ("/todos", "list todos"),
@@ -285,6 +286,7 @@ const SLASH: [(&str, &str); 25] = [
     ("/compact", "compact history"),
     ("/rewind", "rewind: /rewind <n> [code|conversation|both]"),
     ("/abort", "stop the active run"),
+    ("/takeback", "take back your last message that the agent has not read yet"),
     ("/trace", "what ran, how long it took, who allowed it, what it cost"),
     ("/doctor", "run diagnostics"),
     ("/clear", "clear the transcript"),
@@ -294,9 +296,19 @@ const SLASH: [(&str, &str); 25] = [
     ("/loop", "mission loop until done: /loop [--check <cmd> ;] <goal>"),
     ("/missions", "list mission loops"),
     ("/stop", "stop a mission loop: /stop <id prefix>"),
+    ("/build", "build this project and list the errors"),
+    ("/test", "run this project's tests"),
+    ("/run", "run one of this project's scripts: /run <script>, or /run stop"),
+    ("/update", "leave and get the newest InfaixCode"),
     ("/quit", "leave the TUI; engine keeps running"),
     ("/exit", "same as /quit"),
 ];
+
+/// Commands whose values are listed once they are chosen.
+const WITH_VALUES: [&str; 7] = ["/model", "/effort", "/mode", "/skill", "/open", "/trust", "/run"];
+
+/// Take words. The others stand alone: "/build the login page" is a wish for the agent, not the command.
+const TAKES: [&str; 12] = ["/open", "/model", "/effort", "/mode", "/trust", "/compact", "/rewind", "/skills", "/skill", "/loop", "/stop", "/run"];
 
 /// A tool approval waiting for y or n.
 struct Approval {
@@ -321,6 +333,27 @@ enum Job {
     Abort { path: String },
     Decide { path: String, id: String, approved: bool },
     Changes { session: String },
+    /// A message for the agent while it works.
+    Steer { path: String, text: String },
+    /// What the command menu offers after "/model", "/skill" and "/open".
+    Lists { project: String },
+    /// Runs a script of the project and waits for its end.
+    Script { project: String, wanted: String },
+}
+
+/// Names and explanations for the command menu.
+#[derive(Default)]
+struct Lists {
+    models: Vec<ModelRow>,
+    skills: Vec<(String, String)>,
+    sessions: Vec<(String, String)>,
+    tasks: Vec<(String, String)>,
+}
+
+struct ModelRow {
+    route: String,
+    about: String,
+    efforts: Vec<String>,
 }
 
 /// Result of a `Job`, read by the event loop.
@@ -329,11 +362,17 @@ enum Outcome {
     Aborted(Result<Value, String>),
     Decided { id: String, approved: bool, result: Result<Value, String> },
     Changed { session: String, result: Result<Value, String> },
+    Steered { text: String, result: Result<Value, String> },
+    Listed(Lists),
+    Ran(Result<Value, String>),
 }
 
 struct App {
     /// Commands the engine offers: yours, the project's, and the built-in ECC ones ("/ecc:plan").
     commands: Vec<(String, String)>,
+    lists: Lists,
+    /// Leave the screen and update.
+    update: bool,
     project: String,
     session_id: String,
     model: String,
@@ -353,6 +392,8 @@ struct App {
     pending_approval: Option<Approval>,
     /// Requests behind the one on screen: subagents can ask at the same time.
     waiting_approvals: Vec<Approval>,
+    /// Messages the agent has not read yet, by id.
+    unread: Vec<(String, String)>,
     quit_armed: Option<Instant>,
     /// Rows scrolled up from the bottom of the transcript.
     scroll: usize,
@@ -406,6 +447,8 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
     let (jobs, results) = spawn_worker(client.discovery.clone());
     let mut app = App {
         commands: Vec::new(),
+        lists: Lists::default(),
+        update: false,
         project: project.clone(),
         session_id: String::new(),
         model: args
@@ -431,6 +474,7 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
         running: false,
         pending_approval: None,
         waiting_approvals: Vec::new(),
+        unread: Vec::new(),
         quit_armed: None,
         scroll: 0,
         new_lines: 0,
@@ -462,6 +506,8 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
             .collect();
     }
 
+    let _ = app.jobs.send(Job::Lists { project: project.clone() });
+
     let mut last_id = None;
     if args.resume_pick {
         app.picker = Some(list_sessions(client)?);
@@ -487,6 +533,11 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
     stdout().execute(EnterAlternateScreen).map_err(|err| err.to_string())?;
     let mut terminal = Terminal::new(ratatui::backend::CrosstermBackend::new(stdout())).map_err(|err| err.to_string())?;
     event_loop(&mut terminal, client, &mut app, rx, results)?;
+    if app.update {
+        drop(terminal);
+        drop(_guard);
+        return Ok(crate::update::run_update(&[]));
+    }
     Ok(0)
 }
 
@@ -496,7 +547,7 @@ fn spawn_worker(discovery: Discovery) -> (Sender<Job>, Receiver<Outcome>) {
     let (job_tx, job_rx) = mpsc::channel::<Job>();
     let (out_tx, out_rx) = mpsc::channel::<Outcome>();
     thread::spawn(move || {
-        let client = Client::new(discovery);
+        let client = Client::new(discovery.clone());
         for job in job_rx {
             let outcome = match job {
                 Job::Send { path, text, body } => Outcome::Sent { text, result: client.post_once(&path, body) },
@@ -506,6 +557,14 @@ fn spawn_worker(discovery: Discovery) -> (Sender<Job>, Receiver<Outcome>) {
                     approved,
                     result: client.post(&path, json!({ "approved": approved })),
                 },
+                Job::Steer { path, text } => Outcome::Steered { result: client.post_once(&path, json!({ "text": text })), text },
+                Job::Lists { project } => Outcome::Listed(read_lists(&client, &project)),
+                Job::Script { project, wanted } => {
+                    // On its own thread: a build takes long, and Esc must still work.
+                    let (client, done) = (Client::new(discovery.clone()), out_tx.clone());
+                    thread::spawn(move || done.send(Outcome::Ran(run_script(&client, &project, &wanted))));
+                    continue;
+                }
                 Job::Changes { session } => Outcome::Changed { result: client.get(&format!("/v1/sessions/{session}/changes")), session },
             };
             if out_tx.send(outcome).is_err() {
@@ -514,6 +573,71 @@ fn spawn_worker(discovery: Discovery) -> (Sender<Job>, Receiver<Outcome>) {
         }
     });
     (job_tx, out_rx)
+}
+
+fn read_lists(client: &Client, project: &str) -> Lists {
+    let root = urlencode(project);
+    let rows = |path: String, key: &str| -> Vec<Value> {
+        let body = client.get(&path).unwrap_or(Value::Null);
+        let list = if key.is_empty() { &body } else { &body[key] };
+        list.as_array().cloned().unwrap_or_default()
+    };
+    let words = |row: &Value, key: &str| clean(&json_str(row, key));
+    Lists {
+        models: rows("/v1/models".into(), "")
+            .iter()
+            .map(|row| ModelRow {
+                route: words(row, "route"),
+                about: if row["free"].as_bool() == Some(true) { "free".into() } else { words(row, "classification") },
+                efforts: row["efforts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(clean).collect(),
+            })
+            .filter(|row| !row.route.is_empty())
+            .collect(),
+        skills: rows(format!("/v1/skills?root={root}"), "").iter().map(|row| (words(row, "id"), words(row, "description"))).collect(),
+        sessions: list_sessions(client).unwrap_or_default().into_iter().map(|(id, _, title)| (id, clean(&title))).collect(),
+        tasks: rows(format!("/v1/tasks?root={root}"), "tasks").iter().map(|row| (words(row, "name"), words(row, "command"))).collect(),
+    }
+}
+
+/// Starts a script through the engine and waits. `wanted` is a kind ("build", "test") or a script's name.
+fn run_script(client: &Client, project: &str, wanted: &str) -> Result<Value, String> {
+    let root = urlencode(project);
+    let body = client.get(&format!("/v1/tasks?root={root}"))?;
+    let tasks = body["tasks"].as_array().cloned().unwrap_or_default();
+    let found = tasks.iter().find(|row| json_str(row, "name") == wanted).or_else(|| tasks.iter().find(|row| json_str(row, "kind") == wanted));
+    let Some(task) = found else {
+        return Err(format!("nothing here to {wanted}. If this folder is not trusted yet: /trust on"));
+    };
+    let mut body = client.post_once("/v1/build", json!({ "root": project, "command": json_str(task, "command") }))?;
+    let mut misses = 0;
+    while body["build"]["running"].as_bool() == Some(true) {
+        thread::sleep(Duration::from_millis(700));
+        match client.get(&format!("/v1/build?root={root}")) {
+            Ok(next) => (body, misses) = (next, 0),
+            Err(err) if misses > 5 => return Err(err),
+            Err(_) => misses += 1,
+        }
+    }
+    Ok(body["build"].clone())
+}
+
+fn script_lines(build: &Value) -> Vec<String> {
+    let command = clean(&json_str(build, "command"));
+    if build["exit"].as_i64() == Some(0) {
+        return vec![format!("  ok    {command}")];
+    }
+    let mut lines = vec![format!("  fail  {command} {}", build["exit"].as_i64().map_or("was stopped".into(), |exit| format!("ended with code {exit}")))];
+    let problems = build["problems"].as_array().cloned().unwrap_or_default();
+    lines.extend(problems.iter().take(12).map(|row| format!("        {}:{}  {}", clean(&json_str(row, "file")), row["line"], clean(&json_str(row, "text")))));
+    if problems.len() > 12 {
+        lines.push(format!("        and {} more", problems.len() - 12));
+    }
+    if problems.is_empty() {
+        let output = json_str(build, "output");
+        let rows: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
+        lines.extend(rows[rows.len().saturating_sub(12)..].iter().map(|line| format!("        {}", clean(line))));
+    }
+    lines
 }
 
 fn queue(app: &mut App, job: Job) {
@@ -595,6 +719,12 @@ fn event_loop(
     Ok(())
 }
 
+/// Before what is typed there now, never over it.
+fn give_back(app: &mut App, text: &str) {
+    app.input = if app.input.trim().is_empty() { text.to_string() } else { format!("{text}\n{}", app.input) };
+    app.cursor = app.input.len();
+}
+
 fn changed_file(row: &Value) -> (char, String) {
     let was = row["existedBefore"].as_bool().unwrap_or(true);
     let is = row["existsAfter"].as_bool().unwrap_or(true);
@@ -664,6 +794,17 @@ fn apply_outcome(app: &mut App, outcome: Outcome) {
             app.fx.toast(format!("stop not sent: {err}"), true);
         }
         Outcome::Aborted(Ok(_)) => {}
+        Outcome::Steered { text, result: Err(err) } => {
+            if err.contains("not working any more") {
+                (app.running, app.status) = (false, "idle".into());
+            }
+            app.lines.push(format!("  fail  message not sent: {}", clean(&err)));
+            give_back(app, &text);
+        }
+        Outcome::Steered { result: Ok(_), .. } => {}
+        Outcome::Listed(lists) => app.lists = lists,
+        Outcome::Ran(Ok(build)) => app.lines.extend(script_lines(&build)),
+        Outcome::Ran(Err(err)) => app.lines.push(format!("  fail  {}", clean(&err))),
         // The list is a help, not the work: when it fails, the last one stays.
         Outcome::Changed { session, result } => {
             if let (true, Ok(value)) = (session == app.session_id, result) {
@@ -722,7 +863,8 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
         KeyCode::Enter => {
             // Enter on a menu row that is not typed out yet takes the row. It runs at once unless it needs more words.
             if let Some((cmd, help)) = menu_choice(app).filter(|(cmd, _)| *cmd != app.input) {
-                let more = !SLASH.iter().any(|(own, _)| *own == cmd) || help.contains('<');
+                let value = cmd.contains(' ');
+                let more = !value && (!SLASH.iter().any(|(own, _)| *own == cmd) || help.contains('<') || WITH_VALUES.contains(&cmd.as_str()));
                 app.input = if more { format!("{cmd} ") } else { cmd };
                 app.cursor = app.input.len();
                 app.menu_idx = 0;
@@ -746,8 +888,10 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
         }
         KeyCode::Tab => {
             if let Some((cmd, _)) = menu_choice(app) {
-                app.input = cmd;
+                // Its values are listed next.
+                app.input = if WITH_VALUES.contains(&cmd.as_str()) { format!("{cmd} ") } else { cmd };
                 app.cursor = app.input.len();
+                app.menu_idx = 0;
             }
         }
         KeyCode::Backspace => {
@@ -985,16 +1129,45 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
     let Some(word) = text::command_word(text) else {
         return Ok(false);
     };
+    let alone = text.trim() == word;
+    if !alone && SLASH.iter().any(|(name, _)| *name == word) && !TAKES.contains(&word) {
+        return Ok(false);
+    }
+    if let Some((skill, _)) = app.lists.skills.iter().find(|(id, _)| word[1..] == **id && !SLASH.iter().any(|(name, _)| *name == word) && !app.commands.iter().any(|(name, _)| name == word)).cloned() {
+        if app.running {
+            app.lines.push("a skill goes with a new message: wait until the agent has finished".into());
+            give_back(app, text);
+            return Ok(true);
+        }
+        // For this message only.
+        let rest = text.trim()[word.len()..].trim();
+        let say = if rest.is_empty() { format!("Use the skill {skill} on what we are working on.") } else { rest.to_string() };
+        let before = app.skills.clone();
+        if !app.skills.contains(&skill) {
+            app.skills.truncate(3);
+            app.skills.push(skill);
+        }
+        send_prompt(app, &say);
+        app.skills = before;
+        return Ok(true);
+    }
     let engine_commands = app.commands.clone();
     let names: Vec<&str> = SLASH.iter().map(|(cmd, _)| *cmd).chain(engine_commands.iter().map(|(cmd, _)| cmd.as_str())).collect();
     let name = match text::resolve_command(word, &names) {
-        Resolved::Exact(cmd) | Resolved::Unique(cmd) => cmd,
+        Resolved::Exact(cmd) => cmd,
+        // "/he said it works" and "/tests are failing" are sentences: with words behind it, only a whole name counts.
+        _ if !alone => return Ok(false),
+        Resolved::Unique(cmd) => cmd,
         Resolved::Ambiguous(options) => {
+            give_back(app, text);
             let more = if options.len() > 6 { format!(" and {} more", options.len() - 6) } else { String::new() };
             app.lines.push(format!("{word} matches {}{more}. Tab completes.", options[..options.len().min(6)].join(", ")));
             return Ok(true);
         }
+        // "/2.0 changed the API" is a sentence.
+        Resolved::Unknown { .. } if !word[1..].chars().all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | ':')) => return Ok(false),
         Resolved::Unknown { closest } => {
+            give_back(app, text);
             app.lines.push(format!("Unknown command {word}. Closest match: {closest}. /help lists commands."));
             return Ok(true);
         }
@@ -1018,6 +1191,36 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
             app.lines.push("abort requested".into());
         }
         "/theme" => app.fx.start_wipe(),
+        "/update" => {
+            app.update = true;
+            app.quit = true;
+        }
+        "/build" | "/test" => {
+            app.lines.push(format!("{} started. You can go on working; the result shows here.", &name[1..]));
+            queue(app, Job::Script { project: app.project.clone(), wanted: name[1..].to_string() });
+        }
+        "/run" => match rest {
+            "" => app.lines.push("usage: /run <script>. Type /run and a space to see them.".into()),
+            "stop" => {
+                client.post("/v1/build/stop", json!({ "root": app.project }))?;
+            }
+            script => {
+                app.lines.push(format!("{script} started. /run stop ends it."));
+                queue(app, Job::Script { project: app.project.clone(), wanted: script.to_string() });
+            }
+        },
+        "/effort" => {
+            let levels = app.lists.models.iter().find(|row| row.route == app.model).map(|row| row.efforts.join(", ")).unwrap_or_default();
+            if levels.is_empty() {
+                app.lines.push(format!("{} has no effort levels to choose from", app.model));
+            } else if rest.is_empty() {
+                app.lines.push(format!("levels: auto, {levels}"));
+            } else {
+                let level = if rest == "auto" { Value::Null } else { json!(rest) };
+                client.put("/v1/models/effort", json!({ "model": app.model, "level": level }))?;
+                app.fx.toast(format!("effort: {rest}"), false);
+            }
+        }
         "/clear" => {
             app.lines = vec![EMPTY_HINT.into()];
             app.scroll = 0;
@@ -1062,6 +1265,7 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
                 let next = client.put("/v1/settings", json!({ "model": rest }))?;
                 app.model = json_str(&next, "model");
                 app.lines.push(format!("model {}", app.model));
+                let _ = app.jobs.send(Job::Lists { project: app.project.clone() });
             }
         }
         "/mode" => {
@@ -1202,6 +1406,13 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
             let report = client.get("/v1/doctor")?;
             app.lines.push(format!("doctor ok={}", report.get("ok").and_then(Value::as_bool).unwrap_or(false)));
         }
+        "/takeback" => match app.unread.last().cloned() {
+            None => app.lines.push("nothing is waiting: the agent has read it all".into()),
+            Some((id, _)) => {
+                let taken = client.delete(&format!("/v1/sessions/{}/steer/{}", app.session_id, urlencode(&id)))?;
+                give_back(app, taken["text"].as_str().unwrap_or(""));
+            }
+        },
         command => send_command(app, command, rest),
     }
     Ok(true)
@@ -1254,6 +1465,11 @@ fn send_command(app: &mut App, name: &str, args: &str) {
 
 /// Queues a message for the worker. The composer keeps the text until the engine accepts it.
 fn send_prompt(app: &mut App, text: &str) {
+    if app.running {
+        app.status = "running".into();
+        app.scroll = 0;
+        return queue(app, Job::Steer { path: format!("/v1/sessions/{}/steer", app.session_id), text: text.to_string() });
+    }
     let path = format!("/v1/sessions/{}/messages", app.session_id);
     let body = json!({ "text": text, "model": app.model, "mode": app.mode, "skills": app.skills });
     queue_turn(app, path, text.to_string(), body);
@@ -1468,8 +1684,31 @@ fn apply_event(app: &mut App, event: &Value) {
                 }
             }
         }
+        "message.waiting" => {
+            let text = clean(payload.get("text").and_then(Value::as_str).unwrap_or(""));
+            app.lines.push(format!("wait  {text}"));
+            app.unread.push((json_str(&payload, "id"), text));
+        }
+        "message.taken" => {
+            let id = json_str(&payload, "id");
+            if let Some(at) = app.unread.iter().position(|(known, _)| *known == id) {
+                let line = format!("wait  {}", app.unread.remove(at).1);
+                if let Some(at) = app.lines.iter().rposition(|known| *known == line) {
+                    app.lines.remove(at);
+                }
+            }
+        }
+        "message.unheard" => {
+            let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+            app.lines.push("the agent ended before it read your last message, it is back in the box".into());
+            give_back(app, text);
+        }
         "message.user" => {
             let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+            match payload.get("during").and_then(Value::as_str) {
+                Some(id) => app.unread.retain(|(known, _)| known != id),
+                None => app.unread.clear(),
+            }
             app.live = false;
             app.lines.retain(|line| line != EMPTY_HINT);
             app.lines.push(format!("you  {text}"));
@@ -1760,14 +1999,49 @@ struct Regions {
 }
 
 /// Commands that match what is typed: the CLI's own first, then the engine's.
-fn slash_menu(app: &App) -> Vec<(&str, &str)> {
-    let all: Vec<(&str, &str)> = SLASH.iter().copied().chain(app.commands.iter().map(|(cmd, help)| (cmd.as_str(), help.as_str()))).collect();
-    text::slash_matches(&app.input, &all)
+fn slash_menu(app: &App) -> Vec<(String, String)> {
+    let Some(rest) = app.input.strip_prefix('/').filter(|rest| !rest.contains('\n')) else { return Vec::new() };
+    let own = |rows: Vec<(&str, &str)>, before: &str| rows.into_iter().map(|(name, help)| (format!("{before}{name}"), help.to_string())).collect();
+    fn pairs(rows: &[(String, String)]) -> Vec<(&str, &str)> {
+        rows.iter().map(|(name, help)| (name.as_str(), help.as_str())).collect()
+    }
+    let Some((name, typed)) = rest.split_once(' ') else {
+        if text::command_word(&app.input).is_none() && !rest.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<(String, String)> = own(text::best_fits(rest, &SLASH), "");
+        found.extend(own(text::best_fits(rest, &pairs(&app.commands)), ""));
+        found.extend::<Vec<_>>(own(text::best_fits(rest, &pairs(&app.lists.skills)), "/"));
+        // What is typed in full or begins a name goes before what only mentions it.
+        found.sort_by_key(|(name, help)| text::fit(name, help, rest));
+        return found;
+    };
+    let models: Vec<(&str, &str)>;
+    let efforts: Vec<(&str, &str)>;
+    let rows: Vec<(&str, &str)> = match name {
+        "model" => {
+            models = app.lists.models.iter().map(|row| (row.route.as_str(), row.about.as_str())).collect();
+            models
+        }
+        "effort" => {
+            let levels = app.lists.models.iter().find(|row| row.route == app.model).map(|row| row.efforts.as_slice()).unwrap_or_default();
+            efforts = if levels.is_empty() { Vec::new() } else { std::iter::once(("auto", "what the model does by itself")).chain(levels.iter().map(|level| (level.as_str(), ""))).collect() };
+            efforts
+        }
+        "mode" => vec![("default", "edits and commands wait for your OK"), ("accept-edits", "edits files without asking, commands still ask"), ("plan", "reads and plans, changes nothing")],
+        "trust" => vec![("on", "scripts, hooks and tools of this folder may run"), ("off", "nothing of this folder runs by itself")],
+        "skill" => pairs(&app.lists.skills),
+        "open" => pairs(&app.lists.sessions),
+        "run" => pairs(&app.lists.tasks),
+        _ => return Vec::new(),
+    };
+    own(text::best_fits(typed, &rows), &format!("/{name} "))
 }
 
 fn menu_choice(app: &App) -> Option<(String, String)> {
     let rows = slash_menu(app);
-    rows.get(app.menu_idx.min(rows.len().saturating_sub(1))).map(|(cmd, help)| (cmd.to_string(), help.to_string()))
+    let at = app.menu_idx.min(rows.len().saturating_sub(1));
+    rows.into_iter().nth(at)
 }
 
 const TIPS: [(&str, &str); 4] = [("Ctrl+P", "commands"), ("Ctrl+R", "sessions"), ("Shift+Tab", "mode"), ("Ctrl+T", "theme")];
@@ -2075,7 +2349,7 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     if !matches.is_empty() {
         let chosen = app.menu_idx.min(matches.len() - 1);
         let fits = geo.slash.height.saturating_sub(2) as usize;
-        let name_width = matches.iter().map(|(cmd, _)| cmd.len()).max().unwrap_or(0).min(28) + 2;
+        let name_width = matches.iter().map(|(cmd, _)| cmd.len()).max().unwrap_or(0).min(40) + 2;
         let items: Vec<ListItem> = matches
             .iter()
             .enumerate()
@@ -2151,7 +2425,7 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         let top = text::view_top(layout.row, shown_rows);
         let mut rows = vec![Line::default()];
         if app.input.is_empty() {
-            let hint = if app.running { "Working. Esc stops it." } else { "Ask for a change, or type / for commands" };
+            let hint = if app.running { "Working. Type to tell it something, Esc stops it" } else { "Ask for a change, or type / for commands" };
             rows.push(Line::from(Span::styled(text::take_width(hint, inner), Style::default().fg(p.muted))));
         } else {
             rows.extend(layout.rows.iter().skip(top).take(shown_rows).map(|row| Line::from(Span::styled(row.clone(), Style::default().fg(p.paper)))));
@@ -2257,6 +2531,8 @@ mod tests {
         let (jobs, _) = mpsc::channel();
         App {
             commands: vec![("/ecc:plan".into(), "Plan first".into())],
+            lists: Lists::default(),
+            update: false,
             project: ".".into(),
             session_id: "s".into(),
             model: "echo/echo".into(),
@@ -2273,7 +2549,8 @@ mod tests {
             history_idx: None,
             running: true,
             pending_approval: None,
-        waiting_approvals: Vec::new(),
+            waiting_approvals: Vec::new(),
+            unread: Vec::new(),
             quit_armed: None,
             scroll: 0,
             new_lines: 0,
@@ -2295,6 +2572,37 @@ mod tests {
             view_w: 80,
             view_h: 10,
         }
+    }
+
+    #[test]
+    fn the_menu_lists_values_and_skills() {
+        let mut app = test_app();
+        app.lists = Lists {
+            models: vec![ModelRow { route: "p/big".into(), about: "free".into(), efforts: vec!["low".into(), "high".into()] }, ModelRow { route: "echo/echo".into(), about: "local".into(), efforts: Vec::new() }],
+            skills: vec![("tidy-up".into(), "Cleans code".into())],
+            sessions: vec![("01AB".into(), "Fix login".into())],
+            tasks: vec![("npm test".into(), "npm test".into())],
+        };
+        let rows = |app: &mut App, text: &str| {
+            app.input = text.into();
+            slash_menu(app).into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&mut app, "/mod")[..2], ["/model", "/mode"]);
+        assert_eq!(rows(&mut app, "/model big"), ["/model p/big"]);
+        assert_eq!(rows(&mut app, "/tidy"), ["/tidy-up"]);
+        assert_eq!(rows(&mut app, "/open login"), ["/open 01AB"]);
+        assert_eq!(rows(&mut app, "/mode pl"), ["/mode plan"]);
+        assert!(rows(&mut app, "/effort ").is_empty(), "this model has no levels");
+        app.model = "p/big".into();
+        assert_eq!(rows(&mut app, "/effort "), ["/effort auto", "/effort low", "/effort high"]);
+        assert!(rows(&mut app, "/usr/bin is missing").is_empty());
+    }
+
+    #[test]
+    fn a_failed_script_shows_where() {
+        let build = json!({ "command": "tsc", "exit": 2, "problems": [{ "file": "a.ts", "line": 3, "text": "no\u{1b}[2J" }] });
+        assert_eq!(script_lines(&build), ["  fail  tsc ended with code 2", "        a.ts:3  no [2J"]);
+        assert_eq!(script_lines(&json!({ "command": "tsc", "exit": 0 })), ["  ok    tsc"]);
     }
 
     fn screen(app: &App, width: u16, height: u16) -> (Vec<String>, Buffer) {
@@ -2522,5 +2830,31 @@ mod tests {
         });
         apply_outcome(&mut app, Outcome::Decided { id: "ap1".into(), approved: false, result: Ok(Value::Null) });
         assert!(app.pending_approval.is_none());
+    }
+
+    #[test]
+    fn sentences_that_start_with_a_slash_are_sent() {
+        let mut app = test_app();
+        let client = Client::new(crate::discovery::Discovery { pid: 0, port: 1, token: String::new() });
+        for text in ["/tests are failing", "/he said it works", "/the login page", "/theme colours are off", "/build the login page", "/co x"] {
+            assert_eq!(handle_slash(&client, &mut app, text), Ok(false), "{text}");
+        }
+        for text in ["/tset", "/co"] {
+            app.input.clear();
+            assert_eq!(handle_slash(&client, &mut app, text), Ok(true));
+            assert_eq!(app.input, text, "a mistyped command stays in the box");
+        }
+    }
+
+    #[test]
+    fn a_message_taken_back_is_gone_from_the_list() {
+        let mut app = test_app();
+        for id in ["a", "b", "c"] {
+            apply_event(&mut app, &json!({"type":"message.waiting","payload":{"id":id,"text":format!("say {id}")}}));
+        }
+        apply_event(&mut app, &json!({"type":"message.taken","payload":{"id":"b"}}));
+        assert!(!app.lines.iter().any(|line| line.ends_with("say b")));
+        apply_event(&mut app, &json!({"type":"message.user","payload":{"during":"a","text":"say a"}}));
+        assert_eq!(app.unread, vec![("c".to_string(), "say c".to_string())]);
     }
 }

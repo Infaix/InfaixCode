@@ -85,7 +85,7 @@ impl Shell {
         self.send_cmd(Cmd::Side { method: "GET", path, body: Value::Null, what: "learn".into() });
     }
 
-    fn learn(&mut self, action: &str, mut body: Value) {
+    pub(crate) fn learn(&mut self, action: &str, mut body: Value) {
         body["root"] = json!(self.project_root);
         self.send_cmd(Cmd::Side { method: "POST", path: format!("/v1/learn/{action}"), body, what: "learn-done".into() });
     }

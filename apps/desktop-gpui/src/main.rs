@@ -4,11 +4,16 @@
 //! Engine I/O runs on `worker`; this file only renders state and turns input into `Cmd`s.
 //! Motion lives in `motion` and is time based: frames are requested only while something moves.
 mod agent_edits;
+mod agents_view;
 mod chats;
 mod keys_view;
 mod room_view;
 mod title_bar;
 mod buffer;
+mod build_view;
+mod effort;
+mod slash;
+mod steps;
 mod cowork_view;
 mod dev_extra;
 mod diff;
@@ -265,6 +270,7 @@ struct Shell {
     keys: keys_view::Keys,
     order: order_view::Order,
     local: local_view::Local,
+    agents: agents_view::Agents,
     learn: learn_view::Learn,
     /// How full a conversation gets before older messages are summarised, 0 to 1.
     compact_at: f64,
@@ -310,6 +316,16 @@ struct Shell {
     refocus: bool,
     menu_query: Entity<TextInput>,
     commands: Vec<(String, String)>,
+    slash: slash::State,
+    effort_open: bool,
+    /// What the level was before the change that is on its way to the engine.
+    effort_undo: Option<(String, Option<String>)>,
+    /// Sent while the agent works and not read by it yet: id and text.
+    waiting: Vec<(String, String)>,
+    /// On their way to a working agent: number, chat and text.
+    steering: Vec<(u64, String, String)>,
+    /// Not read by the agent of a chat. Goes back into the box when that chat is open.
+    returned: HashMap<String, String>,
     ecc: Option<bool>,
     picture: Option<Picture>,
     provider: Option<String>,
@@ -457,6 +473,9 @@ impl Shell {
     fn clear_transcript(&mut self) {
         self.live = false;
         self.context = None;
+        self.waiting.clear();
+        // It belonged to the chat that is left.
+        self.stopping = false;
         self.lines.clear();
         self.open_tools.clear();
         self.approval = None;
@@ -562,7 +581,9 @@ impl Shell {
 
     fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.tick_local();
+        self.tick_agents();
         self.tick_learn();
+        self.tick_build();
         let mut changed = self.drain_workspace(cx) | self.drain_updates(cx) | self.drain_team() | self.drain_studio(window, cx);
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
@@ -684,7 +705,7 @@ impl Shell {
                     // A refresh keeps the chosen model. Only the first load uses the default from Settings.
                     let keep = self.selected_model().unwrap_or_else(|| self.prefs.default_model.clone());
                     if !rows.iter().any(|row| row.route == ECHO_ROUTE) {
-                        rows.insert(0, ModelRow { route: ECHO_ROUTE.into(), label: "echo, offline test model".into(), free: true, context: None, price_in: None, price_out: None });
+                        rows.insert(0, ModelRow { route: ECHO_ROUTE.into(), label: "echo, offline test model".into(), free: true, context: None, price_in: None, price_out: None, efforts: Vec::new(), effort_default: None, effort: None });
                     }
                     if !rows.iter().any(|row| row.route == order_view::AUTO) {
                         rows.insert(0, order_view::auto_row());
@@ -714,6 +735,7 @@ impl Shell {
                 }
                 Msg::Event(event) => match event.get("type").and_then(Value::as_str) {
                     Some(kind @ ("flow.updated" | "team.updated")) => self.team_event(kind, &event["payload"], cx),
+                    Some("jobs.updated") if event["sessionId"].as_str().is_some_and(|id| id.starts_with("build:")) => self.load_build(),
                     Some(kind @ ("learn.updated" | "jobs.updated" | "skill.offer")) => self.learn_event(kind, &event),
                     Some("mcp.updated") => self.servers = event["payload"]["servers"].as_array().cloned(),
                     _ => self.ingest(&event, false),
@@ -789,6 +811,11 @@ impl Shell {
                 }
             }
         }
+        if let Some(text) = self.session.as_ref().and_then(|id| self.returned.remove(id)) {
+            changed = true;
+            self.back_in_box(&text, cx);
+            self.toast("The agent ended before it read your last message. It is back in the box.", Tone::Info);
+        }
         self.parse_replies();
         for msg in self.voice.drain() {
             changed = true;
@@ -857,6 +884,9 @@ impl Shell {
                     _ => {}
                 }
             }
+            if kind == "message.unheard" && let Some(id) = event.get("sessionId").and_then(Value::as_str) {
+                return self.give_back(id, event.pointer("/payload/text").and_then(Value::as_str).unwrap_or(""));
+            }
             let Some(current) = &self.session else { return };
             if event.get("sessionId").and_then(Value::as_str).is_some_and(|id| id != current) {
                 return;
@@ -868,6 +898,17 @@ impl Shell {
         let payload = event.get("payload").cloned().unwrap_or(Value::Null);
         let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("").to_string();
         match kind {
+            "message.waiting" if !replay => self.waiting.push((text("id"), text("text"))),
+            "message.taken" => {
+                let id = text("id");
+                self.waiting.retain(|(known, _)| *known != id);
+            }
+            "message.user" if payload.get("during").is_some() => {
+                self.live = false;
+                let id = text("during");
+                self.waiting.retain(|(known, _)| *known != id);
+                self.push_line(Who::You, text("text"));
+            }
             "message.user" => {
                 self.question = None;
                 self.live = false;
@@ -955,6 +996,16 @@ impl Shell {
                 line.call = call;
                 line.title = title;
             }
+            "tool.boxed" => {
+                let call = text("id");
+                if let Some(line) = self.lines.iter_mut().rev().find(|line| line.who == Who::Tool && line.call == call) {
+                    line.title.push_str("  in the sandbox");
+                }
+            }
+            "check.found" => {
+                self.live = false;
+                self.push_line(Who::Note, format!("The agent goes on, because its change brought in errors.\n{}", text("text")));
+            }
             "tool.finished" | "tool.denied" => {
                 let denied = kind == "tool.denied";
                 let ok = !denied && payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -999,6 +1050,7 @@ impl Shell {
             }
             "todo.updated" => self.sync_cards(&payload),
             "agent.settled" if !replay => {
+                self.waiting.clear();
                 let stopped = std::mem::take(&mut self.stopping);
                 self.live = false;
                 self.approval = None;
@@ -1107,8 +1159,7 @@ impl Shell {
             return false;
         }
         if self.busy() {
-            self.toast("A turn is still running. Your message is still in the box.", Tone::Info);
-            return false;
+            return self.steer(text, cx);
         }
         // Never fall back to another model in silence.
         let Some(model) = self.selected_model() else {
@@ -1116,6 +1167,8 @@ impl Shell {
             return false;
         };
         let command = text.split_whitespace().next().filter(|word| typed && self.commands.iter().any(|(name, _)| name == word)).map(str::to_string);
+        // "/name" with a skill: it goes along with this message only.
+        let skill = if typed { self.skill_in(&text) } else { None };
         self.starting = true;
         self.set_status("sending");
         let line = self.push_line(Who::You, text.clone()).id;
@@ -1129,6 +1182,17 @@ impl Shell {
         self.settle_carousel(true);
         let comparing = self.tab == Tab::Chat && !self.chats.rivals.is_empty();
         let extra = if typed { self.mentioned(&text, cx) } else { String::new() };
+        let mut skills = self.pinned.clone();
+        let text = match skill {
+            Some((id, say)) => {
+                if !skills.contains(&id) {
+                    skills.truncate(skills_view::MAX_PINNED - 1);
+                    skills.push(id);
+                }
+                say
+            }
+            None => text,
+        };
         // Cursor-style context: in the editor, the open file goes with the message unless turned off.
         let open = self.editor().map(|editor| editor.read(cx)).filter(|_| self.tab == Tab::Dev && self.prefs.include_open_file);
         let text = match open {
@@ -1148,7 +1212,7 @@ impl Shell {
             root: self.project_root.clone(),
             text,
             model,
-            skills: self.pinned.clone(),
+            skills,
             // Several models in one folder must not write over each other.
             mode: if comparing { "plan".into() } else { self.prefs.mode.clone() },
         });
@@ -1239,8 +1303,82 @@ impl Shell {
         self.submit_message(window, cx);
     }
 
+    /// A message for the agent while it works. It reads it before its next step.
+    fn steer(&mut self, text: String, cx: &App) -> bool {
+        let typed = self.typed.contains(&text);
+        let command = typed && text.starts_with('/') && slash::parts(&text).is_some_and(|(word, _)| self.commands.iter().any(|(name, _)| name.trim_start_matches('/') == word) || self.is_skill(word));
+        let Some(session) = self.session.clone().filter(|id| self.running.contains(id) && !self.stopping && !command) else {
+            self.toast(if command { "Commands wait until the agent has finished. It is still in the box." } else { "The agent is just starting or stopping. Your message is still in the box." }, Tone::Info);
+            return false;
+        };
+        let extra = if typed { self.mentioned(&text, cx) } else { String::new() };
+        let id = self.id();
+        self.send_cmd(Cmd::Side { method: "POST", path: format!("/v1/sessions/{session}/steer"), body: json!({ "text": text.clone() + &extra }), what: format!("steer {id}") });
+        self.steering.push((id, session, text));
+        true
+    }
+
+    /// The engine took the message, or it goes back into the box.
+    fn steer_answer(&mut self, id: &str, answer: Result<Value, String>) {
+        let Some(at) = self.steering.iter().position(|(known, ..)| known.to_string() == id) else { return };
+        let (_, session, text) = self.steering.remove(at);
+        let Err(err) = answer else { return };
+        self.give_back(&session, &text);
+        if err.contains("not working any more") {
+            // Nothing runs there, whatever was missed: the next Enter sends it as a new message.
+            self.running.remove(&session);
+        } else {
+            self.toast(format!("Message not sent. {err}"), Tone::Danger);
+        }
+    }
+
+    /// Asks the engine for a message the agent has not read yet.
+    pub(crate) fn take_back(&mut self, id: &str) {
+        let Some(session) = self.session.clone() else { return };
+        self.send_cmd(Cmd::Side { method: "DELETE", path: format!("/v1/sessions/{session}/steer/{id}"), body: Value::Null, what: format!("taken {session}") });
+    }
+
+    pub(crate) fn taken_answer(&mut self, session: &str, answer: Result<Value, String>, cx: &mut Context<Self>) {
+        match answer {
+            Ok(body) => {
+                let whole = body["text"].as_str().unwrap_or("");
+                // What was attached goes along again when you send it, so only your own words come back.
+                let own = self.typed.iter().filter(|typed| !typed.is_empty() && whole.starts_with(typed.as_str())).max_by_key(|typed| typed.len()).cloned();
+                let text = own.unwrap_or_else(|| whole.to_string());
+                if self.session.as_deref() == Some(session) {
+                    self.back_in_box(&text, cx);
+                } else {
+                    self.give_back(session, &text);
+                }
+            }
+            Err(err) if err.contains("read it already") => self.toast("Too late: the agent has read it already.", Tone::Info),
+            Err(err) => self.toast(format!("The message was not taken back. {err}"), Tone::Danger),
+        }
+    }
+
+    fn give_back(&mut self, session: &str, text: &str) {
+        let kept = self.returned.entry(session.to_string()).or_default();
+        if !kept.is_empty() {
+            kept.push('\n');
+        }
+        kept.push_str(text);
+    }
+
+    /// Before what is typed there now, never over it.
+    fn back_in_box(&mut self, text: &str, cx: &mut Context<Self>) {
+        // Once in the box it counts as typed, so words you did not type lose their "@" and "/" first.
+        let text = if self.typed.contains(text) { text.to_string() } else { agent_edits::harmless(text) };
+        self.composer.update(cx, |input, cx| {
+            let draft = input.text().to_string();
+            input.set_text(&if draft.trim().is_empty() { text } else { format!("{text}\n{draft}") }, cx);
+        });
+    }
+
     fn submit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.take_mention(self.studio.mention_pick, window, cx) {
+            return;
+        }
+        if self.enter_slash(window, cx) {
             return;
         }
         let text = self.composer.read(cx).text().trim().to_string();
@@ -1248,7 +1386,10 @@ impl Shell {
             return;
         }
         self.typed.insert(text.clone());
-        self.send_text(text, cx);
+        let taken = self.busy();
+        if self.send_text(text, cx) && taken {
+            self.composer.update(cx, |input, cx| input.set_text("", cx));
+        }
         // Shown in the conversation already. A failed send puts it back.
         if self.starting && self.pending.is_some() {
             self.composer.update(cx, |input, cx| {
@@ -1965,8 +2106,8 @@ impl Shell {
         let mut stack = div()
             .id("toasts")
             .absolute()
-            // Above the message box and the questions over it, so a toast never covers their buttons.
-            .bottom(px(140. + self.learn_height()))
+            // Above the message box, and at the top while a question waits: a toast never covers the buttons of either.
+            .map(|el| if self.approval.is_some() || self.question.is_some() { el.top(px(BAR_H + 90.)) } else { el.bottom(px(140. + self.learn_height())) })
             .right(px(16.))
             .w(px(340.))
             .h(px(if count == 0 { 0.0 } else { stack_h }))
@@ -2224,7 +2365,10 @@ impl Shell {
                     .ml(px(d * 204.0 - w / 2.0))
                     .w(px(w))
                     .h(px(h))
-                    .opacity((1.0 - 0.34 * d.abs()).max(0.0))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Use {}", row.label))
+                    // Dimmer further out, but still readable.
+                    .opacity((1.0 - 0.12 * d.abs()).max(0.0))
                     .rounded(px(4.))
                     .bg(if selected { t.panel } else { t.bg_soft })
                     .border_1()
@@ -2242,7 +2386,7 @@ impl Shell {
                             .flex()
                             .gap(px(6.))
                             .font_family(MONO)
-                            .text_size(px(11.))
+                            .text_size(px(12.))
                             .text_color(t.muted)
                             .child(div().truncate().font_family(UI).child(models_view::provider_name(row.route.split('/').next().unwrap_or(""))))
                             .when(row.free, |el| el.child(div().text_color(t.ok).child("free"))),
@@ -2510,7 +2654,7 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let composer = cx.new(|cx| TextInput::multiline("Ask about this folder", 8, cx));
+                let composer = cx.new(|cx| TextInput::multiline("Ask about this folder. Type / for commands", 8, cx));
                 let new_file_input = cx.new(|cx| TextInput::new("New file, e.g. src/app.ts", cx));
                 let skill_query = cx.new(|cx| TextInput::new("Search skills by name or purpose", cx));
                 let check_input = cx.new(|cx| TextInput::new("Check command, e.g. npm test (optional)", cx));
@@ -2554,7 +2698,11 @@ fn main() {
                     })
                     .detach();
                     cx.observe(&name_input, |_, _, cx| cx.notify()).detach();
-                    cx.observe(&composer, |this: &mut Shell, _, cx| this.follow_mention(cx)).detach();
+                    cx.observe(&composer, |this: &mut Shell, _, cx| {
+                        this.follow_mention(cx);
+                        this.follow_slash(cx);
+                    })
+                    .detach();
                     // Drain engine messages ~30 times a second; render only when something arrived.
                     cx.spawn_in(window, async move |this, cx| {
                         loop {
@@ -2590,6 +2738,7 @@ fn main() {
                         keys: keys_view::Keys::new(cx),
                         order: Default::default(),
                         local: local_view::Local::new(cx),
+            agents: Default::default(),
                         learn: learn_view::Learn::new(cx),
                         compact_at: 0.85,
                         picking: Default::default(),
@@ -2623,6 +2772,12 @@ fn main() {
                         refocus: false,
                         menu_query,
                         commands: Vec::new(),
+                        slash: Default::default(),
+                        effort_open: false,
+                        effort_undo: None,
+                        waiting: Vec::new(),
+                        steering: Vec::new(),
+                        returned: HashMap::new(),
                         ecc: None,
                         picture: None,
                         provider: None,
@@ -2731,7 +2886,7 @@ mod tests {
     use std::sync::mpsc::channel;
 
     fn model_row(route: &str, label: &str) -> ModelRow {
-        ModelRow { route: route.into(), label: label.into(), free: false, context: None, price_in: None, price_out: None }
+        ModelRow { route: route.into(), label: label.into(), free: false, context: None, price_in: None, price_out: None, efforts: Vec::new(), effort_default: None, effort: None }
     }
 
     fn user_event(session: &str, text: &str, auto: bool) -> Value {
@@ -2754,7 +2909,7 @@ mod tests {
             reduced: true,
             tab: Tab::Chat,
             palette: false,
-            composer: cx.new(|cx| TextInput::multiline("Ask about this folder", 8, cx)),
+            composer: cx.new(|cx| TextInput::multiline("Ask about this folder. Type / for commands", 8, cx)),
             new_file_input: text("New file", cx),
             space: workspace::Workspace::new(cx),
             updates: updates::Updates::new(),
@@ -2765,6 +2920,7 @@ mod tests {
             keys: keys_view::Keys::new(cx),
             order: order_view::Order::default(),
             local: local_view::Local::new(cx),
+            agents: Default::default(),
             learn: learn_view::Learn::new(cx),
             compact_at: 0.85,
             picking: Default::default(),
@@ -2798,6 +2954,12 @@ mod tests {
             refocus: false,
             menu_query: text("Search actions", cx),
             commands: Vec::new(),
+            slash: Default::default(),
+            effort_open: false,
+            effort_undo: None,
+            waiting: Vec::new(),
+            steering: Vec::new(),
+            returned: HashMap::new(),
             ecc: None,
             picture: None,
             provider: None,
@@ -2910,6 +3072,82 @@ mod tests {
             shell.take_transcript("auto-chat".into(), vec![user_event("auto-chat", "hi", true)], true);
             assert!(!shell.order.in_use, "a prefetch must not turn Automatic on either");
             assert!(!shell.replaying, "the replay flag is put back");
+        });
+    }
+
+    #[gpui::test]
+    fn a_message_to_a_working_agent_waits_until_it_is_read(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.tab = Tab::Chat;
+            shell.session = Some("s1".into());
+            shell.models = vec![model_row("p/m1", "M1")];
+            shell.running.insert("s1".into());
+            shell.commands = vec![("/compact".into(), "Compact".into())];
+            shell.typed.extend(["Use tabs".to_string(), "/compact now".into()]);
+            assert!(!shell.send_text("/compact now".into(), cx), "a command waits in the box");
+            assert!(cmds.try_iter().all(|cmd| !matches!(cmd, Cmd::Side { .. } | Cmd::Send { .. })));
+            assert!(shell.send_text("Use tabs".into(), cx));
+            assert!(cmds.try_iter().any(|cmd| matches!(cmd, Cmd::Side { path, .. } if path == "/v1/sessions/s1/steer")));
+            shell.ingest(&json!({ "type": "message.waiting", "sessionId": "s1", "payload": { "id": "a", "text": "Use tabs" } }), false);
+            assert_eq!(shell.waiting.len(), 1);
+            shell.take_back("a");
+            assert!(cmds.try_iter().any(|cmd| matches!(cmd, Cmd::Side { method: "DELETE", path, .. } if path == "/v1/sessions/s1/steer/a")));
+            shell.taken_answer("s1", Ok(json!({ "text": "Use tabs\n\n[file a.txt]" })), cx);
+            shell.ingest(&json!({ "type": "message.taken", "sessionId": "s1", "payload": { "id": "a" } }), false);
+            assert!(shell.waiting.is_empty());
+            assert_eq!(shell.composer.read(cx).text(), "Use tabs", "without what was attached");
+            shell.composer.update(cx, |input, cx| input.set_text("", cx));
+            shell.side_answer("waiting s1".into(), Ok(json!({ "waiting": [{ "id": "a", "text": "Use tabs" }] })), cx);
+            assert_eq!(shell.waiting.len(), 1, "back in the chat, the list is back too");
+            shell.order.in_use = true;
+            shell.ingest(&json!({ "type": "message.user", "sessionId": "s1", "payload": { "text": "Use tabs", "during": "a" } }), false);
+            assert!(shell.waiting.is_empty() && shell.order.in_use, "read, and Automatic is still on");
+            assert!(shell.lines.iter().any(|line| line.who == Who::You && line.text == "Use tabs"));
+            // Refused: back into the box, before what was typed since.
+            shell.composer.update(cx, |input, cx| input.set_text("and more", cx));
+            assert!(shell.send_text("Use tabs".into(), cx));
+            assert!(shell.send_text("Use tabs".into(), cx), "a second one before the first is answered");
+            let ids: Vec<String> = shell.steering.iter().map(|(id, ..)| id.to_string()).collect();
+            shell.steer_answer(&ids[1], Ok(Value::Null));
+            shell.steer_answer(&ids[0], Err("the agent is not working any more (409)".into()));
+            assert!(!shell.busy(), "the chat is not stuck");
+            assert_eq!(shell.returned.get("s1").map(String::as_str), Some("Use tabs"));
+            shell.back_in_box("Use tabs", cx);
+            assert_eq!(shell.composer.read(cx).text(), "Use tabs\nand more");
+            shell.ingest(&json!({ "type": "message.unheard", "sessionId": "other", "payload": { "text": "for later" } }), false);
+            assert_eq!(shell.returned.get("other").map(String::as_str), Some("for later"), "kept for its own chat");
+            shell.back_in_box("see @terminal", cx);
+            assert!(!shell.composer.read(cx).text().contains("@terminal"), "words nobody typed here cannot attach anything");
+        });
+    }
+
+    #[gpui::test]
+    fn slash_lists_what_fits_and_its_values(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.tab = Tab::Chat;
+            shell.models = vec![model_row("p/big", "big"), model_row("q/small", "small")];
+            shell.skills = Some(vec![SkillRow { id: "tidy-up".into(), name: "Tidy up".into(), description: "Cleans".into(), source: "official".into() }]);
+            let mut typed = |shell: &mut Shell, text: &str| {
+                shell.composer.update(cx, |input, cx| input.set_text(text, cx));
+                shell.follow_slash(cx);
+                shell.slash_rows(cx).iter().map(|row| row.fill().to_string()).collect::<Vec<_>>()
+            };
+            assert_eq!(typed(shell, "/mod")[0], "/model");
+            assert_eq!(typed(shell, "/model sma"), ["/model q/small"]);
+            assert_eq!(typed(shell, "/tidy"), ["/tidy-up"]);
+            assert!(!typed(shell, "/eff").contains(&"/effort".to_string()), "this model has no levels");
+            shell.models[0].efforts = vec!["low".into(), "high".into()];
+            assert_eq!(typed(shell, "/effort hi"), ["/effort high"]);
+            assert!(typed(shell, "look at /model").is_empty());
+            assert!(typed(shell, "/new\nplease fix this").is_empty(), "a message of several lines is no command");
+            assert_eq!(shell.skill_in("/tidy-up the tests"), Some(("tidy-up".into(), "the tests".into())));
+            let _ = cmds.try_iter().count();
+            shell.set_effort(Some("high".into()));
+            assert!(cmds.try_iter().any(|cmd| matches!(cmd, Cmd::Side { path, body, .. } if path == "/v1/models/effort" && body["level"] == "high")));
+            shell.effort_answer(Err("no".into()));
+            assert_eq!(shell.models[0].effort, None, "a refused level is taken back");
         });
     }
 

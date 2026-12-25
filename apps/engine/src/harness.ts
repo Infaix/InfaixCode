@@ -380,6 +380,9 @@ export function subagentRunner(
             tools,
             // Subagent edits belong to the parent's turn, so rewinding that turn undoes them too.
             checkpoint: parent.checkpoint,
+            // Never more room than the parent has.
+            box: parent.box,
+            checks: parent.checks,
           };
           const outcome = await new Promise<{ ok: boolean; text?: string; error?: string }>((resolve) => {
             if (!startRun(deps(), request, resolve, parent.sessionId)) resolve({ ok: false, error: "could not start subagent" });

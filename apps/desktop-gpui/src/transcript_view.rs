@@ -65,6 +65,9 @@ fn copy_button(t: &Theme, id: String, name: &'static str, text: String, cx: &mut
         .into_any_element()
 }
 
+/// Marks the first step of a folded row in the set of open rows.
+const FOLD: u64 = 1 << 63;
+
 impl Shell {
     pub(crate) fn at_end(&self) -> bool {
         let handle = &self.transcript_scroll;
@@ -202,14 +205,16 @@ impl Shell {
     fn tool_row(&self, t: &Theme, line: &Line, cx: &mut Context<Self>) -> AnyElement {
         let id = line.id;
         let open = self.open_tools.contains(&id);
+        let denied = line.text.starts_with("Not run: ");
         let (mark, color) = match line.ok {
-            None => ("run", t.accent),
-            Some(true) => ("ok", t.ok),
-            Some(false) => ("failed", t.danger),
+            None => ("running", t.accent),
+            Some(true) => ("", t.ok),
+            Some(false) => (if denied { "not run" } else { "failed" }, t.danger),
         };
+        let (verb, target) = steps::say(&line.title, line.ok);
         let first = line.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         let hover = t.panel;
-        let head = control(t, SharedString::from(format!("tool-{id}")), format!("{} {}, {mark}", if open { "Close" } else { "Open" }, line.title))
+        let head = control(t, SharedString::from(format!("tool-{id}")), format!("{} {verb} {target} {mark}", if open { "Close" } else { "Open" }))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -219,11 +224,12 @@ impl Shell {
             .border_1()
             .border_color(alpha(t.line, 0.0))
             .hover(move |style| style.bg(hover))
-            .font_family(MONO)
-            .text_size(px(12.))
-            .child(div().flex_none().w(px(44.)).text_color(color).child(mark))
-            .child(div().flex_none().max_w(relative(0.6)).truncate().child(line.title.clone()))
-            .child(div().flex_1().min_w_0().truncate().text_color(t.muted).child(if open { String::new() } else { first }))
+            .text_size(px(13.))
+            .child(div().flex_none().text_color(t.muted).child(verb))
+            .child(div().flex_none().max_w(relative(0.6)).truncate().font_family(MONO).text_size(px(12.)).child(target))
+            // What came back matters most when it went wrong.
+            .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(12.)).text_color(t.muted).child(if open || line.ok != Some(false) { String::new() } else { first }))
+            .when(!mark.is_empty(), |el| el.child(div().flex_none().text_size(px(12.)).text_color(color).child(mark)))
             .when(!line.text.is_empty(), |el| el.child(div().flex_none().text_color(t.muted).child(if open { "▴" } else { "▾" })))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.open_tools.remove(&id) {
@@ -261,13 +267,44 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Several finished steps as one line.
+    fn fold_row(&self, t: &Theme, lines: &[Line], open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let id = lines[0].id | FOLD;
+        let failed = lines.iter().filter(|line| line.ok == Some(false)).count();
+        let text = steps::sum_up(lines);
+        let hover = t.panel;
+        control(t, SharedString::from(format!("steps-{id}")), format!("{} {} steps: {text}", if open { "Close" } else { "Open" }, lines.len()))
+            .aria_expanded(open)
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(alpha(t.line, 0.0))
+            .hover(move |style| style.bg(hover))
+            .text_size(px(13.))
+            .text_color(t.muted)
+            .child(div().flex_1().min_w_0().truncate().child(text))
+            .when(failed > 0, |el| el.child(div().flex_none().text_size(px(12.)).text_color(t.danger).child(format!("{failed} failed"))))
+            .child(div().flex_none().child(if open { "▴" } else { "▾" }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.open_tools.remove(&id) {
+                    this.open_tools.insert(id);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     /// For a page that has nothing to show because the engine is not running.
     pub(crate) fn engine_state(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         (!matches!(self.engine, Engine::Ready)).then(|| div().size_full().flex().child(self.empty_state(t, true, cx)).into_any_element())
     }
 
     fn empty_state(&self, t: &Theme, compact: bool, cx: &mut Context<Self>) -> AnyElement {
-        let center = div().flex_1().flex().flex_col().items_center().justify_center().gap(px(12.)).px(px(20.));
+        let center = div().flex_1().min_w_0().flex().flex_col().items_center().justify_center().gap(px(12.)).px(px(20.));
         match &self.engine {
             Engine::Starting => center.text_color(t.muted).child("Starting the local engine.").into_any_element(),
             Engine::Failed(err) => center
@@ -304,7 +341,7 @@ impl Shell {
                 let echo = self.selected_model().as_deref() == Some(ECHO_ROUTE);
                 center
                     .child(div().font_family(DISPLAY).text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).child(format!("Working in {folder}")))
-                    .child(div().text_color(t.muted).child("Ask a question, or start with one of these."))
+                    .child(div().text_color(t.muted).child("Ask a question, type / for commands, or start with one of these."))
                     .child(row)
                     .when(echo, |el| {
                         el.child(
@@ -350,7 +387,18 @@ impl Shell {
 
     pub(crate) fn conversation(&self, t: &Theme, lines: &[Line], compact: bool, cx: &mut Context<Self>) -> gpui::Div {
         let mut col = div().w_full().flex().flex_col().gap(px(if compact { 10. } else { 14. })).when(!compact, |el| el.max_w(px(COLUMN)));
-        for line in lines {
+        let rows = steps::runs(lines, self.busy());
+        for (at, line) in lines.iter().enumerate() {
+            if let Some(row) = rows.iter().find(|row| row.contains(&at)) {
+                let open = self.open_tools.contains(&(lines[row.start].id | FOLD));
+                if at == row.start {
+                    col = col.child(self.fold_row(t, &lines[row.clone()], open, cx));
+                }
+                if open {
+                    col = col.child(div().pl(px(16.)).child(self.tool_row(t, line, cx)));
+                }
+                continue;
+            }
             let id = line.id;
             // A command expands to pages of instructions. The start is enough to recognise it.
             let (long, open) = (line.text.len() > 1500, self.open_tools.contains(&id));
@@ -389,7 +437,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().min_w_0().truncate().font_family(MONO).text_size(px(11.)).text_color(t.muted).child(if line.title.is_empty() { "agent".to_string() } else { line.title.clone() }))
+                            .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).child(if line.title.is_empty() { "Agent".to_string() } else { line.title.clone() }))
                             .child(copy_button(t, format!("copy-{id}"), "Copy this reply", line.text.clone(), cx)),
                     )
                     .child(match &line.blocks {
@@ -480,13 +528,39 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Messages the agent has not read yet.
+    fn waiting_list(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        (!self.waiting.is_empty()).then(|| {
+            div()
+                .px(px(12.))
+                .pt(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .text_size(px(12.))
+                .text_color(t.muted)
+                .child(if self.selected_model().is_some_and(|route| route.starts_with("agent/")) { "The agent gets this when it has finished:" } else { "The agent reads this before its next step:" })
+                .children(self.waiting.iter().enumerate().map(|(at, (id, text))| {
+                    let id = id.clone();
+                    let line = text.lines().next().unwrap_or("").to_string();
+                    div().flex().items_center().gap(px(8.)).child(div().flex_1().min_w_0().truncate().text_color(t.text).child(line.clone())).child(
+                        ghost(t, ("take-back", at), "Take back").text_size(px(12.)).aria_label(format!("Take back: {line}")).tooltip(tip(t, "Puts it back in the message box, if the agent has not read it")).on_click(cx.listener(move |this, _, _, cx| {
+                            this.take_back(&id);
+                            cx.notify();
+                        })),
+                    )
+                }))
+                .into_any_element()
+        })
+    }
+
     pub(crate) fn approval_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Some(ask) = self.approval.as_ref() else { return self.question_bar(t, cx) };
         Some(
             div()
                 .id("approval")
                 .role(gpui::Role::Dialog)
-                .aria_label(format!("The agent wants to run {}. {}", ask.tool, ask.detail))
+                .aria_label(format!("{} {}", steps::ask_title(&ask.tool), ask.detail))
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -499,8 +573,8 @@ impl Shell {
                 .border_1()
                 .border_color(t.accent)
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(match self.asks.len() {
-                    0 => format!("The agent wants to run {}", ask.tool),
-                    n => format!("The agent wants to run {} ({n} more waiting)", ask.tool),
+                    0 => steps::ask_title(&ask.tool),
+                    n => format!("{} ({n} more waiting)", steps::ask_title(&ask.tool)),
                 }))
                 .when(!ask.detail.is_empty(), |el| {
                     el.child(
@@ -524,15 +598,18 @@ impl Shell {
                 .child(
                     div()
                         .flex()
+                        .items_center()
                         .gap(px(8.))
-                        .child(primary(t, "allow", "Allow", true).tooltip(tip(t, "Ctrl+Y")).on_click(cx.listener(|this, _, _, cx| {
+                        .child(primary(t, "allow", "Allow", true).on_click(cx.listener(|this, _, _, cx| {
                             this.decide(true);
                             cx.notify();
                         })))
-                        .child(ghost(t, "deny", "Deny").tooltip(tip(t, "Ctrl+N")).on_click(cx.listener(|this, _, _, cx| {
+                        .child(menu_view::key_hint(t, "Ctrl+Y"))
+                        .child(ghost(t, "deny", "Deny").on_click(cx.listener(|this, _, _, cx| {
                             this.decide(false);
                             cx.notify();
-                        }))),
+                        })))
+                        .child(menu_view::key_hint(t, "Ctrl+N")),
                 )
                 .into_any_element(),
         )
@@ -643,14 +720,35 @@ impl Shell {
                     .when(self.tab == Tab::Cowork, |el| {
                         el.child(div().px(px(12.)).pt(px(8.)).text_size(px(12.)).text_color(t.muted).child("Goal for the loop, or one message to the Lead"))
                     })
+                    .children(self.slash_list(t, cx))
                     .children(self.mention_list(t, cx))
+                    .children(self.waiting_list(t, cx))
                     .child(
                         div()
                             .p(px(4.))
                             // While the list is open the arrows walk through it and Escape closes it.
-                            .capture_action(cx.listener(|this, _: &input::Down, _, cx| this.walk_mentions(1, cx)))
-                            .capture_action(cx.listener(|this, _: &input::Up, _, cx| this.walk_mentions(-1, cx)))
+                            .capture_action(cx.listener(|this, _: &input::Down, _, cx| {
+                                if this.walk_slash(1, cx) {
+                                    return cx.stop_propagation();
+                                }
+                                this.walk_mentions(1, cx)
+                            }))
+                            .capture_action(cx.listener(|this, _: &input::Up, _, cx| {
+                                if this.walk_slash(-1, cx) {
+                                    return cx.stop_propagation();
+                                }
+                                this.walk_mentions(-1, cx)
+                            }))
+                            .capture_action(cx.listener(|this, _: &FocusNext, _, cx| {
+                                if this.fill_slash(cx) {
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .capture_action(cx.listener(|this, _: &Dismiss, _, cx| {
+                                if this.close_slash(cx) {
+                                    cx.stop_propagation();
+                                    return cx.notify();
+                                }
                                 if !this.mentions(cx).is_empty() {
                                     this.studio.no_mentions = true;
                                     cx.stop_propagation();
@@ -659,6 +757,7 @@ impl Shell {
                             }))
                             .child(self.composer.clone()),
                     )
+                    .children(self.effort_choices(t, cx))
                     .child(
                         div()
                             .flex()
@@ -687,12 +786,14 @@ impl Shell {
                                         cx.notify();
                                     })),
                             )
-                            .child(
-                                ghost(t, "skills", "Skills").flex_none().when(compact, |el| el.px(px(8.)).text_size(px(12.))).tooltip(tip(t, "Pin up to four Infaix skills to your messages. Ctrl+/")).on_click(cx.listener(|this, _, window, cx| {
+                            .children(self.effort_button(t, compact, cx))
+                            // The narrow panel has no room for it. Skills are in the "/" list there.
+                            .when(!compact, |el| el.child(
+                                ghost(t, "skills", "Skills").flex_none().tooltip(tip(t, "Pin up to four Infaix skills to your messages. Ctrl+/")).on_click(cx.listener(|this, _, window, cx| {
                                     this.open_skills(window, cx);
                                     cx.notify();
                                 })),
-                            )
+                            ))
                             .when(voice::HERE, |el| {
                                 el.child(
                                     ghost(t, "mic", if listening { "Stop voice" } else { "Voice" })
@@ -708,7 +809,7 @@ impl Shell {
                             })
                             .child(div().flex_1())
                             .when(!compact, |el| el.children(self.context_meter(t, cx)))
-                            .when(self.tab == Tab::Chat, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child("Shift+Enter for a new line")))
+                            .when(self.tab == Tab::Chat, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child(if busy { "Enter sends it to the working agent" } else { "/ for commands" })))
                             .child(if busy {
                                 primary(t, "stop", if self.stopping { "Stopping" } else { "Stop" }, !self.stopping)
                                     .flex_none()

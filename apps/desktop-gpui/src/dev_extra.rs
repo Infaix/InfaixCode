@@ -602,9 +602,7 @@ impl Shell {
 
     /// The project's own test command, if it has one.
     fn test_task(&self) -> Option<String> {
-        let tasks = &self.studio.tasks;
-        let named = |wanted: fn(&str) -> bool| tasks.iter().find(|(name, _)| wanted(name)).map(|(_, command)| command.clone());
-        named(|name| name.split_whitespace().last() == Some("test")).or_else(|| named(|name| name.contains("test")))
+        self.usual_task("test")
     }
 
     pub(crate) fn agent_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -749,7 +747,7 @@ impl Shell {
                                 .text_color(t.muted)
                                 .child(div().flex_1().child(format!("{waiting} {} changed", if waiting == 1 { "file" } else { "files" })))
                                 .when_some(self.test_task(), |el, task| {
-                                    el.child(control(t, "run-tests", "Run the tests").mr(px(14.)).text_color(t.accent).tooltip(tip(t, format!("Runs in a new terminal: {task}"))).child("Run tests").on_click(cx.listener(move |this, _, window, cx| this.perform(&menubar::What::Task(task.clone()), window, cx))))
+                                    el.child(control(t, "run-tests", "Run the tests").mr(px(14.)).text_color(t.accent).tooltip(tip(t, format!("Runs {task}. Errors show under Problems"))).child("Run tests").on_click(cx.listener(move |this, _, window, cx| this.perform(&menubar::What::Script(task.clone()), window, cx))))
                                 })
                                 .child(control(t, "to-commit", "Go on to commit").mr(px(14.)).text_color(t.accent).tooltip(tip(t, "Opens Git, where you commit and push")).child("Commit").on_click(cx.listener(|this, _, window, cx| this.show_view(View::Git, window, cx))))
                                 .child(control(t, "keep-all", "Keep all changes").text_color(t.accent).child("Keep all").on_click(cx.listener(|this, _, _, cx| {

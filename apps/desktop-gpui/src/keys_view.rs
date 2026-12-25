@@ -144,10 +144,22 @@ impl Shell {
                 self.load_errors.remove("keys");
                 self.keys.list = Some(read_providers(&body));
             }
+            ("effort", answer) => self.effort_answer(answer),
+            ("steer", answer) => self.steer_answer(&kind, answer),
+            ("agents" | "box" | "agents-set", answer) => self.agents_answer(&what, answer),
+            ("taken", answer) => self.taken_answer(&kind, answer, cx),
+            ("waiting", Ok(body)) if self.session.as_ref() == Some(&kind) => {
+                let row = |row: &Value| Some((row["id"].as_str()?.to_string(), row["text"].as_str()?.to_string()));
+                self.waiting = body["waiting"].as_array().into_iter().flatten().filter_map(row).collect();
+            }
+            ("waiting", _) => {}
             ("order" | "order-tried" | "order-woken", answer) => self.order_answer(&what, answer, cx),
             (local, answer) if local == "local" || local.starts_with("local-") => self.local_answer(local, answer),
             (learn, answer) if learn == "learn" || learn.starts_with("learn-") => self.learn_answer(learn, &kind, answer),
-            ("settings", Ok(body)) => self.compact_at = body["compactAt"].as_f64().unwrap_or(self.compact_at),
+            ("settings", Ok(body)) => {
+                self.compact_at = body["compactAt"].as_f64().unwrap_or(self.compact_at);
+                self.agents.checks = body["checks"].as_bool().unwrap_or(true);
+            }
             ("settings", Err(err)) => self.toast(format!("The setting was not saved: {err}"), Tone::Danger),
             ("compacted", Err(err)) => {
                 self.starting = false;

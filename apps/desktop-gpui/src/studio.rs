@@ -27,6 +27,9 @@ pub enum Tag {
     /// Something that changed files, and may be undone.
     Files,
     Tasks,
+    Build,
+    /// Asks how a build is doing. Missing one answer is no reason to forget it.
+    BuildState,
     Map,
     Installed,
     Found,
@@ -114,7 +117,9 @@ pub(crate) struct Studio {
     /// Escape closed the list for what is typed now.
     pub no_mentions: bool,
     // Window
-    pub tasks: Vec<(String, String)>,
+    pub tasks: Vec<crate::build_view::Task>,
+    pub build: Option<crate::build_view::Build>,
+    pub build_open: bool,
     pub last_task: Option<String>,
     pub menu: Option<usize>,
     pub menu_pick: usize,
@@ -187,6 +192,8 @@ impl Studio {
             mention_pick: 0,
             no_mentions: false,
             tasks: Vec::new(),
+            build: None,
+            build_open: false,
             last_task: None,
             menu: None,
             menu_pick: 0,
@@ -255,7 +262,7 @@ impl Shell {
         self.ide("GET", format!("/v1/{path}?root={root}{more}"), Value::Null, tag);
     }
 
-    fn ide_post(&mut self, path: &str, mut body: Value, tag: Tag) {
+    pub(crate) fn ide_post(&mut self, path: &str, mut body: Value, tag: Tag) {
         body["root"] = self.project_root.clone().into();
         self.ide("POST", format!("/v1/{path}"), body, tag);
     }
@@ -528,7 +535,8 @@ impl Shell {
                 }
             }
             Tag::Map => self.map_answer(body, cx),
-            Tag::Tasks => self.studio.tasks = body["tasks"].as_array().into_iter().flatten().map(|row| (s(row, "name").to_string(), s(row, "command").to_string())).collect(),
+            Tag::Tasks => self.studio.tasks = crate::build_view::read_tasks(&body),
+            Tag::Build | Tag::BuildState => self.build_answer(&body),
             Tag::Installed => {
                 self.studio.installed = body["extensions"].as_array().cloned();
                 self.studio.snippets.clear();
@@ -598,9 +606,13 @@ impl Shell {
                     self.load_errors.insert("map", err);
                 }
             }
+            Tag::Build => {
+                self.studio.build = None;
+                self.toast(format!("That did not run: {err}"), Tone::Danger);
+            }
             Tag::Status | Tag::Log | Tag::Branches | Tag::GitHub => self.studio.git_error = Some(err),
             // These run by themselves. A folder without Git or an old theme is no reason to interrupt.
-            Tag::Lines(_) | Tag::Snippets(_) | Tag::Tasks | Tag::Usage | Tag::Copies => {}
+            Tag::BuildState | Tag::Lines(_) | Tag::Snippets(_) | Tag::Tasks | Tag::Usage | Tag::Copies => {}
             Tag::Search => {
                 self.studio.searching = false;
                 self.studio.search_error = Some(err);

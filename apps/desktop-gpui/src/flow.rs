@@ -321,6 +321,10 @@ impl Shell {
             return;
         }
         self.refreshing = false;
+        if self.running.contains(&session) {
+            // Written before you left this chat, and maybe still not read.
+            self.send_cmd(Cmd::Side { method: "GET", path: format!("/v1/sessions/{session}/steer"), body: Value::Null, what: format!("waiting {session}") });
+        }
         let fresh = self.lines_from(&events);
         let same = fresh.len() == self.lines.len() && fresh.iter().zip(&self.lines).all(|(a, b)| a.who == b.who && a.text == b.text);
         // Unchanged: keep the lines, and with them what you opened and where you scrolled to.

@@ -1171,7 +1171,7 @@ impl Shell {
             out = out.child(div().text_size(px(12.)).text_color(t.muted).child(reason.clone()));
         }
         if let Some((cost, tokens)) = self.crew.costs.get(&run.id) {
-            out = out.child(div().text_size(px(12.)).text_color(t.muted).child(format!("${cost:.4} and {tokens:.0} tokens, from the gate's records")));
+            out = out.child(div().text_size(px(12.)).text_color(t.muted).child(format!("{} and {tokens:.0} tokens, from the gate's records", steps::money(*cost as f64))));
         }
         for step in &run.steps {
             let (text, color) = status_look(t, &step.status);

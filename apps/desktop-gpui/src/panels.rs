@@ -27,6 +27,8 @@ fn scroller(id: &'static str) -> gpui::Stateful<gpui::Div> {
     div().id(id).size_full().overflow_y_scroll().flex().flex_col()
 }
 
+pub(crate) const REVIEW: &str = "Review my changes that are not committed yet. Look for bugs, missing tests and risky parts, with file and line. Do not change any files.";
+
 impl Shell {
     // ---------- Git ----------
 
@@ -119,7 +121,7 @@ impl Shell {
                     })))
                     .when(count > 0, |el| {
                         el.child(ghost(t, "git-review", "Ask for a review").tooltip(tip(t, "Puts a request into the agent's message box")).on_click(cx.listener(|this, _, window, cx| {
-                            this.tell_agent("Review my changes that are not committed yet. Look for bugs, missing tests and risky parts, with file and line. Do not change any files.", window, cx)
+                            this.tell_agent(REVIEW, window, cx)
                         })))
                     }),
             )
@@ -173,10 +175,15 @@ impl Shell {
             let (folder, file) = path.rsplit_once('/').unwrap_or(("", &path));
             let hover = t.panel;
             let (see, act, gone, edit) = (path.clone(), path.clone(), path.clone(), self.from_repo(&path));
+            // Over the end of the row and only while you point at it or reach it with Tab, so the name has the whole width.
+            let act_button = |id: String, text: &'static str, name: String| {
+                small(t, SharedString::from(id), text).aria_label(name).py(px(0.)).bg(t.panel_2).opacity(0.).group_hover("change", |style| style.opacity(1.)).focus(|style| style.opacity(1.))
+            };
             let title = if staged { format!("{file}, staged") } else { file.to_string() };
             out = out.child(
                 control(t, SharedString::from(format!("{key}-{path}")), format!("Compare {path}, {state}"))
                     .group("change")
+                    .relative()
                     .min_h(px(26.))
                     .pl(px(12.))
                     .pr(px(8.))
@@ -189,18 +196,18 @@ impl Shell {
                     .hover(move |style| style.bg(hover))
                     .tooltip(tip(t, path.clone()))
                     .child(div().flex_1().min_w_0().flex().gap(px(6.)).child(div().flex_none().max_w_full().truncate().child(file.to_string())).child(div().truncate().text_size(px(11.)).text_color(t.muted).child(folder.to_string())))
-                    .child(small(t, SharedString::from(format!("act-{key}-{path}")), if staged { "Unstage" } else { "Stage" }).py(px(0.)).on_click(cx.listener(move |this, _, _, cx| {
+                    .child(div().w(px(38.)).flex_none().text_size(px(11.)).text_color(color).child(mark))
+                    .child(div().absolute().right(px(48.)).top_0().bottom_0().flex().items_center().gap(px(4.)).child(act_button(format!("act-{key}-{path}"), if staged { "Unstage" } else { "Stage" }, format!("{} {path}", if staged { "Unstage" } else { "Stage" })).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.git(if staged { "unstage" } else { "stage" }, json!({ "files": [act] }));
                     })))
                     .when(key == "changes", |el| {
-                        el.child(small(t, SharedString::from(format!("drop-{path}")), "Discard").py(px(0.)).text_color(t.danger).on_click(cx.listener(move |this, _, _, cx| {
+                        el.child(act_button(format!("drop-{path}"), "Discard", format!("Discard your changes in {path}")).text_color(t.danger).on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             // One file is copied away first and comes back with Undo, so there is no question to answer.
                             this.git("discard", json!({ "files": [gone] }));
                         })))
-                    })
-                    .child(div().w(px(38.)).flex_none().text_size(px(11.)).text_color(color).child(mark))
+                    }))
                     .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                         if event.click_count() > 1 {
                             if let Some(path) = edit.clone() {
@@ -821,9 +828,10 @@ impl Shell {
     }
 
     pub(crate) fn problems_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = scroller("problems").py(px(6.));
+        let mut list = scroller("problems").py(px(6.)).child(self.build_card(t, cx));
         let running = self.studio.hub.running();
-        if self.studio.problems.is_empty() {
+        let found = self.all_problems();
+        if found.is_empty() {
             let missing: Vec<String> = self.studio.hub.given_up.iter().map(|(name, why)| format!("The {name} language server is {why}. To install it: {}", lsp::hint(name))).collect();
             let text = if !self.prefs.servers {
                 "Language servers are off. Turn them on in Settings, Editor.".to_string()
@@ -832,17 +840,17 @@ impl Shell {
             } else if running.is_empty() {
                 "No language server is running. One starts when you open a Rust, TypeScript, JavaScript, Python, Go or C file, if it is installed.".into()
             } else {
-                format!("No problems. Checked by: {}", running.join(", "))
+                format!("No problems in the files you opened. Checked by: {}", running.join(", "))
             };
             list = list.child(note(t, text)).children(missing.into_iter().map(|text| note(t, text)));
             return list.into_any_element();
         }
         let hover = t.panel;
-        let total: usize = self.studio.problems.values().map(Vec::len).sum();
+        let total: usize = found.values().map(Vec::len).sum();
         list = list.child(div().px(px(12.)).pb(px(4.)).flex().items_center().gap(px(8.)).text_size(px(12.)).child(div().flex_1().text_color(t.muted).child(format!("{total} {}", if total == 1 { "problem" } else { "problems" }))).child(
             small(t, "problems-fix", "Ask the agent to fix them").tooltip(tip(t, "Puts the list into the message box")).on_click(cx.listener(|this, _, window, cx| this.put_in_box("Fix these: @problems ", window, cx))),
         ));
-        for (path, problems) in &self.studio.problems {
+        for (path, problems) in &found {
             list = list.child(div().px(px(12.)).pt(px(6.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(path.clone()));
             for (at, problem) in problems.iter().enumerate().take(200) {
                 let (open, line) = (path.clone(), problem.from.0 + 1);

@@ -50,6 +50,16 @@ pub struct Theme {
     pub syn_property: Rgba,
 }
 
+impl Theme {
+    /// The edge of something you can press: easier to see than a line that only divides.
+    pub fn edge(&self) -> Rgba {
+        // As much as 3:1 needs, and no more.
+        let part = if self.bg.r < 0.5 { 0.5 } else { 0.6 };
+        let mix = |a: f32, b: f32| a + (b - a) * part;
+        Rgba { r: mix(self.line.r, self.muted.r), g: mix(self.line.g, self.muted.g), b: mix(self.line.b, self.muted.b), a: 1. }
+    }
+}
+
 pub fn theme(skin: Skin) -> Theme {
     match skin {
         // Infaix brand ground, from Infaix/infaix src/app/globals.css (:root).
@@ -87,7 +97,7 @@ pub fn theme(skin: Skin) -> Theme {
             accent: rgb(0x6d2ee0),
             fill: rgb(0x6d2ee0),
             on_fill: rgb(0xffffff),
-            ok: rgb(0x1b7a45),
+            ok: rgb(0x166b3c),
             danger: rgb(0xb42318),
             code: rgb(0xfbfaff),
             syn_comment: rgb(0x5c566a),
@@ -159,9 +169,12 @@ mod tests {
                 ("text", t.text), ("muted", t.muted), ("accent", t.accent), ("ok", t.ok), ("danger", t.danger),
                 ("number", t.syn_number), ("function", t.syn_function), ("type", t.syn_type), ("property", t.syn_property),
             ] {
-                for (ground, back) in [("code", t.code), ("bg", t.bg), ("bg_soft", t.bg_soft), ("panel", t.panel)] {
+                for (ground, back) in [("code", t.code), ("bg", t.bg), ("bg_soft", t.bg_soft), ("panel", t.panel), ("panel_2", t.panel_2)] {
                     assert!(contrast(front, back) >= 4.5, "{name} on {ground} in {skin:?}: {:.2}", contrast(front, back));
                 }
+            }
+            for back in [t.bg, t.panel] {
+                assert!(contrast(t.edge(), back) >= 3., "edges in {skin:?}: {:.2}", contrast(t.edge(), back));
             }
             assert!(contrast(t.on_fill, t.fill) >= 4.5, "button in {skin:?}: {:.2}", contrast(t.on_fill, t.fill));
         }

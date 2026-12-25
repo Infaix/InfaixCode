@@ -63,6 +63,13 @@ pub struct ModelRow {
     /// USD per token.
     pub price_in: Option<f64>,
     pub price_out: Option<f64>,
+    /// How hard it can think, from its provider. Empty when it has no such choice.
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub effort_default: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -484,6 +491,9 @@ fn run(client: &Client, cmd: Cmd, early: &Sender<Msg>) -> Msg {
                         context: row.get("contextTokens").and_then(Value::as_u64),
                         price_in: row.get("priceIn").and_then(Value::as_f64),
                         price_out: row.get("priceOut").and_then(Value::as_f64),
+                        efforts: row["efforts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+                        effort_default: row["effortDefault"].as_str().map(str::to_string),
+                        effort: row["effort"].as_str().map(str::to_string),
                     })
                     .filter(|row| !row.route.is_empty())
                     .collect(),

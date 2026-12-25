@@ -264,7 +264,7 @@ impl Shell {
     fn view_badge(&self, view: View) -> Option<usize> {
         let count = match view {
             View::Git => ["staged", "changes", "conflicts"].iter().map(|key| self.studio.status.as_ref().and_then(|status| status[*key].as_array()).map_or(0, Vec::len)).sum(),
-            View::Problems => self.studio.problems.values().map(Vec::len).sum(),
+            View::Problems => self.all_problems().values().map(Vec::len).sum(),
             _ => 0,
         };
         (count > 0).then_some(count)

@@ -19,7 +19,10 @@ pub enum What {
     Split,
     GoLine,
     Problem(bool),
+    /// Types into a new terminal.
     Task(String),
+    /// One of the project's scripts: builds and tests list their errors, the rest runs in a terminal.
+    Script(String),
     Commit,
     Push,
     Pull,
@@ -116,7 +119,16 @@ pub(crate) fn popup(t: &Theme, at: gpui::Point<gpui::Pixels>, rows: Vec<gpui::St
 impl Shell {
     pub(crate) fn menus(&self) -> Vec<(&'static str, Vec<Item>)> {
         let show = |view: View, keys| check(view.name(), keys, self.shows(view), Do(What::Show(view)));
-        let mut run: Vec<Item> = self.studio.tasks.iter().take(18).map(|(name, command)| item(name.clone(), "", Do(What::Task(command.clone())))).collect();
+        let mut run: Vec<Item> = Vec::new();
+        for (kind, label) in [("build", "Build"), ("run", "Run"), ("test", "Run tests")] {
+            if let Some(command) = self.usual_task(kind) {
+                run.push(item(label, "", Do(What::Script(command))));
+            }
+        }
+        if !run.is_empty() {
+            run.push(gap());
+        }
+        run.extend(self.studio.tasks.iter().take(18).map(|task| item(if task.missing.is_empty() { task.name.clone() } else { format!("{} (not installed)", task.name) }, "", Do(What::Script(task.command.clone())))));
         if run.is_empty() {
             run.push(item("No scripts found. Open a terminal", "", Do(What::NewTerminal)));
         }
@@ -478,6 +490,7 @@ impl Shell {
                 self.quick_input.update(cx, |input, cx| input.set_text(":", cx));
             }
             What::Problem(next) => self.step_problem(next, window, cx),
+            What::Script(command) => self.run_command(command, window, cx),
             What::Task(command) => {
                 self.show_view(View::Terminal, window, cx);
                 self.space.terminals.push(UserTerminal::start(&self.project_root));
@@ -545,7 +558,7 @@ impl Shell {
     }
 
     fn step_problem(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let all: Vec<(String, usize)> = self.studio.problems.iter().flat_map(|(path, list)| list.iter().map(|problem| (path.clone(), problem.from.0))).collect();
+        let all: Vec<(String, usize)> = self.all_problems().iter().flat_map(|(path, list)| list.iter().map(|problem| (path.clone(), problem.from.0))).collect();
         if all.is_empty() {
             self.toast("No problems reported.", Tone::Info);
             return;
@@ -582,8 +595,9 @@ impl Shell {
             }
             text
         });
-        let errors: usize = self.studio.problems.values().flatten().filter(|problem| problem.error).count();
-        let warnings: usize = self.studio.problems.values().map(Vec::len).sum::<usize>() - errors;
+        let found = self.all_problems();
+        let errors: usize = found.values().flatten().filter(|problem| problem.error).count();
+        let warnings: usize = found.values().map(Vec::len).sum::<usize>() - errors;
         let editor = self.editor().filter(|_| self.tab == Tab::Dev).map(|editor| editor.read(cx));
         let place = editor.map(|editor| {
             let (line, col) = editor.place();
@@ -613,7 +627,7 @@ impl Shell {
             .text_color(t.muted)
             .child(div().pl(px(12.)).pr(px(6.)).flex().flex_none().items_center().gap(px(6.)).max_w(px(260.)).child(div().size(px(7.)).flex_none().rounded_full().bg(dot)).child(div().truncate().child(status)))
             .children(sync.map(|text| cell("status-git", text, "Branch and sync. Opens Git").on_click(cx.listener(|this, _, window, cx| this.show_view(View::Git, window, cx)))))
-            .child(cell("status-problems", format!("{errors} errors, {warnings} warnings"), "Problems from language servers").on_click(cx.listener(|this, _, window, cx| this.show_view(View::Problems, window, cx))))
+            .child(cell("status-problems", format!("{errors} errors, {warnings} warnings"), "Problems from language servers and the last build").on_click(cx.listener(|this, _, window, cx| this.show_view(View::Problems, window, cx))))
             .child(div().flex_1())
             .children(place.map(|(place, lang)| {
                 div()
@@ -634,7 +648,7 @@ impl Shell {
                     .child("Today")
                     .child(odometer_view(t, self.today_tokens.value(self.reduced)))
                     .child("tokens")
-                    .child(div().font_family(MONO).text_color(t.text).child(format!("${:.4}", self.today_cost.value(self.reduced)))),
+                    .child(div().font_family(MONO).text_color(t.text).child(steps::money(self.today_cost.value(self.reduced)))),
             )
             .into_any_element()
     }

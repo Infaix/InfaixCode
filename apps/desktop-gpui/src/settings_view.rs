@@ -7,10 +7,11 @@ use widgets::{control, radio, step_button, toggle};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Key, name, what it is for, and more words the search finds it by.
-const SECTIONS: [(&str, &str, &str, &str); 19] = [
+pub(crate) const SECTIONS: [(&str, &str, &str, &str); 21] = [
     ("profile", "Profile", "How you appear in the app", "name avatar initials"),
     ("apikeys", "API keys", "Connect the services your models come from", "provider nvidia openrouter openai deepseek opencode token paste account"),
     ("local", "Local models", "Free models that run on this computer", "ollama lm studio lmstudio gguf hugging face download offline iteracoder"),
+    ("agents", "Other agents", "Claude Code, Codex, OpenCode and others in this app", "claude codex opencode gemini cursor copilot antigravity hermes acp login plan"),
     ("models", "Models", "Your default and your favourites", "provider default star automatic order compact summarise context"),
     ("appearance", "Appearance", "Theme, motion and text size", "dark light system colour color font"),
     ("editor", "Editor", "How code looks and behaves", "font tab indent spaces line numbers minimap brackets guides language server"),
@@ -24,6 +25,7 @@ const SECTIONS: [(&str, &str, &str, &str); 19] = [
     ("skills", "Skills", "Infaix skills pinned to your messages", "ecc"),
     ("memory", "Memory", "What agents remember about this project, and skills they wrote", "notes learn remember skill"),
     ("tools", "Tools", "Let agents use a browser and other tool servers", "mcp playwright"),
+    ("sandbox", "Sandbox and checks", "What agents may do by themselves", "box isolate safe permission commands language server errors tidy undo"),
     ("trust", "Trust and Git", "What this folder may do", "github permission source control"),
     ("spend", "Spending", "Today's usage and the last weeks", "cost budget tokens"),
     ("about", "Updates and about", "Get the latest version, and where things live", "version settings file json"),
@@ -112,7 +114,7 @@ impl Shell {
                     .child(div().w(px(220.)).flex_none().truncate().child(name(row)))
                     .child(div().flex_1().child(widgets::progress_bar(t, (size(row) / most) as f32, t.accent)))
                     .child(div().w(px(110.)).flex_none().flex().justify_end().text_color(t.muted).child(format!("{} tokens", activity::thousands(row["tokens"].as_f64().unwrap_or(0.) as u64))))
-                    .child(div().w(px(76.)).flex_none().flex().justify_end().font_family(MONO).child(format!("${:.4}", row["costUsd"].as_f64().unwrap_or(0.))))
+                    .child(div().w(px(76.)).flex_none().flex().justify_end().font_family(MONO).child(steps::money(row["costUsd"].as_f64().unwrap_or(0.))))
             }))
         };
         out.child(list(&days, |row| studio::s(row, "day").to_string()))
@@ -500,6 +502,8 @@ impl Shell {
             }
             "apikeys" => self.keys_section(t, cx),
             "local" => self.local_section(t, cx),
+            "agents" => self.agents_section(t, cx),
+            "sandbox" => self.sandbox_section(t, cx),
             "memory" => self.memory_section(t, cx),
             "spend" => div()
                 .flex()
@@ -514,7 +518,7 @@ impl Shell {
                         .gap(px(8.))
                         .child(odometer_view(t, self.today_tokens.value(self.reduced)))
                         .child(div().text_size(px(12.)).text_color(t.muted).child("tokens"))
-                        .child(div().font_family(MONO).child(format!("${:.4}", self.today_cost.value(self.reduced)))),
+                        .child(div().font_family(MONO).child(steps::money(self.today_cost.value(self.reduced)))),
                 ))
                 .child(self.usage_view(t, cx))
                 .into_any_element(),

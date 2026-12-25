@@ -25,6 +25,7 @@ pub(crate) fn provider_name(kind: &str) -> String {
         "openai" => "OpenAI",
         "experiential" => "Experiential Labs",
         "echo" => "Offline test",
+        "agent" => "Other agents",
         order_view::AUTO => "Your order",
         other => other,
     }
@@ -82,6 +83,7 @@ fn size_text(tokens: u64) -> String {
 fn price_text(row: &ModelRow) -> String {
     match (row.price_in, row.price_out) {
         _ if row.free => "free".into(),
+        _ if row.route.starts_with("agent/") => "its own plan".into(),
         (Some(input), Some(output)) => format!("${:.2} in, ${:.2} out per 1M", input * 1e6, output * 1e6),
         _ => "price unknown".into(),
     }
@@ -726,7 +728,7 @@ impl Shell {
     }
 }
 
-fn provider_of(row: &ModelRow) -> &str {
+pub(crate) fn provider_of(row: &ModelRow) -> &str {
     row.route.split('/').next().unwrap_or("")
 }
 

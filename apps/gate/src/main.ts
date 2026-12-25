@@ -18,6 +18,7 @@ import { ApiError, ErrorCodes, errorBody, ulid } from "#contracts";
 import { redactSecrets } from "#security";
 import { DEFAULT_BASE_URLS, chat, fillIn, fillStyle, isLocalProvider, listModels, sleep } from "./providers.ts";
 import { estimateCost, evaluateEligibility } from "./eligibility.ts";
+import { chosenLevel, levelsFor, outputRoom } from "./effort.ts";
 import { checkBudget, settleUnfinished, recordUsage, release, reserve, incrementGrantUsage, getGrant } from "./ledger.ts";
 import { resolveProviderKey, resolveRowKey } from "./credentials.ts";
 import { PROVIDER_KIND, checkKey, clampMaxTokens, forwardBody, parseFill, parseGrant } from "./validate.ts";
@@ -43,6 +44,7 @@ import {
   openGateDb,
   resolveRoute,
   revokeRouteToken,
+  setEffort,
   upsertModels,
 } from "./registry.ts";
 
@@ -274,7 +276,17 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     }
   }
   if (action === "models" && method === "GET") {
-    sendJson(res, 200, listModelRows(db));
+    sendJson(res, 200, listModelRows(db).map((row) => {
+      const { efforts, effortDefault } = levelsFor(db, row);
+      return { ...row, efforts: efforts ?? null, effort_default: effortDefault ?? null, effort: chosenLevel(db, row) ?? null };
+    }));
+    return;
+  }
+  if (action === "effort" && method === "PUT") {
+    const body = await readBody(req);
+    if (typeof body.model !== "string" || (body.level !== null && typeof body.level !== "string")) throw new ApiError(ErrorCodes.BAD_REQUEST, "'model' and 'level' are required");
+    setEffort(db, body.model, body.level as string | null);
+    sendJson(res, 200, { ok: true });
     return;
   }
   if (action === "usage" && method === "GET" && segments[2] === "summary") {
@@ -373,6 +385,9 @@ function streamCompletion(
   res.end();
 }
 
+/** How long a provider may be silent. Shorter in tests. */
+const SILENCE_MS = Number(process.env.INFAIX_GATE_SILENCE_MS) || 180_000;
+
 /** What NVIDIA's free access takes (ADR-019). One pace for all sessions, as they share the key. */
 const nvidiaPace = new Pace(40);
 
@@ -396,11 +411,12 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
   }
 
   // The estimate and the upstream request must use the same output cap, or the budget check can be bypassed.
-  const maxTokens = gap ? Math.min(clampMaxTokens(body.max_tokens), 1024) : clampMaxTokens(body.max_tokens);
+  const level = gap ? undefined : chosenLevel(db, route);
+  const maxTokens = gap ? Math.min(clampMaxTokens(body.max_tokens), 1024) : outputRoom(level, clampMaxTokens(body.max_tokens), route.context_tokens);
   const fill = gap ? parseFill(body) : undefined;
   if (fill && !fillStyle(route.kind, route.base_url)) throw new ApiError(ErrorCodes.BAD_REQUEST, "this model cannot fill gaps", 422);
-  // Tool descriptions are sent, and billed, with every request.
-  const promptChars = fill ? fill.prompt.length + fill.suffix.length : JSON.stringify(body.messages ?? []).length + JSON.stringify(body.tools ?? []).length;
+  // Tool descriptions are sent, and billed, with every request. Counted in bytes: one sign of Chinese is a token by itself.
+  const promptChars = fill ? Buffer.byteLength(fill.prompt + fill.suffix) : Buffer.byteLength(JSON.stringify(body.messages ?? [])) + Buffer.byteLength(JSON.stringify(body.tools ?? []));
   // Asked again here, not only when the switch was set: the address decides, whatever the row says.
   const plan = Boolean(route.plan) && planAllowed(route.kind, route.base_url);
   const estimatedCostUsd = plan ? 0 : estimateCost(
@@ -457,6 +473,14 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
   const onClose = () => controller.abort();
   // The response, not the request: a request emits no "close" on disconnect once its body has been read.
   res.on("close", onClose);
+  // A provider that sends nothing for this long will not answer any more. Models on this computer may take their time.
+  let lastSign = Date.now();
+  let stalled = false;
+  const watch = route.classification === "local" || !body.stream ? undefined : setInterval(() => {
+    if (Date.now() - lastSign < SILENCE_MS) return;
+    stalled = true;
+    controller.abort();
+  }, Math.min(5_000, SILENCE_MS / 2));
   // Headers go out with the first piece from the provider, so refusals before that keep their HTTP status.
   let replied = false;
   let sentLive = false;
@@ -474,6 +498,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     },
     // A model can think for minutes without visible text. A comment line keeps the connection from timing out.
     onActivity: () => {
+      lastSign = Date.now();
       replied = true;
       if (Date.now() - lastWrite > 5_000) write(": working\n\n");
     },
@@ -493,7 +518,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     if (ready) localDone = ready.done;
     const result = fill
       ? await fillIn(route.kind, account, route.model, fill, maxTokens, controller.signal)
-      : await chat(route.kind, account, forwardBody(body, ready?.model ?? route.model, maxTokens), controller.signal, routeToken.session_id, body.stream ? hooks : undefined, pace);
+      : await chat(route.kind, account, forwardBody(body, ready?.model ?? route.model, maxTokens), controller.signal, routeToken.session_id, body.stream ? hooks : undefined, pace, level);
     const usage = (result.json.usage ?? {}) as Record<string, unknown>;
     const inputTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || Math.ceil(promptChars / 4);
     const outputTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || estimateOutputTokens(result.json);
@@ -557,8 +582,10 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     } finally {
       release(db, reservationId);
     }
+    if (stalled) throw new ApiError(ErrorCodes.PROVIDER_ERROR, `the provider sent nothing for ${Math.round(SILENCE_MS / 1000)} seconds`, 502, { why: "down", answered: replied });
     throw err;
   } finally {
+    clearInterval(watch);
     localDone();
     res.off("close", onClose);
   }

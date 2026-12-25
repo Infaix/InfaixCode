@@ -120,6 +120,17 @@ const HELP = [
   "/exit               quit (engine keeps running)",
 ].join("\n");
 
+const OWN_COMMANDS = HELP.split("\n").map((line) => line.split(" ")[0]).filter((name) => name.startsWith("/"));
+
+/** What Tab offers after "/": commands, and after "/model " and "/mode " their values. */
+export function completeCommand(partial: string, commands: string[], models: string[]): string[] {
+  if (!partial.startsWith("/")) return [];
+  const [name, typed] = partial.split(/ (.*)/s);
+  if (typed === undefined) return [...new Set([...OWN_COMMANDS, ...commands])].filter((command) => command.startsWith(name));
+  const values = name === "/model" ? models : name === "/mode" ? ["default", "accept-edits", "plan"] : [];
+  return values.filter((value) => value.toLowerCase().includes(typed.toLowerCase())).map((value) => `${name} ${value}`);
+}
+
 function payloadOf(event: InfaixEvent): Record<string, unknown> {
   return (event.payload ?? {}) as Record<string, unknown>;
 }
@@ -203,6 +214,12 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
     // ignore
   }
 
+  // For Tab. Without them Tab still knows the CLI's own commands.
+  let commandNames: string[] = [];
+  let modelRoutes: string[] = [];
+  void client.api<Array<{ name: string }>>(`/v1/commands?projectRoot=${encodeURIComponent(process.cwd())}`).then((rows) => (commandNames = rows.map((row) => row.name)), () => {});
+  void client.api<Array<{ route: string }>>("/v1/models").then((rows) => (modelRoutes = rows.map((row) => row.route)), () => {});
+
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -218,7 +235,7 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
         const completions = candidates.map((c) => `${prefix}@${c}`);
         return [completions, `${prefix}@${filePartial}`];
       }
-      return [[], partial];
+      return [completeCommand(partial, commandNames, modelRoutes), partial];
     },
   });
 
@@ -811,7 +828,9 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
 
     // Regular prompt
     if (running) {
-      console.log(dim("a run is active; use /abort or answer an approval"));
+      if (!classification.text.trim()) return;
+      await client.api(`/v1/sessions/${current.id}/steer`, { method: "POST", body: { text: classification.text } });
+      console.log(dim("the agent reads this before its next step"));
       return;
     }
 
@@ -836,6 +855,12 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
       } catch {
         // ignore write errors
       }
+    }
+
+    // A turn holds the queue until it ends. Answers to its questions and words for the agent cannot wait for that.
+    if (running) {
+      void handle(line.trim()).catch((err) => console.log(red(err instanceof Error ? err.message : String(err)))).then(prompt);
+      return;
     }
 
     queue = queue

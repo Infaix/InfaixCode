@@ -7,7 +7,6 @@ import { ensureDir, toPosix } from "#platform";
 import { resolveWithin } from "#security";
 import { assertNotKeysFolder, isGitPath, openProjectFile, requireProjectDir, saveProjectFile } from "./files.ts";
 import { keepCopies, noteLeft, restoreCopies } from "./git.ts";
-import { isTrusted } from "./harness.ts";
 
 const LIMIT = 2000;
 const TIME_MS = 15_000;
@@ -315,31 +314,4 @@ export function deleteFile(root: unknown, name: unknown): { done: string; undo: 
   const undo = keepCopies(real, files);
   fs.rmSync(target, { recursive: true, force: true });
   return { done: `Deleted ${relative}`, undo };
-}
-
-/** What can be run here: scripts and build commands this kind of project usually has. */
-export function projectTasks(root: unknown): Array<{ name: string; command: string; from: string }> {
-  const real = requireProjectDir(typeof root === "string" ? root : "");
-  // These run the project's own code, so a folder you do not trust offers none.
-  if (!isTrusted(real)) return [];
-  const has = (file: string) => fs.existsSync(path.join(real, file));
-  const tasks: Array<{ name: string; command: string; from: string }> = [];
-  try {
-    const scripts = (JSON.parse(fs.readFileSync(path.join(real, "package.json"), "utf8")) as { scripts?: Record<string, unknown> }).scripts ?? {};
-    const tool = has("pnpm-lock.yaml") ? "pnpm" : has("yarn.lock") ? "yarn" : has("bun.lock") || has("bun.lockb") ? "bun" : "npm";
-    // Names go onto a command line, so odd ones are left out.
-    for (const name of Object.keys(scripts).filter((name) => /^[\w:.-]+$/.test(name) && !name.startsWith("-")).slice(0, 60)) tasks.push({ name, command: `${tool} run ${name}`, from: "package.json" });
-  } catch {
-    // no package.json
-  }
-  const add = (from: string, ...commands: string[]) => commands.forEach((command) => tasks.push({ name: command, command, from }));
-  if (has("Cargo.toml")) add("Cargo.toml", "cargo run", "cargo build", "cargo test", "cargo clippy");
-  if (has("go.mod")) add("go.mod", "go run .", "go build ./...", "go test ./...");
-  if (has("pyproject.toml") || has("requirements.txt")) add("Python", "python -m pytest");
-  try {
-    for (const [, name] of fs.readFileSync(path.join(real, "Makefile"), "utf8").matchAll(/^([A-Za-z][\w-]*):(?!=)/gm)) add("Makefile", `make ${name}`);
-  } catch {
-    // no Makefile
-  }
-  return tasks.slice(0, 120);
 }

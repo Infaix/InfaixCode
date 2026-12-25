@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import { createEvent, ulid } from "#contracts";
+import { ADDED, createEvent, ulid } from "#contracts";
 import type { RunRequest } from "#contracts";
-import { ModelError, buildSystemPrompt, compactHistory, runAgent, runHooks } from "#runtime";
+import { ModelError, buildSystemPrompt, compactHistory, conversationText, runAgent, runHooks, runOutsideAgent } from "#runtime";
 import type { AgentRunOptions, ApprovalRequest, ExtraTool, HookConfig, HookEvent, ToolHookOutcome } from "#runtime";
 import { redactSecrets } from "#security";
 import { writeBlob } from "#store";
@@ -16,6 +16,9 @@ let activeController: AbortController | undefined;
 function send(line: unknown): void {
   process.stdout.write(`${JSON.stringify(line)}\n`);
 }
+
+/** What the user wrote while the agent works. */
+const waiting: Array<{ id: string; text: string; context?: string }> = [];
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
@@ -34,6 +37,16 @@ rl.on("line", (line) => {
     pendingApprovals.clear();
     for (const resolve of pendingTasks.values()) resolve({ ok: false, output: "aborted" });
     pendingTasks.clear();
+    return;
+  }
+  if (message.type === "steer") {
+    waiting.push({ id: String(message.id), text: String(message.text), context: message.context ? String(message.context) : undefined });
+    return;
+  }
+  if (message.type === "unsteer") {
+    const at = waiting.findIndex((words) => words.id === String(message.id));
+    if (at >= 0) waiting.splice(at, 1);
+    send({ type: "unsteered", id: String(message.id), taken: at >= 0 });
     return;
   }
   if (message.type === "approval.decide") {
@@ -165,14 +178,27 @@ async function start(req: RunRequest): Promise<void> {
     maxTurns: req.maxTurns,
     systemPrompt,
     history: req.history,
-    text: req.text,
+    text: req.context ? `${req.text}\n\n${ADDED}\n${req.context}` : req.text,
+    heard: () => waiting.splice(0),
     signal,
     emit,
     requestApproval,
     contextLimit: req.contextLimit,
+    box: req.box,
     compactThreshold: req.compactAt,
     fallbacks: req.fallbacks,
     allowedTools: req.tools,
+    checkFile: req.checks?.length
+      ? async (abs, before, after) => {
+          if (!req.checks!.includes(path.extname(abs).toLowerCase())) return undefined;
+          const answer = await new Promise<{ ok: boolean; output: string }>((resolve) => {
+            const id = ulid();
+            pendingTasks.set(id, resolve);
+            send({ type: "check.request", id, path: abs, before, after });
+          });
+          return answer.ok && answer.output ? answer.output : undefined;
+        }
+      : undefined,
     startBackground: req.background
       ? (command) =>
           new Promise((resolve) => {
@@ -206,6 +232,12 @@ async function start(req: RunRequest): Promise<void> {
     if (req.compactOnly) {
       const compacted = await compactHistory(options, req.compactOnly.focus);
       send({ type: "done", result: { text: compacted.summary || "Nothing to compact." } });
+      return;
+    }
+    if (req.outside) {
+      const before = conversationText(req.history);
+      const whole = before ? `This is what was said in this chat before you joined it:\n\n${before}\n\nThe user now says:\n\n${options.text}` : options.text;
+      send({ type: "done", result: await runOutsideAgent({ ...req.outside, whole }, options) });
       return;
     }
     const result = await runAgent(options);

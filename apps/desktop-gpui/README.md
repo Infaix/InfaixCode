@@ -19,6 +19,7 @@ The engine, spend gate, and worker stay in Node. Provider keys stay in the gate.
 | Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 | Editor / Chat / Cowork / Map |
 | F10 | Menu bar; arrows and Enter move through it |
 | Ctrl+T | Switch dark and light (wipe) |
+| / | In the message box: commands, their values and skills. Up and Down choose, Tab fills in, Enter runs |
 | Ctrl+K | Command menu: search actions, sessions and `/ecc:` commands |
 | Ctrl+Shift+N | New session |
 | Tab, then Enter or Delete on a session | Open it, or delete it (with Undo) |
@@ -68,7 +69,7 @@ The engine, spend gate, and worker stay in Node. Provider keys stay in the gate.
 
 Cowork cards: drag between Queued, Working, and Done. Cowork runs a mission loop: type a goal, optionally a check command (needs Trust folder on), set the most rounds, press Start loop. The engine keeps running turns until the check passes, the agent says the goal is met, the same result repeats three times, or the rounds run out; loops survive an app or engine restart. In the CLI the same loop is `/loop <goal>` or `/loop --check npm test ; <goal>`, with `/missions` and `/stop <id>`.
 
-Settings (avatar, top right, 19 sections with search) are saved to `~/.infaix/desktop.json`.
+Settings (avatar, top right, 21 sections with search) are saved to `~/.infaix/desktop.json`.
 
 Set `INFAIX_REDUCED_MOTION=1` to start with motion off. The motion rules are in `DESIGN.md`.
 
@@ -110,6 +111,12 @@ The button in the message box opens a dropdown: favourites, recent ones, then ea
 **Local models** (Settings) connects LM Studio and Ollama, starting them when they are installed but not running. It lists a few models worth trying with their download size, and takes any Hugging Face name with GGUF in it. They are free, so they can stand last in your order for when everything online is used up. The app gives them 32k tokens of room for a conversation; a model you loaded yourself in LM Studio is used as you loaded it.
 
 The small meter beside Send shows how full the conversation is. Older messages are summarised by themselves at 85% (Settings, Models), or when you press the meter.
+
+**Other agents** (Settings) puts Claude Code, Codex, OpenCode, Antigravity, Gemini CLI, Cursor, GitHub Copilot and Hermes in the model menu, when they are installed and you turn them on. They work with their own login and plan, so spending caps here cannot stop them. Their questions appear like those of our own agent. Rules in their own settings still count.
+
+**Sandbox and checks** (Settings) lets agents run commands without asking, in a sandbox that can write only to the project and a temp folder. It needs a disk with file permissions, so not a FAT32 USB stick, and it is off until you turn it on. The page says what it cannot stop on your computer. The second switch sends errors from language servers back to a working agent.
+
+A message you wrote to a working agent waits above the box until it is read. **Take back** puts it into the box again; in the CLI that is `/takeback`.
 
 NVIDIA and OpenCode Go need one switch under Settings, API keys ("I have free access", "I pay for this plan") before their models are used. Leave "Use balance" off at OpenCode: with it on, they charge you after the limit, and the app cannot see that.
 

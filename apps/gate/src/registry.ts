@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { gateDbPath, ensureDir, deleteSecret, clearProviderKeyInFile } from "#platform";
-import { ulid } from "#contracts";
+import { ApiError, ErrorCodes, ulid } from "#contracts";
+import { levelsFor } from "./effort.ts";
 import type { ProviderModel } from "./providers.ts";
 
 export interface ProviderRow {
@@ -25,6 +26,10 @@ export interface ModelRow {
   verified_at: string | null;
   updated_at: string | null;
   context_tokens: number | null;
+  /** Levels of thinking as JSON, the provider's default, and what the user chose. */
+  efforts: string | null;
+  effort_default: string | null;
+  effort: string | null;
 }
 
 export interface RouteRow extends ModelRow {
@@ -55,6 +60,8 @@ CREATE TABLE IF NOT EXISTS usage (
   id TEXT PRIMARY KEY, ts TEXT NOT NULL, session_id TEXT, provider TEXT, model TEXT,
   input_tokens INTEGER, output_tokens INTEGER, cost_usd REAL, estimated INTEGER
 );
+CREATE INDEX IF NOT EXISTS usage_ts ON usage (ts);
+CREATE INDEX IF NOT EXISTS usage_session ON usage (session_id);
 CREATE TABLE IF NOT EXISTS reservations (
   id TEXT PRIMARY KEY, session_id TEXT, model TEXT, est_cost REAL, created_at TEXT
 );
@@ -80,6 +87,10 @@ export function openGateDb(file: string = gateDbPath()): DatabaseSync {
   if (!modelCols.some((c) => c.name === "context_tokens")) {
     // Old rows have no size yet. Without a date they count as stale, so the next automatic sync fills them in.
     db.exec("ALTER TABLE models ADD COLUMN context_tokens INTEGER");
+    db.exec("UPDATE models SET updated_at = NULL");
+  }
+  if (!modelCols.some((c) => c.name === "efforts")) {
+    for (const column of ["efforts", "effort_default", "effort"]) db.exec(`ALTER TABLE models ADD COLUMN ${column} TEXT`);
     db.exec("UPDATE models SET updated_at = NULL");
   }
   const providerCols = db.prepare("PRAGMA table_info(providers)").all() as Array<{ name: string }>;
@@ -165,13 +176,13 @@ export function deleteProvider(db: DatabaseSync, id: string): void {
 export function upsertModels(db: DatabaseSync, providerId: string, models: ProviderModel[]): number {
   const now = new Date().toISOString();
   const statement = db.prepare(
-    "INSERT INTO models (provider_id, model, price_in, price_out, free, classification, verified_at, updated_at, context_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-      "ON CONFLICT(provider_id, model) DO UPDATE SET price_in=excluded.price_in, price_out=excluded.price_out, free=excluded.free, classification=excluded.classification, verified_at=excluded.verified_at, updated_at=excluded.updated_at, context_tokens=excluded.context_tokens",
+    "INSERT INTO models (provider_id, model, price_in, price_out, free, classification, verified_at, updated_at, context_tokens, efforts, effort_default) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(provider_id, model) DO UPDATE SET price_in=excluded.price_in, price_out=excluded.price_out, free=excluded.free, classification=excluded.classification, verified_at=excluded.verified_at, updated_at=excluded.updated_at, context_tokens=excluded.context_tokens, efforts=excluded.efforts, effort_default=excluded.effort_default",
   );
   db.exec("BEGIN");
   try {
     for (const model of models) {
-      statement.run(providerId, model.model, model.priceIn, model.priceOut, model.free ? 1 : 0, model.classification, now, now, model.contextTokens ?? null);
+      statement.run(providerId, model.model, model.priceIn, model.priceOut, model.free ? 1 : 0, model.classification, now, now, model.contextTokens ?? null, model.efforts ? JSON.stringify(model.efforts) : null, model.effortDefault ?? null);
     }
     db.exec("COMMIT");
   } catch (err) {
@@ -203,6 +214,14 @@ export function resolveRoute(db: DatabaseSync, model: string): RouteRow | undefi
     );
   }
   return rows.find((row) => row.model === model) ?? rows.find((row) => `${row.kind}/${row.model}` === model);
+}
+
+/** Null goes back to the provider's own default. */
+export function setEffort(db: DatabaseSync, model: string, level: string | null): void {
+  const route = resolveRoute(db, model);
+  if (!route) throw new ApiError(ErrorCodes.NOT_FOUND, `unknown model '${model}'`, 404);
+  if (level !== null && !levelsFor(db, route).efforts?.includes(level)) throw new ApiError(ErrorCodes.BAD_REQUEST, "this model does not have that level");
+  db.prepare("UPDATE models SET effort = ? WHERE provider_id = ? AND model = ?").run(level, route.provider_id, route.model);
 }
 
 /**

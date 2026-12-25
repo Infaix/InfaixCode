@@ -1,3 +1,4 @@
+import { tidyDaily } from "./tidy.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { createServer } from "node:http";
@@ -22,9 +23,9 @@ import {
 } from "#platform";
 import { acquireLock, releaseLock, removeDiscovery, writeDiscovery } from "./discovery.ts";
 import { sweepOutputs } from "./outputs.ts";
-import { createHandler, jobsFor, mcpFor, missionsFor, teamFor, type EngineState } from "./server.ts";
+import { createHandler, checkerFor, jobsFor, mcpFor, missionsFor, teamFor, type EngineState } from "./server.ts";
 import { stopChecks } from "./missions.ts";
-import { shutdownRuns } from "./supervisor.ts";
+import { anyRun, shutdownRuns } from "./supervisor.ts";
 
 const VERSION = "0.1.0";
 
@@ -131,6 +132,7 @@ async function main(): Promise<void> {
   console.log(`[engine] listening on http://127.0.0.1:${port}`);
   // Missions are persistent: the ones that were running when the engine stopped carry on.
   sweepOutputs();
+  tidyDaily(db, anyRun);
   missionsFor(state).resumeAll();
   teamFor(state).start();
 
@@ -143,6 +145,7 @@ async function main(): Promise<void> {
     shutdownRuns(deps);
     stopChecks();
     jobsFor(state).close();
+    checkerFor(state).close();
     server.close();
     removeDiscovery();
     releaseLock();

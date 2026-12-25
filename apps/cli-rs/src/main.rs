@@ -8,6 +8,7 @@ mod http;
 mod sse;
 mod text;
 mod tui;
+mod boxed;
 mod update;
 
 use acp::run_acp;
@@ -23,6 +24,10 @@ use tui::run_tui;
 
 fn main() {
     let argv: Vec<String> = env::args().skip(1).collect();
+    #[cfg(windows)]
+    if matches!(argv.first().map(String::as_str), Some("box-run" | "box-check" | "box-clear")) {
+        std::process::exit(boxed::main(&argv));
+    }
     let mut parsed = match parse_args(&argv) {
         Ok(args) => args,
         Err(err) => {

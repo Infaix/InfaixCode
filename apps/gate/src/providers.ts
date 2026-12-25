@@ -1,12 +1,14 @@
-import { ApiError, ErrorCodes } from "#contracts";
+import { ADDED, ApiError, ErrorCodes } from "#contracts";
 import { redactSecrets } from "#security";
 import { readCompletionStream } from "./stream.ts";
 import type { StreamHooks } from "./stream.ts";
 import { failureOf, failureOfError } from "./failure.ts";
 import { isVariant, lmModels, lmRoom, runsElsewhere, tidyVariants } from "./local.ts";
 import type { Fill } from "./validate.ts";
+import { lmLevels, ollamaLevels, openRouterLevels, withLevel } from "./effort.ts";
+import type { Levels } from "./effort.ts";
 
-export interface ProviderModel {
+export interface ProviderModel extends Levels {
   model: string;
   priceIn: number | null;
   priceOut: number | null;
@@ -158,6 +160,15 @@ async function getJson(url: string, headers: Record<string, string>): Promise<Re
   return (await response.json()) as Record<string, unknown>;
 }
 
+async function showModel(root: string, model: string): Promise<unknown> {
+  try {
+    const answer = await fetch(`${root}/api/show`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model }), signal: AbortSignal.timeout(5_000), redirect: "manual" });
+    return answer.ok ? await answer.json() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function listModels(kind: string, account: AccountContext): Promise<ProviderModel[]> {
   assertKeyOrigin(kind, account);
   const local = isLocalProvider(kind, account.baseUrl);
@@ -171,11 +182,14 @@ export async function listModels(kind: string, account: AccountContext): Promise
     // Out on the internet an "Ollama" is somebody else's computer: not free, not local, so it needs a grant like any other.
     const nearby = isNearby(account.baseUrl);
     if (nearby) void tidyVariants(account.baseUrl, models.map((row) => String(row.name ?? "")));
-    return models
-      .filter((model) => typeof model.name === "string" && !isVariant(model.name))
-      .map((model) => {
+    const listed = models.filter((model) => typeof model.name === "string" && !isVariant(model.name));
+    // Only the details of a model say how it can think. One that does not answer is listed without.
+    const about = await Promise.all(listed.map((model) => (nearby ? showModel(root, model.name as string) : undefined)));
+    return listed
+      .map((model, at) => {
         const near = nearby && !runsElsewhere(model);
         return {
+          ...ollamaLevels(about[at]),
           model: model.name as string,
           priceIn: near ? 0 : null,
           priceOut: near ? 0 : null,
@@ -195,6 +209,7 @@ export async function listModels(kind: string, account: AccountContext): Promise
       free: near,
       classification: near ? "local" : "unclassified",
       contextTokens: lmRoom(row),
+      ...lmLevels(row),
       local,
     }));
   }
@@ -211,6 +226,7 @@ export async function listModels(kind: string, account: AccountContext): Promise
           model: model.id as string,
           ...prices,
           ...contextTokens(model),
+          ...openRouterLevels(model),
           local: false,
         };
       });
@@ -371,7 +387,7 @@ function echoReply(body: Record<string, unknown>): Record<string, unknown> {
   const messages = (body.messages ?? []) as Array<{ role?: string; content?: string | null }>;
   const last = messages[messages.length - 1];
   const lastUser = [...messages].reverse().find((message) => message.role === "user");
-  const text = typeof lastUser?.content === "string" ? lastUser.content.trim() : "";
+  const text = typeof lastUser?.content === "string" ? lastUser.content.split(ADDED)[0].trim() : "";
   const usage = { prompt_tokens: 12, completion_tokens: 24, total_tokens: 36 };
 
   if (last?.role === "tool") {
@@ -591,6 +607,8 @@ export async function chat(
   sessionId?: string,
   hooks?: StreamHooks,
   beforeEach?: () => Promise<void>,
+  /** How long to think, in the words of the model's own list. */
+  level?: string,
 ): Promise<ChatResult> {
   if (kind === "echo") return { json: echoReply(body) };
 
@@ -610,8 +628,9 @@ export async function chat(
   }
   const base = kind === "deepseek" ? deepseekBody(body) : body;
   let askForUsage = Boolean(hooks);
+  let think = level;
   const payload = () => {
-    const { stream_options: _ignored, ...rest } = base;
+    const { stream_options: _ignored, ...rest } = withLevel(kind, base, think);
     return JSON.stringify({ ...rest, stream: Boolean(hooks), ...(askForUsage ? { stream_options: { include_usage: true } } : {}) });
   };
   const url = `${account.baseUrl.replace(/\/$/, "")}/chat/completions`;
@@ -651,6 +670,12 @@ export async function chat(
     if (askForUsage && (response.status === 400 || response.status === 422) && /stream_options|include_usage/.test(text)) {
       // An older server that does not know this option. It refused the request, so nothing was billed.
       askForUsage = false;
+      attempt -= 1;
+      continue;
+    }
+    if (think && (response.status === 400 || response.status === 422) && /reasoning|thinking|effort/i.test(text)) {
+      // The list was wrong or old. An answer with the usual thinking is better than none, and nothing was billed.
+      think = undefined;
       attempt -= 1;
       continue;
     }

@@ -11,7 +11,7 @@ const PER_CHAT = 5;
 const IN_ALL = 12;
 /** Kept in memory for each command: the newest output. */
 const KEEP = 256 * 1024;
-const FINISHED_KEEP = 16 * 1024;
+const FINISHED_KEEP = 64 * 1024;
 const MAX_READ = 12_000;
 const MAX_WAIT_MS = 120_000;
 const REMEMBER_FINISHED = 10;
@@ -151,8 +151,8 @@ export class Jobs {
     return `there is no background command '${id.slice(0, 40)}' in this chat. ${known ? `Known: ${known}` : "None was started."}`;
   }
 
-  list(sessionId: string): JobView[] {
-    return this.of(sessionId).map((job) => ({ id: job.id, command: job.command, startedAt: job.startedAt, running: job.exit === undefined, exit: job.exit, tail: job.text.slice(-4_000) }));
+  list(sessionId: string, tail = 4_000): JobView[] {
+    return this.of(sessionId).map((job) => ({ id: job.id, command: job.command, startedAt: job.startedAt, running: job.exit === undefined, exit: job.exit, tail: job.text.slice(-tail) }));
   }
 
   /** For the next message: what still runs, and what ended since the agent last looked. */

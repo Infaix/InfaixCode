@@ -14,7 +14,8 @@ import { Extensions, contrast, palette, parseLoose, readSnippets, toolServer } f
 import { restoreCopies } from "../apps/engine/src/git.ts";
 import { openProjectFile, saveProjectFile } from "../apps/engine/src/files.ts";
 import { setTrusted } from "../apps/engine/src/harness.ts";
-import { deleteFile, editFiles, globs, makeFolder, moveFile, pattern, projectTasks, replaceInProject, searchProject } from "../apps/engine/src/search.ts";
+import { deleteFile, editFiles, globs, makeFolder, moveFile, pattern, replaceInProject, searchProject } from "../apps/engine/src/search.ts";
+import { projectTasks } from "../apps/engine/src/build.ts";
 import { fillStyle } from "../apps/gate/src/providers.ts";
 import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
 import { Zip } from "../packages/platform/src/unzip.ts";

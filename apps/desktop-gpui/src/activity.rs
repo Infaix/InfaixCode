@@ -179,8 +179,8 @@ impl Shell {
         let last = act.trace.as_ref().and_then(|trace| trace.rows.last()).cloned();
         let cut_short = last.is_some_and(|step| step.kind == "end" && step.state != "ok") && !self.busy();
         let sum = format!(
-            "${:.4}, {} tools, {} failed, {} approvals, {} model calls, {} in, {} out",
-            totals.cost_usd, totals.tools, totals.failed, totals.approvals, totals.model_calls, thousands(totals.input_tokens), thousands(totals.output_tokens)
+            "{}, {} tools, {} failed, {} approvals, {} model calls, {} in, {} out",
+            steps::money(totals.cost_usd), totals.tools, totals.failed, totals.approvals, totals.model_calls, thousands(totals.input_tokens), thousands(totals.output_tokens)
         );
         let mut filters = div().id("activity-filter").flex().gap(px(4.)).role(gpui::Role::RadioGroup).aria_label("Show");
         for (only, name) in FILTERS {

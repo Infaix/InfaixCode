@@ -1,3 +1,4 @@
+import { findProgram } from "#platform";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -94,7 +95,7 @@ export function mentionCandidates(root: string, partial: string, limit = 20): st
 
   // Try git ls-files first
   try {
-    const result = spawnSync("git", ["ls-files"], { cwd: root, encoding: "utf-8", stdio: ["pipe", "pipe", "ignore"] });
+    const result = spawnSync(findProgram("git") ?? "git-is-not-installed", ["ls-files"], { cwd: root, encoding: "utf-8", stdio: ["pipe", "pipe", "ignore"] });
     if (result.status === 0 && result.stdout) {
       const files = result.stdout
         .split("\n")

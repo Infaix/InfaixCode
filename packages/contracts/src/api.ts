@@ -68,6 +68,29 @@ export interface Settings {
   modelOrder: string[];
   /** How full a conversation may get, 0 to 1, before older parts are summarised. */
   compactAt: number;
+  /** Tell a working agent which errors its change brought in, from the language servers on this computer. */
+  checks: boolean;
+  /** Commands of an agent run in a box without asking. Off until the user turns it on. */
+  box: boolean;
+  /** Other agents on this computer that the user turned on, such as "claude". */
+  agents: string[];
+}
+
+/** Another agent on this computer, ready to be started by the worker. */
+export interface OutsideAgent {
+  id: string;
+  name: string;
+  protocol: "claude" | "codex" | "acp";
+  file: string;
+  args: string[];
+  model?: string;
+  /** Its own conversation to go on with. */
+  resume?: string;
+  /** The message with everything said before, for an agent that was not there. */
+  whole?: string;
+  login?: string;
+  /** Added to the worker's environment. Never holds a key. */
+  env?: Record<string, string>;
 }
 
 export const defaultSettings: Settings = {
@@ -78,6 +101,9 @@ export const defaultSettings: Settings = {
   ecc: true,
   modelOrder: [],
   compactAt: 0.85,
+  checks: true,
+  box: false,
+  agents: [],
 };
 
 /** One message of a conversation as models take it. */
@@ -108,6 +134,14 @@ export interface RunRequest {
   /** Trusted hook config only (HF-07); the engine strips untrusted repo hooks. */
   hooks?: Record<string, Array<{ matcher?: string; command: string; timeoutMs?: number }>>;
   contextLimit?: number;
+  /** File endings the engine can check after a change. Empty when no language server fits or the folder is not trusted. */
+  checks?: string[];
+  /** Set when another agent answers instead of our own. */
+  outside?: OutsideAgent;
+  /** Where commands may run without asking. See packages/platform/src/box.ts. */
+  box?: { kind: "windows" | "macos" | "linux"; helper: string; temp: string; hide: string[] };
+  /** What belongs to this message only, such as what a hook added. Kept out of the instructions, so providers can reuse those. */
+  context?: string;
   /** The user's choice of when to summarise. */
   compactAt?: number;
   /** Checkpoint for this turn (HF-05): worker snapshots files into blobDir before mutating. */
@@ -188,4 +222,23 @@ export interface WorkerJobLine {
   command: string;
 }
 
-export type WorkerLine = WorkerMcpLine | WorkerJobLine | WorkerEventLine | WorkerApprovalLine | WorkerApprovalExpiredLine | WorkerDoneLine | WorkerErrorLine | WorkerTaskLine;
+/** Answer to taking a waiting message back: whether the agent had not read it yet. */
+export interface WorkerUnsteeredLine {
+  type: "unsteered";
+  id: string;
+  taken: boolean;
+}
+
+/** A file was changed: are there new errors? Answered like a task. */
+export interface WorkerCheckLine {
+  type: "check.request";
+  id: string;
+  path: string;
+  before?: string;
+  after: string;
+}
+
+export type WorkerLine = WorkerCheckLine | WorkerUnsteeredLine | WorkerMcpLine | WorkerJobLine | WorkerEventLine | WorkerApprovalLine | WorkerApprovalExpiredLine | WorkerDoneLine | WorkerErrorLine | WorkerTaskLine;
+
+/** Between the user's own words and what the app or a hook adds to one message, so the model can tell them apart. */
+export const ADDED = "[Added by the app, not written by the user]";

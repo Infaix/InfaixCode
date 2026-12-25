@@ -44,6 +44,7 @@ before(async () => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), "ix-stream-"));
   provider = createServer((req, res) => {
     if (req.url === "/api/tags") return res.end(JSON.stringify({ models: [{ name: "m" }] }));
+    if (req.url === "/v1/models") return void res.end(JSON.stringify({ data: [{ id: "m" }] }));
     if (req.url === "/api/show") return void res.writeHead(404).end("{}");
     let raw = "";
     req.on("data", (chunk) => (raw += chunk));
@@ -56,7 +57,7 @@ before(async () => {
   await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
   const { PATH, Path, SystemRoot, TEMP, TMP, HOME, USERPROFILE } = process.env;
   gate = spawnNode(fileURLToPath(new URL("../apps/gate/src/main.ts", import.meta.url)), {
-    env: { PATH, Path, SystemRoot, TEMP, TMP, HOME, USERPROFILE, INFAIX_HOME: home, INFAIX_GATE_PORT: String(48000 + Math.floor(Math.random() * 1000)) },
+    env: { PATH, Path, SystemRoot, TEMP, TMP, HOME, USERPROFILE, INFAIX_HOME: home, INFAIX_GATE_SILENCE_MS: "1200", INFAIX_GATE_PORT: String(48000 + Math.floor(Math.random() * 1000)) },
     stdio: ["ignore", "ignore", "inherit"],
   });
   assert.ok(await waitFor(() => fs.existsSync(path.join(home, "run", "gate.json")), 15_000, 50));
@@ -176,6 +177,34 @@ describe("live replies", { timeout: 30_000 }, () => {
     } finally {
       other.close();
     }
+  });
+});
+
+describe("a provider that goes silent", { timeout: 30_000 }, () => {
+  it("is given up on, with the reason a model switch needs, and a model on this computer is not", async () => {
+    const own = `http://127.0.0.1:${(provider.address() as { port: number }).port}/v1`;
+    const added = (await (await post("/admin/providers", admin, { kind: "nvidia", baseUrl: own, apiKey: "made-up-key-for-a-test" })).json()) as any;
+    const id = added.id ?? added.provider?.id;
+    assert.ok(id, JSON.stringify(added));
+    const headers = { authorization: `Bearer ${admin}`, "content-type": "application/json" };
+    assert.equal((await fetch(`${base}/admin/providers/${encodeURIComponent(id)}`, { method: "PUT", headers, body: JSON.stringify({ plan: true }) })).status, 200);
+    const route = ((await (await post("/admin/routes", admin, { sessionId: "s2", model: "nvidia/m" })).json()) as any).token;
+    reply = (res) => void res.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders();
+    const ask = (auth: string, model: string) => post("/v1/chat/completions", auth, { model, stream: true, messages: [{ role: "user", content: "hi" }] });
+    const started = Date.now();
+    const refused = await ask(route, "nvidia/m");
+    const body = (await refused.json()) as any;
+    assert.equal(refused.status, 502, JSON.stringify(body));
+    assert.match(body.error.message, /sent nothing for/);
+    assert.equal(body.error.details.why, "down");
+    assert.ok(Date.now() - started < 8_000);
+    // Thinks longer than that, and still answers.
+    reply = async (res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders();
+      await pause(2_500);
+      res.end(sse(text("Here")) + sse(done()) + sse("[DONE]"));
+    };
+    assert.match(await (await ask(token, "ollama/m")).text(), /Here/);
   });
 });
 

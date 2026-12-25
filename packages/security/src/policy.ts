@@ -31,25 +31,38 @@ const NETWORK_TOOLS = new Set(["web_fetch", "web_search"]);
 
 // Hardline: always denied, in every mode, even bypass (Doc 04 §6.1).
 const HARDLINE: Array<{ re: RegExp; reason: string }> = [
-  { re: /(^|[;&|]\s*)rm\s+-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)\s+\/(?:\s|$)/i, reason: "recursive delete of /" },
   { re: /(^|[;&|]\s*)mkfs(?:\.|\s)/i, reason: "filesystem format" },
-  { re: /dd\s+[^;&|]*of=\/dev\//i, reason: "raw device write" },
+  { re: /\bdd\s[^;&|]*of=\/dev\/(?!null\b|zero\b|stdout\b|stderr\b)/i, reason: "raw device write" },
   { re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, reason: "fork bomb" },
   { re: /(^|[;&|]\s*)(shutdown|reboot|halt)\b/i, reason: "host shutdown" },
   { re: /\bformat\s+[a-z]:/i, reason: "drive format" },
   { re: /\bdiskpart\b/i, reason: "disk partitioning" },
-  { re: /Remove-Item[^;|]*-(?:Recurse|Force)[^;|]*[a-z]:\\/i, reason: "recursive delete of a drive root" },
 ];
 
 /**
- * Files that decide what runs without asking: project settings, hooks and commands (.infaix) and git's own config and
- * hooks (.git). `~1` style segments are Windows short names, which can stand for either.
+ * Files that decide what runs without asking: project settings, hooks and commands (.infaix), git's own config and
+ * hooks (.git), and the settings of other agents, which InfaixCode can start. `~1` style segments are Windows short names, which can stand for either.
  */
 export function isProtectedPath(file: string): boolean {
-  return file.split(/[\\/]/).some((part) => /^\.(infaix|git)$/i.test(part.replace(/[. ]+$/, "").split(":")[0]) || /~\d/.test(part));
+  return file.split(/[\\/]/).some((part) => /^(\.(infaix|git|claude|codex|opencode|cursor|gemini|mcp\.json|npmrc|husky|githooks)|opencode\.jsonc?)$/i.test(part.replace(/[. ]+$/, "").split(":")[0]) || /~\d/.test(part));
+}
+
+/** Whether a command deletes a whole disk or home folder. Words, not one pattern: quotes, "sudo" and "then" change nothing about it. */
+function deletesEverything(command: string): boolean {
+  const parts = command.replace(/["'`(){}]/g, " ").split(/[;&|\r\n]+|\s(?:-c|-Command|\/c|\/k)\s/i);
+  return parts.some((part) => {
+    const words = part.trim().split(/\s+/);
+    while (words.length > 1 && /^(sudo|doas|xargs|exec|then|do|else|time|nohup|command|env|if|\w+=\S*)$/i.test(words[0])) words.shift();
+    const [first, ...rest] = words;
+    const name = first.toLowerCase().replace(/^.*[\\/]/, "").replace(/\.exe$/, "");
+    const root = (word: string) => /^(\/+\*?|~[\\/]?\*?|\$HOME\/?\*?|\$env:USERPROFILE\\?\*?|%USERPROFILE%\\?\*?|[a-z]:[\\/]*(\*(\.\*)?)?)$/i.test(word);
+    const deep = name === "rm" || name === "remove-item" || name === "ri" ? rest.some((word) => /^-(-recursive|r|rec\w*|[a-z]*r[a-z]*)$/i.test(word) && !/^-force$/i.test(word)) : /^(rd|rmdir|del|erase)$/.test(name) && rest.some((word) => /^\/s/i.test(word));
+    return deep && rest.some(root);
+  });
 }
 
 export function isHardlineCommand(command: string): string | undefined {
+  if (deletesEverything(command)) return "recursive delete of a whole disk or home folder";
   for (const rule of HARDLINE) {
     if (rule.re.test(command)) return rule.reason;
   }
