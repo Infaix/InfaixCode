@@ -52,7 +52,7 @@ export interface ToolContext {
   /** Called once per file before a tool mutates it (checkpoints, HF-05). */
   beforeMutation?: (absPath: string) => void | Promise<void>;
   /** PreToolUse hooks (HF-07): may block or rewrite arguments; never grant permission. */
-  preToolUse?: (call: ToolCallRequest) => Promise<ToolHookOutcome>;
+  preToolUse?: (call: ToolCallRequest, alsoNamed?: string[]) => Promise<ToolHookOutcome>;
   /** PostToolUse hooks (HF-07): may add context for the model. */
   postToolUse?: (call: ToolCallRequest, result: ToolResult) => Promise<ToolHookOutcome>;
   /** Extra tools supplied by the host process (task, web_search with a backend). */

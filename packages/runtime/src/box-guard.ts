@@ -1,18 +1,16 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { findProgram } from "#platform";
+import { DECIDING_DIRS, DECIDING_FILES, findProgram, isAlive } from "#platform";
 
 // A command in the box may write to the project, and some files there decide what runs outside the box: InfaixCode's own
 // settings, those of other agents, Git's hooks and Git's settings. What such a command changes in them is undone.
 const MOST_FILES = 2_000;
 const MOST_BYTES = 4_000_000;
+const MOST_REPOS = 100;
 /** Large or harmless parts of a .git folder. */
 const GIT_DATA = new Set(["objects", "refs", "logs", "lfs", "annex", "rr-cache"]);
 const GIT_STATE = /^(HEAD|ORIG_HEAD|FETCH_HEAD|MERGE_HEAD|MERGE_MSG|MERGE_MODE|AUTO_MERGE|CHERRY_PICK_HEAD|REVERT_HEAD|REBASE_HEAD|COMMIT_EDITMSG|SQUASH_MSG|TAG_EDITMSG|BISECT_.*|index(\..*)?|packed-refs|shallow|description|gc\.log|gc\.pid|.*\.lock)$/;
-/** Settings of other agents and tools in a project: they can allow commands or start programs. */
-const AGENT_FILES = [".cargo/config.toml", ".cargo/config", "rust-toolchain", "rust-toolchain.toml", ".npmrc", ".yarnrc.yml", ".vscode/tasks.json", ".vscode/settings.json", ".mcp.json", "opencode.json", "opencode.jsonc", ".claude/settings.json", ".claude/settings.local.json", ".codex/config.toml", ".cursor/mcp.json", ".cursor/cli.json", ".gemini/settings.json"];
-const DIRS = [".infaix", ".claude/hooks", ".opencode", ".husky", ".githooks"];
 
 /** Git's settings that only describe the repository. Any other new line could start a program. */
 const PLAIN_SETTINGS: Record<string, RegExp> = {
@@ -44,6 +42,8 @@ function* filesIn(dir: string, inGit = false): Generator<string> {
   for (const entry of entries) {
     const file = path.join(dir, entry.name);
     if (entry.isDirectory()) {
+      // Whole copies of the project, which other agents keep there.
+      if (path.basename(dir) === ".claude" && entry.name === "worktrees") continue;
       if (!inGit || !GIT_DATA.has(entry.name)) yield* filesIn(file, inGit);
       // Git's examples never run.
     } else if (!entry.name.endsWith(".sample") && (!inGit || !GIT_STATE.test(entry.name))) yield file;
@@ -68,7 +68,7 @@ const inside = (root: string, file: string) => {
 };
 
 /** Repositories inside this one that Git also asks when it looks at the project: the pointer to each and its real folder. */
-function innerRepos(root: string): Array<{ pointer: string; dir?: string }> {
+function innerRepos(root: string, seen = new Set<string>()): Array<{ pointer: string; dir?: string }> {
   // By its full address: Windows would first take a "git.exe" that lies in the project.
   const git = findProgram("git");
   if (!git || inside(root, git) || !fs.existsSync(path.join(root, ".git"))) return [];
@@ -78,11 +78,16 @@ function innerRepos(root: string): Array<{ pointer: string; dir?: string }> {
   } catch {
     // no Git here, or no repository
   }
-  return list.split("\0").filter((row) => row.startsWith("160000 ")).map((row) => {
-    const pointer = path.join(root, row.slice(row.indexOf("\t") + 1), ".git");
-    if (fs.lstatSync(pointer, { throwIfNoEntry: false })?.isDirectory()) return { pointer, dir: pointer };
+  return list.split("\0").filter((row) => row.startsWith("160000 ")).flatMap((row) => {
+    const home = path.join(root, row.slice(row.indexOf("\t") + 1));
+    const pointer = path.join(home, ".git");
+    if (seen.has(pointer)) return [];
+    if (seen.add(pointer).size > MOST_REPOS) throw new Error("too many repositories in this project to watch over");
+    // Those have repositories inside as well.
+    const deeper = fs.lstatSync(pointer, { throwIfNoEntry: false }) ? innerRepos(home, seen) : [];
+    if (fs.lstatSync(pointer, { throwIfNoEntry: false })?.isDirectory()) return [{ pointer, dir: pointer }, ...deeper];
     const said = /^gitdir: (.+)$/m.exec(read(pointer)?.toString("utf8") ?? "")?.[1]?.trim();
-    return { pointer, dir: said && path.resolve(path.dirname(pointer), said) };
+    return [{ pointer, dir: said && path.resolve(path.dirname(pointer), said) }, ...deeper];
   });
 }
 
@@ -92,7 +97,7 @@ function hooksPath(root: string): string | undefined {
   const dir = said && path.resolve(root, said);
   const way = dir && path.relative(root, dir);
   // The project itself as hook folder would mean guarding every file.
-  return dir && way && inside(root, dir) && way.split(path.sep)[0] !== ".git" && !DIRS.includes(way.replaceAll("\\", "/")) ? dir : undefined;
+  return dir && way && inside(root, dir) && way.split(path.sep)[0] !== ".git" && !DECIDING_DIRS.includes(way.replaceAll("\\", "/")) ? dir : undefined;
 }
 
 /** `trusted`: Git's settings are the ones from before, so what they name counts and Git may be asked. */
@@ -101,8 +106,8 @@ function* guardedFiles(root: string, trusted = true): Generator<string> {
 }
 
 function* everyGuarded(root: string, trusted: boolean): Generator<string> {
-  for (const name of AGENT_FILES) if (fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })) yield path.join(root, name);
-  for (const name of DIRS) yield* filesIn(path.join(root, name));
+  for (const name of DECIDING_FILES) if (fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })) yield path.join(root, name);
+  for (const name of DECIDING_DIRS) yield* filesIn(path.join(root, name));
   const git = path.join(root, ".git");
   const hooks = trusted ? hooksPath(root) : undefined;
   if (hooks) yield* filesIn(hooks);
@@ -114,7 +119,7 @@ function* everyGuarded(root: string, trusted: boolean): Generator<string> {
   for (const { pointer, dir } of innerRepos(root)) {
     if (fs.lstatSync(pointer, { throwIfNoEntry: false })?.isFile()) yield pointer;
     // By its own address, whatever the folder is called.
-    if (dir && inside(root, dir)) yield* [path.join(dir, "config"), path.join(dir, "config.worktree"), ...filesIn(path.join(dir, "hooks"))].filter((file) => fs.existsSync(file));
+    if (dir && inside(root, dir)) yield* filesIn(dir, true);
   }
 }
 
@@ -130,7 +135,13 @@ const read = (file: string) => {
 export function remember(root: string): Guarded | undefined {
   const files = new Map<string, Buffer>();
   let bytes = 0;
-  for (const file of guardedFiles(root)) {
+  let found: string[];
+  try {
+    found = [...guardedFiles(root)];
+  } catch {
+    return undefined;
+  }
+  for (const file of found) {
     const text = read(file);
     // In use right now: not knowing what was in it, we could not put it back.
     if (!text && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return undefined;
@@ -138,9 +149,19 @@ export function remember(root: string): Guarded | undefined {
     files.set(file, text);
     if (files.size > MOST_FILES || (bytes += text.length) > MOST_BYTES) return undefined;
   }
-  const links = new Set([...AGENT_FILES, ...DIRS.map((dir) => `${dir}/x`), ".git/hooks/x"].flatMap((name) => linksOnTheWay(root, path.join(root, name))));
+  const links = new Set([...DECIDING_FILES, ...DECIDING_DIRS.map((dir) => `${dir}/x`), ".git/hooks/x"].flatMap((name) => linksOnTheWay(root, path.join(root, name))));
   return { root, files, links };
 }
+
+/** A worktree says where the rest of its repository is. Any other place would bring other settings with it. */
+const usualPlace = (file: string) => path.basename(file) !== "commondir" || (/[\\/]worktrees[\\/][^\\/]+[\\/]commondir$/.test(file) && read(file)?.toString("utf8").trim() === "../..");
+
+/** Removing a worktree deletes the folder it names. The box can only make one inside the project, so another place is made up. */
+const leadsOut = (root: string, file: string) => {
+  if (path.basename(file) !== "gitdir") return false;
+  const target = path.resolve(path.dirname(file), read(file)?.toString("utf8").trim() ?? "");
+  return !inside(root, target) && !inside(fs.realpathSync(root), target);
+};
 
 /** Whether what is new in a Git settings file only describes the repository. */
 export function harmlessConfig(before: string, after: string, module = false): boolean {
@@ -165,6 +186,52 @@ export function harmlessConfig(before: string, after: string, module = false): b
   });
 }
 
+/**
+ * Written down before the command runs. When it is still there and nobody works on it, a crash or a power cut came in
+ * between. Nobody can tell then what the command changed and what you did since, so nothing is put back by itself: the
+ * project is not trusted, and you are told which files to look at.
+ */
+export function writeJournal(temp: string, { root, files, links }: Guarded): void {
+  fs.mkdirSync(path.dirname(temp), { recursive: true });
+  // Flag "x": one that is there belongs to an earlier command and must not get lost.
+  fs.writeFileSync(`${temp}.journal`, JSON.stringify({ root, born: fs.statSync(root).birthtimeMs, files: [...files].map(([file, text]) => [file, text.toString("base64")]), links: [...links] }), { mode: 0o600, flag: "wx" });
+}
+export const endJournal = (temp: string) => fs.rmSync(`${temp}.journal`, { force: true });
+
+/** Whether the lock is that of a command still going on. Its owner touches it every five seconds. */
+export function lockHeld(lock: string): boolean {
+  try {
+    return isAlive(Number(fs.readFileSync(lock, "utf8").split(" ")[0])) && Date.now() - fs.statSync(lock).mtimeMs <= 60_000;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a command is working in the box of a project now, or one was cut off. Cheap: asked for every message. */
+export function boxState(temp: string): "quiet" | "working" | "cut off" {
+  const about = fs.lstatSync(`${temp}.journal`, { throwIfNoEntry: false });
+  if (!about?.isFile() || (process.getuid && about.uid !== process.getuid())) return "quiet";
+  return lockHeld(`${temp}.lock`) ? "working" : "cut off";
+}
+
+/** What is different since a command that was cut off began. Empty when there is nothing to look at. Changes no file. */
+export function changedSince(temp: string): string[] {
+  let said: { root: string; born: number; files: Array<[string, string]>; links: string[] };
+  try {
+    said = JSON.parse(fs.readFileSync(`${temp}.journal`, "utf8"));
+  } catch {
+    return []; // cut off while it was written, so the command had not begun
+  }
+  const now = fs.statSync(said.root, { throwIfNoEntry: false });
+  if (!now) return []; // deleted or moved
+  const changed = undo({ root: said.root, files: new Map(said.files.map(([file, text]) => [file, Buffer.from(text, "base64")])), links: new Set(said.links) }, undefined, true);
+  // Another project in the same place, or the command set the date of the folder. Nobody can tell, so it counts as a change.
+  return now.birthtimeMs === said.born ? changed : ["the project folder itself", ...changed];
+}
+
+/** The plan of a rebase or cherry-pick can hold commands, which run when you continue it. */
+const plansCommands = (file: string) => /(^|[\\/])(rebase-merge|rebase-apply|sequencer)[\\/]/.test(file) && (/(^|[\\/])(strategy|strategy_opts|gpg_sign_opt)$/.test(file) || /^\s*(x|exec)\s/im.test(read(file)?.toString("utf8") ?? ""));
+
 /** Windows and virus scanners hold a file for a moment now and then. */
 function patiently(work: () => void): void {
   for (let left = 8; ; left -= 1) {
@@ -179,9 +246,10 @@ function patiently(work: () => void): void {
 
 /**
  * Puts back what the command changed. Returns the files, for the agent and the user to read about. You may have edited
- * one of them meanwhile, and nobody can tell who wrote it, so what is taken away is kept in `keepIn`.
+ * one of them meanwhile, and nobody can tell who wrote it, so what is taken away is kept in `keepIn`. With `onlyLook`
+ * nothing is changed, and Git is not asked.
  */
-export function undo({ root, files, links }: Guarded, keepIn?: string): string[] {
+export function undo({ root, files, links }: Guarded, keepIn?: string, onlyLook = false): string[] {
   const changed: string[] = [];
   const failed: string[] = [];
   const keep = (file: string) => {
@@ -194,7 +262,7 @@ export function undo({ root, files, links }: Guarded, keepIn?: string): string[]
   /** One file that cannot be put back must not keep the others from it. */
   const change = (file: string, work: () => void) => {
     try {
-      patiently(work);
+      if (!onlyLook) patiently(work);
       changed.push(name(file));
     } catch {
       failed.push(name(file));
@@ -204,7 +272,7 @@ export function undo({ root, files, links }: Guarded, keepIn?: string): string[]
   const isConfig = (file: string) => path.basename(file) === "config" && name(file).includes("/") && !/^\.(husky|githooks|infaix|claude|opencode)\//.test(name(file));
   const isInner = (file: string) => name(file) !== ".git/config";
   // A whole folder may have been moved away or turned into a link.
-  const ways = [...AGENT_FILES.map((part) => path.join(root, part)), ...DIRS.map((part) => path.join(root, part, "x")), path.join(root, ".git", "hooks", "x"), ...files.keys()];
+  const ways = [...DECIDING_FILES.map((part) => path.join(root, part)), ...DECIDING_DIRS.map((part) => path.join(root, part, "x")), path.join(root, ".git", "hooks", "x"), ...files.keys()];
   for (const dir of new Set(ways.flatMap((file) => linksOnTheWay(root, file)))) {
     if (links.has(dir) || files.has(dir)) continue;
     change(dir, () => fs.rmSync(dir, { force: true }));
@@ -215,7 +283,7 @@ export function undo({ root, files, links }: Guarded, keepIn?: string): string[]
     const now = read(file);
     if (now?.equals(text)) continue;
     if (now && isConfig(file) && harmlessConfig(text.toString("utf8"), now.toString("utf8"), isInner(file))) continue;
-    if (/^\.git\/(info\/|sequencer\/|rebase-|worktrees\/)/.test(name(file)) && !/config|hooks/.test(name(file))) continue;
+    if (/^\.git\/(info\/|sequencer\/|rebase-|worktrees\/)/.test(name(file)) && !/config|hooks|\/(commondir|gitdir)$/.test(name(file)) && !plansCommands(file)) continue;
     change(file, () => {
       keep(file);
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -225,7 +293,7 @@ export function undo({ root, files, links }: Guarded, keepIn?: string): string[]
       fs.writeFileSync(file, text);
     });
   }
-  if (!failed.length) sweep(true);
+  if (!failed.length && !onlyLook) sweep(true);
   if (failed.length) throw new Error(`these files could not be put back: ${[...new Set(failed)].join(", ")}`);
   return [...new Set(changed)];
 
@@ -235,7 +303,7 @@ export function undo({ root, files, links }: Guarded, keepIn?: string): string[]
       // "git init" and new submodules bring these.
       if (files.has(file) || /(^|\/)info\/(exclude|sparse-checkout|refs)$/.test(name(file)) || (isConfig(file) && harmlessConfig("", read(file)?.toString("utf8") ?? "[x]\nx", isInner(file)))) continue;
       // Lists of a worktree or a commit under way.
-      if (/^\.git\/(worktrees\/[^/]+\/(gitdir|commondir)|modules\/.*\/description|sequencer\/.*|rebase-(merge|apply)\/.*)$/.test(name(file))) continue;
+      if (usualPlace(file) && !leadsOut(root, file) && !plansCommands(file) && /^\.git\/(worktrees\/[^/]+\/(gitdir|commondir)|modules\/.*\/description|sequencer\/.*|rebase-(merge|apply)\/.*)$/.test(name(file))) continue;
       // A new submodule points to its files below .git/modules.
       if (path.basename(file) === ".git" && name(file) !== ".git" && inside(path.join(root, ".git", "modules"), innerRepos(root).find((repo) => repo.pointer === file)?.dir ?? "")) continue;
       change(file, () => {

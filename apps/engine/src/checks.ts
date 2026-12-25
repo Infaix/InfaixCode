@@ -33,7 +33,7 @@ function ownTypescript(file: string): unknown {
 const KINDS: Record<string, ServerKind> = {
   // Without what runs code of the project (build scripts, macros, cargo check): an agent may have written that code, and
   // nobody was asked. So it finds fewer errors than a build, which the agent can run as a command.
-  rust: { programs: [["rust-analyzer"]], files: { ".rs": "rust" }, markers: ["Cargo.toml"], starts: [".cargo/config.toml", ".cargo/config", "rust-toolchain", "rust-toolchain.toml"], options: { cargo: { buildScripts: { enable: false } }, procMacro: { enable: false }, checkOnSave: false } },
+  rust: { programs: [["rust-analyzer"]], files: { ".rs": "rust" }, markers: ["Cargo.toml"], starts: [".cargo/config.toml", ".cargo/config", "rust-toolchain", "rust-toolchain.toml", "rust-analyzer.toml", ".rust-analyzer.toml"], options: { cargo: { buildScripts: { enable: false } }, procMacro: { enable: false }, checkOnSave: false } },
   typescript: { programs: [["typescript-language-server", "--stdio"]], files: { ".ts": "typescript", ".tsx": "typescriptreact", ".js": "javascript", ".jsx": "javascriptreact", ".mts": "typescript", ".cts": "typescript", ".mjs": "javascript", ".cjs": "javascript" }, markers: ["tsconfig.json", "jsconfig.json", "package.json"], optionsAt: ownTypescript },
   python: { programs: [["pyright-langserver", "--stdio"], ["basedpyright-langserver", "--stdio"]], files: { ".py": "python" }, markers: ["pyproject.toml", "setup.py", "pyrightconfig.json"] },
   go: { programs: [["gopls"]], files: { ".go": "go" }, markers: ["go.mod"] },

@@ -2,8 +2,7 @@
 // a list of problems. Nothing is compiled in here. Only commands from this list can start, and only in a trusted folder.
 import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
-import { isWindows } from "#platform";
+import { dataPath, isWindows } from "#platform";
 import { ApiError, ErrorCodes } from "#contracts";
 import { requireProjectDir } from "./files.ts";
 import { isTrusted } from "./harness.ts";
@@ -78,13 +77,13 @@ function kindOf(name: string): TaskKind {
   return /^(dev|start|serve|preview)(:|$)/.test(name) ? "run" : "other";
 }
 
-/** One file by itself: what runs or compiles it. Programs go to the temp folder, so the project stays clean. */
+/** One file by itself: what runs or compiles it. Programs go to our own folder, so the project stays clean and nobody else can put one there. */
 export function fileTasks(root: string, file: string): Task[] {
   const name = path.basename(file);
   const shown = file.replaceAll("\\", "/");
   if (!plainName(shown)) return [];
   const own = `"./${shown}"`;
-  const out = path.join(os.tmpdir(), "infaix-build", `${path.parse(name).name.replace(/[^\w-]/g, "_")}${isWindows() ? ".exe" : ""}`);
+  const out = path.join(dataPath("build"), `${path.parse(name).name.replace(/[^\w-]/g, "_")}${isWindows() ? ".exe" : ""}`);
   const run = (command: string, needs?: string) => [task("run", name, command, { name: `Run ${name}`, needs })];
   const compiled = (compile: string, needs: string): Task[] => {
     if (!plainName(out)) return [];

@@ -105,6 +105,8 @@ class Lines {
 interface Wish {
   tool: "bash" | "edit" | "read" | "web_fetch" | "other";
   name: string;
+  /** The name of our own tool that does this, when it is known. */
+  ours?: string;
   paths?: string[];
   command?: string;
   url?: string;
@@ -131,6 +133,8 @@ class Turn {
     this.options.emit(createEvent(type, payload, { sessionId: this.options.sessionId, agentId: this.options.agentId }));
   }
   session(id: string): void {
+    // It comes back as an argument of a program.
+    if (!/^[A-Za-z0-9][\w-]{0,99}$/.test(id)) return;
     this.emit("agent.session", { agent: this.agent.id, id });
   }
   delta(text: string): void {
@@ -198,12 +202,21 @@ class Turn {
     };
     if (this.options.signal.aborted) return no("stopped");
     // Your hook sees every file, not only the first.
+    // Rules go by the names our own tools have. One about "edit" or "read" means every tool of that kind, and an agent
+    // that only says "edit" may well write a whole file.
+    const names = wish.tool === "other" ? [wish.name] : [...new Set([wish.ours ?? wish.tool, wish.tool, ...(wish.tool === "edit" && !wish.ours ? ["write"] : [])])];
     for (const file of shown.length ? shown : [undefined]) {
-      const pre = await this.options.preToolUse?.({ id, name: wish.tool === "other" ? wish.name : wish.tool, arguments: { command: wish.command, path: file, url: wish.url } });
+      const input = { command: wish.command, path: file, url: wish.url, ...(wish.tool === "edit" ? { content: wish.change } : {}) };
+      const pre = await this.options.preToolUse?.({ id, name: names[0], arguments: input }, names.slice(1));
       if (pre?.blocked) return no(`hook: ${pre.reason ?? "blocked"}`);
+      // We cannot make another program do something else than it asked for. Most hooks give the same back, which is fine.
+      if (pre?.input && JSON.stringify(pre.input) !== JSON.stringify(input)) return no("hook: it changed this step, which is not possible for another agent");
     }
-    // Each file is judged, and the strictest answer counts.
-    const verdicts = (shown.length ? shown : [""]).map((file) => evaluateTool({ tool: wish.tool === "other" ? `${this.agent.id}:${wish.name}` : wish.tool, path: file, command: wish.command, url: wish.url }, { mode, policy }));
+    // Each file is judged, and the strictest answer counts. For one file a no to any of its names is a no, a yes to one is enough.
+    const verdicts = (shown.length ? shown : [""]).map((file) => {
+      const each = names.map((name) => evaluateTool({ tool: wish.tool === "other" ? `${this.agent.id}:${name}` : name, path: file, command: wish.command, url: wish.url }, { mode, policy }));
+      return each.find((one) => one.decision === "deny") ?? each.find((one) => one.decision === "allow") ?? each[0];
+    });
     const verdict = verdicts.find((one) => one.decision === "deny") ?? verdicts.find((one) => one.decision === "ask") ?? verdicts[0];
     if (verdict.decision === "deny") return no(verdict.reason);
     // Without a file we cannot tell what would change, so that is never waved through.
@@ -269,9 +282,9 @@ function claudeWish(name: string, input: Json): Wish {
   if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(name)) {
     const edits = Array.isArray(input.edits) ? input.edits : [input];
     const change = text(input.content) ?? text(input.new_source) ?? edits.map((edit: Json) => `- ${String(edit.old_string ?? "").replaceAll("\n", "\n- ")}\n+ ${String(edit.new_string ?? "").replaceAll("\n", "\n+ ")}`).join("\n\n");
-    return { tool: "edit", name, paths: file ? [file] : [], change };
+    return { tool: "edit", name, ours: CLAUDE_NAMES[name], paths: file ? [file] : [], change };
   }
-  if (/^(Read|Glob|Grep|LS)$/.test(name)) return { tool: "read", name, paths: file ? [file] : [], harmless: name !== "Read" };
+  if (/^(Read|Glob|Grep|LS)$/.test(name)) return { tool: "read", name, ours: CLAUDE_NAMES[name], paths: file ? [file] : [], harmless: name !== "Read" };
   if (name === "WebFetch") return { tool: "web_fetch", name, url: text(input.url) };
   return { tool: "other", name, change: JSON.stringify(input, null, 2) };
 }
@@ -280,7 +293,7 @@ async function claude(turn: Turn, prompt: string): Promise<void> {
   const { agent, options } = turn;
   const args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", options.mode === "plan" ? "plan" : "default"];
   if (agent.model) args.push("--model", agent.model);
-  if (agent.resume) args.push("--resume", agent.resume);
+  if (agent.resume) args.push(`--resume=${agent.resume}`);
   args.push(...agent.args);
   const lines = new Lines(agent, args, options.projectRoot);
   let known = false;

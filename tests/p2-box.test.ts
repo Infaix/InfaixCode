@@ -5,8 +5,9 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { boxFor, linuxArgs, macProfile } from "../packages/platform/src/index.ts";
-import { harmlessConfig, remember, undo } from "../packages/runtime/src/box-guard.ts";
+import { boxFor, boxTemp, linuxArgs, macProfile } from "../packages/platform/src/index.ts";
+import { boxState, changedSince, endJournal, harmlessConfig, remember, undo, writeJournal } from "../packages/runtime/src/box-guard.ts";
+import { cutOffNotice, isTrusted, setTrusted } from "../apps/engine/src/harness.ts";
 import { isHardlineCommand } from "../packages/security/src/index.ts";
 import { createToolHost } from "../packages/runtime/src/tools.ts";
 
@@ -93,6 +94,107 @@ describe("a hook folder that a command names", () => {
     const again = remember(root)!;
     fs.writeFileSync(path.join(root, ".githook/pre-commit"), "x");
     assert.deepEqual(undo(again), [".githook/pre-commit"], "a name that only begins like .git is guarded as well");
+  });
+});
+
+describe("other ways to bring in settings", () => {
+  it("are closed: a worktree that points elsewhere, any file of another agent, repositories in repositories", { timeout: 60_000 }, () => {
+    const root = folder("guard10");
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    git(root, "init", "-q");
+    git(root, "commit", "-q", "--allow-empty", "-m", "x");
+    git(root, "worktree", "add", "-q", "one");
+    const before = remember(root)!;
+    git(root, "worktree", "add", "-q", "two");
+    fs.writeFileSync(path.join(root, ".git/worktrees/one/commondir"), "../../../evil\n");
+    fs.mkdirSync(path.join(root, ".claude/agents"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".claude/agents/x.md"), "x");
+    fs.writeFileSync(path.join(root, ".rust-analyzer.toml"), "x");
+    fs.writeFileSync(path.join(root, ".lefthook-local.json"), "x");
+    assert.deepEqual(undo(before).sort(), [".claude/agents/x.md", ".git/worktrees/one/commondir", ".lefthook-local.json", ".rust-analyzer.toml"]);
+    assert.ok(fs.existsSync(path.join(root, ".git/worktrees/two/commondir")), "a normal new worktree stays");
+    assert.match(git(path.join(root, "two"), "status", "--short", "--branch"), /two/);
+
+    fs.mkdirSync(path.join(root, ".git/worktrees/evil"));
+    fs.writeFileSync(path.join(root, ".git/worktrees/evil/gitdir"), `${path.join(home, "yours", ".git")}\n`);
+    assert.deepEqual(undo(before), [".git/worktrees/evil/gitdir"], "removing it would delete a folder of yours");
+
+    const again = remember(root)!;
+    const [a, b] = [path.join(root, "a"), path.join(root, "a/b")];
+    for (const dir of [a, b]) {
+      fs.mkdirSync(dir);
+      git(dir, "init", "-q");
+      git(dir, "commit", "-q", "--allow-empty", "-m", "x");
+    }
+    git(a, "add", "b");
+    git(root, "add", "a");
+    fs.writeFileSync(path.join(b, ".git/commondir"), "../../evil\n");
+    fs.appendFileSync(path.join(b, ".git/config"), "[core]\n\tfsmonitor = x\n");
+    const undone = undo(again);
+    assert.ok(undone.includes("a/b/.git/commondir") && undone.includes("a/b/.git/config"), undone.join());
+  });
+});
+
+describe("a command that was cut off by a crash", () => {
+  it("is reported, and none of your files is touched", () => {
+    const root = folder("guard11");
+    const temp = path.join(home, "temp11");
+    fs.mkdirSync(path.join(root, ".infaix"));
+    fs.writeFileSync(path.join(root, ".npmrc"), "old");
+    writeJournal(temp, remember(root)!);
+    assert.throws(() => writeJournal(temp, remember(root)!), /EEXIST/, "the first one is not lost");
+    fs.writeFileSync(`${temp}.lock`, `${process.pid} x`);
+    assert.equal(boxState(temp), "working");
+    fs.rmSync(`${temp}.lock`);
+    assert.equal(boxState(temp), "cut off");
+    assert.deepEqual(changedSince(temp), []);
+    fs.writeFileSync(path.join(root, ".npmrc"), "yours, hours later");
+    fs.writeFileSync(path.join(root, ".infaix/settings.json"), "{}");
+    assert.deepEqual(changedSince(temp).sort(), [".infaix/settings.json", ".npmrc"]);
+    assert.equal(fs.readFileSync(path.join(root, ".npmrc"), "utf8"), "yours, hours later");
+    assert.ok(fs.existsSync(path.join(root, ".infaix/settings.json")));
+    const said = JSON.parse(fs.readFileSync(`${temp}.journal`, "utf8"));
+    fs.writeFileSync(`${temp}.journal`, JSON.stringify({ ...said, born: 1 }));
+    assert.deepEqual(changedSince(temp).sort(), [".infaix/settings.json", ".npmrc", "the project folder itself"], "another date hides nothing");
+    fs.rmSync(root, { recursive: true });
+    assert.deepEqual(changedSince(temp), [], "the project is gone");
+    assert.ok(!fs.existsSync(root), "and does not come back");
+    fs.writeFileSync(`${temp}.journal`, "{half");
+    assert.deepEqual(changedSince(temp), []);
+    endJournal(temp);
+    assert.equal(boxState(temp), "quiet");
+  });
+  it("takes the trust of the folder away, and says so once", () => {
+    const old = process.env.INFAIX_HOME;
+    process.env.INFAIX_HOME = folder("ix-home");
+    const root = folder("guard13");
+    const temp = boxTemp(root);
+    try {
+      setTrusted(root, true);
+      writeJournal(temp, remember(root)!);
+      assert.equal(isTrusted(root), false, "not while it is open");
+      assert.equal(cutOffNotice(root), undefined, "nothing changed, nothing to say");
+      assert.equal(isTrusted(root), true);
+      writeJournal(temp, remember(root)!);
+      fs.writeFileSync(path.join(root, ".mcp.json"), "{}");
+      assert.match(cutOffNotice(root)!, /\.mcp\.json.*no longer trusted/);
+      assert.equal(cutOffNotice(root), undefined);
+      assert.equal(isTrusted(root), false);
+    } finally {
+      endJournal(temp);
+      if (old === undefined) delete process.env.INFAIX_HOME;
+      else process.env.INFAIX_HOME = old;
+    }
+  });
+  it("cannot leave commands in the plan of a rebase", () => {
+    const root = folder("guard12");
+    fs.mkdirSync(path.join(root, ".git/rebase-merge"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".git/rebase-merge/git-rebase-todo"), "pick 1 a\n");
+    const before = remember(root)!;
+    fs.writeFileSync(path.join(root, ".git/rebase-merge/git-rebase-todo"), "pick 2 b\n");
+    assert.deepEqual(undo(before), [], "a rebase goes on as usual");
+    fs.writeFileSync(path.join(root, ".git/rebase-merge/git-rebase-todo"), "pick 1 a\nexec evil\n");
+    assert.deepEqual(undo(before), [".git/rebase-merge/git-rebase-todo"]);
   });
 });
 
@@ -183,9 +285,9 @@ describe("commands that delete everything", () => {
 describe("the plans for macOS and Linux", () => {
   it("open only the project and the temp folder", () => {
     const mac = macProfile('/p/a"b', "/t", ["/home/.ssh"]);
-    assert.match(mac, /\(deny network\*\)\n\(deny file-write\*\)\n\(deny file-read\* \(subpath "\/home\/\.ssh"\)\)/);
+    assert.match(mac, /\(deny network\*\)\n\(deny file-write\*\)\n[^]*\(deny job-creation\)\n[^]*\n\(deny file-read\* \(subpath "\/home\/\.ssh"\)\)/);
     assert.ok(mac.includes('(subpath "/p/a\\"b")'));
-    assert.match(mac.split("\n").at(-1)!, /^\(deny file-write\* .*\.infaix/);
+    assert.match(mac.split("\n").at(-1)!, /^\(deny file-write\* .*\.infaix.*rust-toolchain.*\.git\/worktrees/);
     const linux = linuxArgs("/p", "/t", ["/home/.ssh"]).join(" ");
     assert.match(linux, /^--ro-bind \/ \/ .*--unshare-net.*--tmpfs \/home\/\.ssh --bind \/t \/t --bind \/p \/p/);
   });
@@ -256,6 +358,13 @@ describe("a command in the box", { skip: found.box ? false : found.missing }, ()
     const order: string[] = [];
     await Promise.all([run(`node -e "setTimeout(()=>{},900)"`).then(() => order.push("slow")), new Promise((resolve) => setTimeout(resolve, 200)).then(() => run("echo hi")).then((said) => (assert.ok(said.ok, said.output), order.push("quick")))]);
     assert.deepEqual(order, ["slow", "quick"]);
+  });
+
+  it("does not stay closed when a command cannot start", { timeout: 30_000 }, async () => {
+    const odd = await run("echo a\0b");
+    assert.ok(!odd.ok);
+    assert.ok(!fs.existsSync(`${found.box!.temp}.journal`) && !fs.existsSync(`${found.box!.temp}.lock`), odd.output);
+    assert.ok((await run("echo hi")).ok);
   });
 
   it("takes over from a chat that was ended, and lets nobody wait for ever", { timeout: 30_000 }, async () => {

@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { defaultSettings } from "../packages/contracts/src/index.ts";
 import type { OutsideAgent } from "../packages/contracts/src/index.ts";
-import { conversationText, runOutsideAgent } from "../packages/runtime/src/index.ts";
+import { conversationText, runHooks, runOutsideAgent } from "../packages/runtime/src/index.ts";
 import { agentFor, agentList, agentModels } from "../apps/engine/src/agents.ts";
 
 const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ix agents-")));
@@ -31,7 +31,7 @@ async function on(m) {
   if (m.type === "control_response") return answers.get(m.response.request_id)(m.response.response);
   if (m.type === "control_request" && m.request.subtype === "interrupt") return send({ type: "result", subtype: "error_during_execution", is_error: true, result: "interrupted" });
   if (m.type !== "user") return;
-  if (process.argv.includes("gone")) { send({ type: "result", is_error: true, errors: ["No conversation found with session ID: gone"] }); return; }
+  if (process.argv.includes("--resume=gone")) { send({ type: "result", is_error: true, errors: ["No conversation found with session ID: gone"] }); return; }
   const words = m.message.content[0].text;
   send({ type: "system", subtype: "init", session_id: "11-22" });
   if (words.includes("HANG")) return;
@@ -89,7 +89,7 @@ for (const [name, body] of Object.entries(BODIES)) {
 }
 
 let count = 0;
-async function run(protocol: "claude" | "codex" | "acp", given: { agent?: Partial<OutsideAgent>; text?: string; yes?: boolean; mode?: string; stopAfter?: number; slowYes?: number; blockFile?: string; policy?: object } = {}) {
+async function run(protocol: "claude" | "codex" | "acp", given: { agent?: Partial<OutsideAgent>; text?: string; yes?: boolean; mode?: string; stopAfter?: number; slowYes?: number; blockFile?: string; hook?: any; policy?: object } = {}) {
   const root = path.join(home, `p${count++}`);
   fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, "a.txt"), "old");
@@ -107,7 +107,7 @@ async function run(protocol: "claude" | "codex" | "acp", given: { agent?: Partia
       if (given.slowYes) await new Promise((resolve) => setTimeout(resolve, given.slowYes));
       return given.yes ?? true;
     },
-    preToolUse: async (call) => ({ blocked: given.blockFile !== undefined && call.arguments.path === given.blockFile }),
+    preToolUse: given.hook ?? (async (call: any) => ({ blocked: given.blockFile !== undefined && call.arguments.path === given.blockFile })),
     beforeMutation: (file) => void kept.push(`${path.basename(file)}:${fs.existsSync(file) ? fs.readFileSync(file, "utf8") : ""}`),
   });
   const result = await work.catch((err: Error) => ({ text: "", aborted: false, error: err.message }));
@@ -153,11 +153,43 @@ describe("Claude Code in a chat", () => {
   });
 });
 
+describe("a real hook that lets everything through", () => {
+  it("does not stop another agent, and runs once for a step", { timeout: 40_000 }, async () => {
+    const calls: string[] = [];
+    const hooks = { PreToolUse: [{ matcher: "write", command: "exit 0" }, { matcher: "bash", command: "exit 0" }] };
+    const real = async (call: any, alsoNamed?: string[]) => {
+      const result = await runHooks("PreToolUse", { toolName: call.name, alsoNamed, input: call.arguments }, hooks, { cwd: home, trusted: true });
+      calls.push(`${call.name} ${result.ran.length}`);
+      return { blocked: result.blocked, input: result.input as Record<string, unknown> };
+    };
+    const { root, asked } = await run("codex", { hook: real });
+    assert.deepEqual([calls, asked.length], [["edit 1"], 1], "a hook about writing sees an edit too");
+    calls.length = 0;
+    const claude = await run("claude", { hook: real });
+    assert.equal(fs.readFileSync(path.join(claude.root, "a.txt"), "utf8"), "new");
+    assert.deepEqual(calls, ["edit 0", "bash 1"]);
+    const rewrites = await run("claude", { hook: async (call: any) => ({ input: { ...call.arguments, command: "other" } }) });
+    assert.equal(fs.readFileSync(path.join(rewrites.root, "a.txt"), "utf8"), "old");
+    assert.ok(root);
+  });
+});
+
 describe("your hook", () => {
   it("sees every file of a change", { timeout: 30_000 }, async () => {
     const { result, asked, root } = await run("codex", { agent: { env: { SECOND: "1" } }, blockFile: "secret.txt" });
     assert.deepEqual([result.error, asked.length], [undefined, 0]);
     assert.ok(fs.existsSync(root));
+  });
+});
+
+describe("a rule about writing", () => {
+  it("counts for agents that only say they edit", { timeout: 30_000 }, async () => {
+    const denied = await run("codex", { mode: "accept-edits", policy: { deny: ["write"] } });
+    assert.deepEqual([denied.asked.length, denied.of("tool.denied").length, denied.of("tool.finished")[0].ok], [0, 1, false]);
+    const allowed = await run("codex", { policy: { allow: ["edit"] } });
+    assert.deepEqual([allowed.asked.length, allowed.of("tool.finished")[0].ok], [0, true], "a yes to editing is enough");
+    const claude = await run("claude", { policy: { deny: ["edit", "bash"] } });
+    assert.equal(claude.of("tool.denied").length, 2);
   });
 });
 

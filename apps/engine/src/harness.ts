@@ -22,9 +22,9 @@ import {
   rewind,
 } from "#store";
 import type { Db } from "#store";
-import { dataPath, infaixHome, killTree, readJson, shellCommand, writeJson } from "#platform";
+import { boxTemp, dataPath, infaixHome, killTree, readJson, shellCommand, writeJson } from "#platform";
 import { evaluateTool } from "#security";
-import { runHooks } from "#runtime";
+import { boxState, changedSince, endJournal, runHooks } from "#runtime";
 import type { HookConfig, HookEvent } from "#runtime";
 import { loadInstructionSet } from "./instructions.ts";
 import { loadSettings } from "./settings.ts";
@@ -52,7 +52,8 @@ function trustFile(): string {
 }
 
 export function isTrusted(rootPath: string): boolean {
-  return (readJson<string[]>(trustFile()) ?? []).includes(rootPath);
+  // Not while it is open what a command that was cut off has left there.
+  return (readJson<string[]>(trustFile()) ?? []).includes(rootPath) && boxState(boxTemp(rootPath)) !== "cut off";
 }
 
 export function setTrusted(rootPath: string, trusted: boolean): void {
@@ -291,7 +292,41 @@ export interface PreparedRun {
   trusted: boolean;
 }
 
+/** The last settings of each project that no sandboxed command could have touched. */
+const believed = new Map<string, PreparedRun>();
+
 export function prepareRun(projectRoot: string, dbSettings: Settings, cli?: InfaixSettings): PreparedRun {
+  const prepared = readProject(projectRoot, dbSettings, cli);
+  // All that the result depends on besides the files.
+  const key = JSON.stringify([projectRoot, prepared.trusted, dbSettings.ecc, dbSettings.instructions, cli]);
+  // Asked after reading: a command that began before could have written what was just read, hooks included.
+  if (prepared.trusted && boxState(boxTemp(projectRoot)) === "working") {
+    const before = believed.get(key) ?? [...believed].reverse().find(([known]) => known.startsWith(JSON.stringify([projectRoot, true]).slice(0, -1)))?.[1];
+    if (!before) throw new ApiError(ErrorCodes.CONFLICT, "A command is running in this project's sandbox. Try again when it has finished", 409);
+    return before;
+  }
+  if (believed.size > 200) believed.clear();
+  believed.delete(key);
+  believed.set(key, prepared);
+  return prepared;
+}
+
+/**
+ * After a crash in the middle of a sandboxed command: what to tell the user, once. The project loses its trust, so
+ * nothing in it runs by itself until they have looked. No file is changed.
+ */
+export function cutOffNotice(projectRoot: string): string | undefined {
+  const temp = boxTemp(projectRoot);
+  if (boxState(temp) !== "cut off") return undefined;
+  const changed = changedSince(temp);
+  if (changed.length) setTrusted(projectRoot, false);
+  endJournal(temp);
+  if (!changed.length) return undefined;
+  const more = changed.length > 8 ? ` and ${changed.length - 8} more` : "";
+  return `A command in the sandbox was cut off, and these files are different since it began: ${changed.slice(0, 8).join(", ")}${more}. They can make programs start, and it may have been you or the command. Nothing was changed back, but this folder is no longer trusted. Look at them, trust the folder again in Settings, and send your message once more.`;
+}
+
+function readProject(projectRoot: string, dbSettings: Settings, cli?: InfaixSettings): PreparedRun {
   const trusted = isTrusted(projectRoot);
   const userConfigDir = infaixHome();
   const { settings, policy } = loadSettings({ userConfigDir, repoRoot: projectRoot, cli, repoTrusted: trusted });

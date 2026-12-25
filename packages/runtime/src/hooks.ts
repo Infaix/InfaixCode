@@ -258,7 +258,9 @@ export async function runHooks(
   for (const spec of hooks) {
     // Skip if matcher doesn't match (only applies to PreToolUse/PostToolUse)
     if (event === "PreToolUse" || event === "PostToolUse") {
-      if (!matchesPattern(spec.matcher, payload.toolName as string)) {
+      // A step of another agent can go by more than one name. The hook still runs once.
+      const names = [payload.toolName, ...(Array.isArray(payload.alsoNamed) ? payload.alsoNamed : [])];
+      if (!names.some((name) => matchesPattern(spec.matcher, name as string | undefined))) {
         continue;
       }
     }

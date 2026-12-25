@@ -69,12 +69,18 @@ export function openDisks(): string[] {
   });
 }
 
+/** The temp folder of a project's box. Beside it lie its lock and its journal, where the box cannot write. */
+export function boxTemp(root: string): string {
+  const name = createHash("sha256").update(path.resolve(root)).digest("hex").slice(0, 16);
+  if (process.platform === "win32") return path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "InfaixCode", "box", name);
+  return path.join(fs.realpathSync(os.tmpdir()), `infaix-box-${process.getuid?.() ?? 0}-${name}`);
+}
+
 /** The box for a project, or why there is none. */
 export function boxFor(root: string, given: { helper?: string; hide?: string[]; temp?: string } = {}): BoxAnswer {
   // A link anywhere in the path could hide which folder this really is.
   const real = fs.existsSync(root) ? fs.realpathSync.native(root) : root;
   if (path.relative(path.resolve(root), real) !== "") return { missing: `This path leads through a link. Open the real folder: ${real}` };
-  const name = createHash("sha256").update(path.resolve(root)).digest("hex").slice(0, 16);
   const hide = given.hide ?? keyFolders();
   // Your whole home folder or a disk is no project: everything in it would be open to the box.
   const home = os.homedir();
@@ -88,9 +94,9 @@ export function boxFor(root: string, given: { helper?: string; hide?: string[]; 
     const fenced = execFileSync(helper, ["box-check", root], { encoding: "utf8", windowsHide: true, timeout: 5_000 }).trim() === "true";
     if (!fenced) return { missing: `The disk ${path.parse(path.resolve(root)).root} keeps no file permissions (FAT32 or exFAT, as on most USB sticks), so Windows cannot fence a command in there. Move the project to drive C.` };
     // Beside nothing the box may write to, so it cannot put another folder in its place.
-    return { box: { kind: "windows", helper, temp: given.temp ?? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"), "InfaixCode", "box", name), hide } };
+    return { box: { kind: "windows", helper, temp: given.temp ?? boxTemp(root), hide } };
   }
-  const temp = given.temp ?? path.join(fs.realpathSync(os.tmpdir()), `infaix-box-${process.getuid?.() ?? 0}-${name}`);
+  const temp = given.temp ?? boxTemp(root);
   if (process.platform === "darwin") {
     const helper = given.helper ?? "/usr/bin/sandbox-exec";
     return fs.existsSync(helper) ? { box: { kind: "macos", helper, temp, hide } } : { missing: "This Mac has no sandbox-exec." };
@@ -120,8 +126,13 @@ export function boxedCommand(box: Box, root: string, command: string, env: Recor
 
 /** Ways to programs outside: with them a command could let others do what it may not. */
 const NO_SOCKETS = { DBUS_SESSION_BUS_ADDRESS: undefined, XDG_RUNTIME_DIR: undefined, SSH_AUTH_SOCK: undefined, DOCKER_HOST: undefined };
-/** Files in a project that decide what runs outside. On macOS a command may outlive its shell, so it never gets to them. */
-const CLOSED = [".infaix", ".claude", ".codex", ".cursor", ".gemini", ".opencode", ".mcp.json", "opencode.json", "opencode.jsonc", ".git/hooks", ".git/config", ".git/config.worktree", ".git/modules", ".git/info"];
+/** What in a project decides what runs outside the box: settings of InfaixCode, other agents and tools, besides Git's. */
+export const DECIDING_DIRS = [".infaix", ".claude", ".codex", ".cursor", ".gemini", ".opencode", ".vscode", ".husky", ".githooks"];
+/** Every name that Lefthook, which runs commands at a commit, reads its settings from. */
+const LEFTHOOK = ["", ".", ".config/"].flatMap((where) => ["lefthook", "lefthook-local"].flatMap((name) => ["yml", "yaml", "toml", "json", "jsonc"].map((ext) => `${where}${name}.${ext}`)));
+export const DECIDING_FILES = [".cargo/config.toml", ".cargo/config", "rust-toolchain", "rust-toolchain.toml", "rust-analyzer.toml", ".rust-analyzer.toml", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", "bunfig.toml", ".bunfig.toml", ".envrc", ...LEFTHOOK, ".pre-commit-config.yaml", ".mcp.json", "opencode.json", "opencode.jsonc"];
+/** On macOS a command may outlive its shell, so it never gets to them. */
+const CLOSED = [...DECIDING_DIRS, ...DECIDING_FILES, ".git/hooks", ".git/config", ".git/config.worktree", ".git/modules", ".git/worktrees", ".git/info"];
 
 const quoted = (text: string) => `"${text.replace(/[\\"]/g, "\\$&")}"`;
 
@@ -133,6 +144,12 @@ export function macProfile(root: string, temp: string, hide: string[]): string {
     "(allow default)",
     "(deny network*)",
     "(deny file-write*)",
+    // Others that would start a program for it, outside: Finder, scripts and launchd.
+    "(deny lsopen)",
+    "(deny appleevent-send)",
+    "(deny job-creation)",
+    `(deny mach-lookup ${["coreservices.launchservicesd", "coreservices.appleevents", "lsd.open", "xpc.launchd.domain.system"].map((name) => `(global-name "com.apple.${name}")`).join(" ")})`,
+    `(deny process-exec ${["/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl"].map((file) => `(literal "${file}")`).join(" ")})`,
     ...(hide.length ? [`(deny file-read* ${under(hide)})`] : []),
     `(allow file-read* ${under([root, temp])})`,
     `(allow file-write* (literal "/dev/null") (literal "/dev/tty") ${under([root, temp])})`,

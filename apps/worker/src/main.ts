@@ -217,7 +217,7 @@ async function start(req: RunRequest): Promise<void> {
         }
       : undefined,
     preToolUse: hooks?.PreToolUse
-      ? async (call) => toOutcome(await hook("PreToolUse", { toolName: call.name, input: call.arguments }))
+      ? async (call, alsoNamed) => toOutcome(await hook("PreToolUse", { toolName: call.name, input: call.arguments, ...(alsoNamed?.length ? { alsoNamed } : {}) }))
       : undefined,
     postToolUse: hooks?.PostToolUse
       ? async (call, result) =>

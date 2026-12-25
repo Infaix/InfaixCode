@@ -37,7 +37,7 @@ import { sessionTrace } from "./trace.ts";
 import { abortRun as abortSessionRun, anyRun, decideToolApproval, getRun, startRun, steerRun, unsteerRun, waitingFor, type RunOutcome, type SupervisorDeps } from "./supervisor.ts";
 import { hasCopy } from "./copies.ts";
 import { TEMPLATES } from "./templates.ts";
-import { assertModeAllowed, checkpointBlobDir, checkpointForTurn, engineHook, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
+import { assertModeAllowed, checkpointBlobDir, checkpointForTurn, cutOffNotice, engineHook, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
 import { builtinsReady, listSkills, pinnedSkillText, skillBody } from "./skills.ts";
 import { McpHub } from "./mcp.ts";
 import { Team } from "./team.ts";
@@ -457,6 +457,8 @@ async function prepareAndStartTurn(
   if (!text) throw new ApiError(ErrorCodes.BAD_REQUEST, "'text' is required");
   const project = session.projectId ? getProject(state.db, session.projectId) : undefined;
   const projectRoot = project?.rootPath ?? process.cwd();
+  const cutOff = cutOffNotice(projectRoot);
+  if (cutOff) throw new ApiError(ErrorCodes.CONFLICT, cutOff, 409);
   const settings = getSettings(state.db);
   await builtinsReady();
   const prepared = prepareRun(projectRoot, settings);
@@ -562,7 +564,7 @@ function ownConversation(state: EngineState, sessionId: string, agent: string): 
   if (own.id < said.id) return undefined;
   const { agent: of, id } = JSON.parse(own.payload) as { agent: string; id: string };
   // It becomes an argument of a program.
-  return of === agent && /^[\w-]{1,100}$/.test(id) ? id : undefined;
+  return of === agent && /^[A-Za-z0-9][\w-]{0,99}$/.test(id) ? id : undefined;
 }
 
 /** Words that came too late for the run: they start the next one, or go back into the box when the run was stopped or failed. */

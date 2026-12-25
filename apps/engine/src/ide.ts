@@ -1,6 +1,6 @@
 // The part of the API behind the editor window: Git, search, file actions, extensions and short model answers.
 import fs from "node:fs";
-import os from "node:os";
+import { dataPath } from "#platform";
 import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, ErrorCodes } from "#contracts";
@@ -125,7 +125,7 @@ export class Ide {
         const body = await readBody();
         const folder = requireProjectDir(text(body.root));
         const task = pickTask(folder, body.command, body.file);
-        fs.mkdirSync(path.join(os.tmpdir(), "infaix-build"), { recursive: true });
+        fs.mkdirSync(dataPath("build"), { recursive: true, mode: 0o700 });
         const jobs = this.deps.jobs();
         jobs.stopChat(buildOf(folder));
         const started = jobs.start(buildOf(folder), task.command, folder);

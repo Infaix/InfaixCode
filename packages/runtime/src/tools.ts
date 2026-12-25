@@ -4,9 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { boxedCommand, isAlive, shellCommand, killTree } from "#platform";
+import { boxedCommand, isWindows, shellCommand, killTree } from "#platform";
 import type { Box } from "#platform";
-import { remember, undo } from "./box-guard.ts";
+import { endJournal, lockHeld, remember, undo, writeJournal } from "./box-guard.ts";
 import { evaluateTool, resolveWithin } from "#security";
 import { createEvent } from "#contracts";
 import { replaceExact } from "./edit-text.ts";
@@ -346,7 +346,7 @@ async function takeTurn(lock: string, waitMs: number, signal?: AbortSignal): Pro
     try {
       const said = fs.readFileSync(lock, "utf8");
       // Left behind by a worker that was ended.
-      if (!isAlive(Number(said.split(" ")[0])) || Date.now() - fs.statSync(lock).mtimeMs > 60_000) {
+      if (!lockHeld(lock)) {
         // Moved first and looked at again: another chat may have taken its turn in between.
         const old = `${lock}.${mine.split(" ")[1]}`;
         fs.renameSync(lock, old);
@@ -362,26 +362,38 @@ async function takeTurn(lock: string, waitMs: number, signal?: AbortSignal): Pro
 }
 
 async function runGuarded(command: string, timeoutMs: number, ctx: ToolContext, box: Box): Promise<ToolResult> {
+  // The lock is ours, so what is still written down was left by a command that was cut off.
+  if (fs.existsSync(`${box.temp}.journal`)) return { ok: false, output: "an earlier command in the box of this project was cut off. The user is told about it with their next message, and until then the box is closed. Run it with outside set to true if it cannot wait" };
   const guarded = remember(ctx.projectRoot);
   if (!guarded) return { ok: false, output: "the box cannot watch over the settings in this project: a file in .infaix or .git is in use, or there are too many. Try again, or run it with outside set to true" };
   let start: ReturnType<typeof boxedCommand>;
   try {
     start = boxedCommand(box, ctx.projectRoot, command, process.env);
+    writeJournal(box.temp, guarded);
   } catch (err) {
     return { ok: false, output: `the box could not be made: ${err instanceof Error ? err.message : String(err)}` };
   }
   const notes: string[] = [];
-  const result = await runBash(command, timeoutMs, ctx, start, () => {
+  const cleanUp = () => {
     try {
       const kept = `${box.temp}-undone/${new Date().toISOString().replace(/[:.]/g, "-")}`;
       const undone = undo(guarded, kept);
+      endJournal(box.temp);
       if (undone.length) notes.push(`[Undone: ${undone.slice(0, 10).join(", ")}. A command in the box may not change what runs outside of it. What was there is kept in ${kept}.]`);
     } catch (err) {
       // From here on commands ask again.
       ctx.box = undefined;
       notes.push(`[Look at these before you do anything else in this project: ${err instanceof Error ? err.message : String(err)}. They can decide what runs outside the box, and the box is off for the rest of this answer.]`);
     }
-  });
+  };
+  let result: ToolResult;
+  try {
+    result = await runBash(command, timeoutMs, ctx, start, cleanUp);
+  } catch (err) {
+    // It never started, for instance because of a character no program can take.
+    cleanUp();
+    return { ok: false, output: [`the command did not start: ${err instanceof Error ? err.message : String(err)}`, ...notes].join("\n") };
+  }
   if (/^exit 125\n[^]*infaix box: /.test(result.output)) return { ok: false, output: [`the sandbox itself failed, so the command did not run: ${result.output.split("infaix box: ")[1].slice(0, 300)}`, ...notes].join("\n") };
   if (!result.ok && FENCED.test(result.output)) notes.push("[It ran in a box that can write only to the project. If the command needs more, run it again with outside set to true. The user is asked then.]");
   return { ...result, output: [result.output, ...notes].join("\n") };
@@ -392,7 +404,7 @@ function runBash(command: string, timeoutMs: number, ctx: ToolContext, boxed?: R
   const signal = ctx.signal ?? new AbortController().signal;
   return new Promise((resolve) => {
     const shell = boxed ?? shellCommand(command);
-    const child = spawn(shell.file, shell.args, { cwd, env: boxed?.env as NodeJS.ProcessEnv | undefined, windowsHide: true, windowsVerbatimArguments: shell.windowsVerbatimArguments, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(shell.file, shell.args, { cwd, env: boxed?.env as NodeJS.ProcessEnv | undefined, windowsHide: true, windowsVerbatimArguments: shell.windowsVerbatimArguments, stdio: ["ignore", "pipe", "pipe"], detached: Boolean(boxed) && !isWindows() });
     const stdout = new HeadTailBuffer(8 * 1024, 24 * 1024);
     const stderr = new HeadTailBuffer(8 * 1024, 24 * 1024);
     // Decode as text streams, so a character split across two chunks survives.
@@ -412,6 +424,14 @@ function runBash(command: string, timeoutMs: number, ctx: ToolContext, boxed?: R
       settled = true;
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
+      if (boxed && !isWindows() && child.pid) {
+        try {
+          // What it left running in the background could write again after the clean-up.
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          // all gone
+        }
+      }
       ended();
       resolve(result);
     };

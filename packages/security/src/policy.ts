@@ -44,7 +44,7 @@ const HARDLINE: Array<{ re: RegExp; reason: string }> = [
  * hooks (.git), and the settings of other agents, which InfaixCode can start. `~1` style segments are Windows short names, which can stand for either.
  */
 export function isProtectedPath(file: string): boolean {
-  return file.split(/[\\/]/).some((part) => /^(\.(infaix|git|claude|codex|opencode|cursor|gemini|mcp\.json|npmrc|husky|githooks)|opencode\.jsonc?)$/i.test(part.replace(/[. ]+$/, "").split(":")[0]) || /~\d/.test(part));
+  return file.split(/[\\/]/).some((part) => /^(\.(infaix|git|claude|codex|opencode|cursor|gemini|mcp\.json|npmrc|yarnrc(\.yml)?|pnpmfile\.cjs|bunfig\.toml|envrc|husky|githooks|cargo|vscode|rust-analyzer\.toml)|opencode\.jsonc?|bunfig\.toml|\.?lefthook(-local)?\.(ya?ml|toml|jsonc?)|\.pre-commit-config\.yaml|rust-toolchain(\.toml)?|rust-analyzer\.toml)$/i.test(part.replace(/[. ]+$/, "").split(":")[0]) || /~\d/.test(part));
 }
 
 /** Whether a command deletes a whole disk or home folder. Words, not one pattern: quotes, "sudo" and "then" change nothing about it. */
