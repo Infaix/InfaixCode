@@ -11,7 +11,7 @@ import { isTrusted, setTrusted } from "../apps/engine/src/harness.ts";
 
 let dir = "";
 const saved: Record<string, string | undefined> = {};
-const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 const put = (root: string, name: string, text: string) => (fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true }), fs.writeFileSync(path.join(root, name), text));
 const names = (rows: Array<{ path: string; state: string }>) => rows.map((row) => `${row.state} ${row.path}`).sort();
 

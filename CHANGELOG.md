@@ -2,12 +2,8 @@
 
 Every release needs its own part here. The update button shows these lines, so write them for the people who use the app.
 
-## 1.0.0
+## 1.0.1
 
-- First version with a Windows installer
-- Updates are downloaded from GitHub and checked before they are installed
-- Uninstall from Settings, Updates and about. Your chats, settings and keys stay
-- Marketplace: find skills and commands on GitHub, see what they contain, install, update and remove them
 - See what an agent is doing: moving dots, the time, tokens as they are used, and the skills it works with
 - Updates show the version you have, the newest one, how far the download is, and what went wrong
 - See which subagents work and which commands they run. Keys and passwords in commands are hidden
@@ -16,6 +12,14 @@ Every release needs its own part here. The update button shows these lines, so w
 - Stats: tokens and API prices per day, week, month and in all, by tool, provider and model, with a calendar of the last year
 - Count Claude Code, Codex, OpenCode and Gemini CLI too, if you say so. Only counts are read, and they stay on your computer
 - See which skills were used and in which chats, optional achievements, and an optional pet that shows what your agents do
+- Menus and lists look like light glass, and small text is easier to read
+
+## 1.0.0
+
+- First version with a Windows installer
+- Updates are downloaded from GitHub and checked before they are installed
+- Uninstall from Settings, Updates and about. Your chats, settings and keys stay
+- Marketplace: find skills and commands on GitHub, see what they contain, install, update and remove them
 - Search all of GitHub in the Marketplace: filter by kind, language, activity and licence, sort, and read about a repository first
 - Attach text files to a message
 - Voice input that understands you: choose a speech model, see your words live, with punctuation and your own word list

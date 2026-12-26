@@ -39,6 +39,11 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
+### 2026-12-27 — Claude: version 1.0.1, first release through GitHub
+- **Cedric chose** GitHub builds (docs/RELEASING.md) over uploading by hand. The `release` environment exists; the tag `v1.0.1` waits until "Required reviewers" is on.
+- **Rehearsal:** every step of `release.yml` ran on a fresh clone without a Git identity and passed. It found one test that needed a Git name (fixed), and the CLI is now built before `npm test`, which would run out of time on a cold computer.
+- **Not tried:** the workflow on GitHub itself, and an update from there.
+
 ### 2026-12-26 (5) — Claude: updates, shared models, CLI lists and activity, floating glass
 - **Updates:** installed copies could not update because they had no key and GitHub has no release. The key exists now: private half in `%USERPROFILE%\InfaixCode-release` (never in the repo), public half `apps/updater/update-key.pub`. App and CLI show installed and newest version, progress and errors. `infaix update` asks first; without a terminal it needs `--yes`.
 - **Shared choices:** favourites and recent models are engine settings (`/v1/models/mine`, event `models.mine`). OD-42.
