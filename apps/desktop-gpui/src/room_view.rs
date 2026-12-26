@@ -218,7 +218,7 @@ impl Shell {
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
-                                .rounded(px(4.))
+                                .rounded(px(widgets::R_CARD))
                                 .border_1()
                                 .border_color(t.line)
                                 .bg(t.panel)

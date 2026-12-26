@@ -20,6 +20,9 @@ pub(crate) struct Keys {
     pub list: Option<Vec<Provider>>,
     /// The file the gate keeps them in.
     pub file: String,
+    /// Saved keys are encrypted by Windows, and how many are still in the plain file.
+    pub protected: bool,
+    pub plain: usize,
     /// The provider whose key is being typed.
     pub open: Option<String>,
     pub field: Entity<TextInput>,
@@ -38,7 +41,7 @@ impl Keys {
     pub fn new(cx: &mut Context<Shell>) -> Self {
         let field = cx.new(|cx| TextInput::secret("Paste the key here", cx));
         cx.observe(&field, |_, _, cx| cx.notify()).detach();
-        Self { list: None, file: String::new(), open: None, field, busy: HashSet::new(), said: HashMap::new(), reading: false, checks: None, plans: HashMap::new() }
+        Self { list: None, file: String::new(), protected: false, plain: 0, open: None, field, busy: HashSet::new(), said: HashMap::new(), reading: false, checks: None, plans: HashMap::new() }
     }
 }
 
@@ -177,7 +180,11 @@ impl Shell {
                 self.load_order();
             }
             ("keys-list", Err(err)) => drop(self.load_errors.insert("keys", err)),
-            ("keys-file", Ok(body)) => self.keys.file = body["file"].as_str().unwrap_or("").to_string(),
+            ("keys-file", Ok(body)) => {
+                self.keys.file = body["file"].as_str().unwrap_or("").to_string();
+                self.keys.protected = body["protected"].as_bool() == Some(true);
+                self.keys.plain = body["plain"].as_array().map_or(0, Vec::len);
+            }
             ("key-saved", Ok(body)) => {
                 self.keys.said.insert(kind, verdict(&body));
                 self.load_keys();
@@ -264,6 +271,13 @@ impl Shell {
         }
     }
 
+    /// Takes over what is written in the key file.
+    fn read_key_file(&mut self) {
+        if !std::mem::replace(&mut self.keys.reading, true) {
+            self.send_cmd(Cmd::Side { method: "POST", path: "/v1/keys/reload".into(), body: json!({}), what: "keys-read".into() });
+        }
+    }
+
     pub(crate) fn sync_models(&mut self) {
         if !std::mem::replace(&mut self.syncing, true) {
             self.send_cmd(Cmd::Side { method: "POST", path: "/v1/models/sync".into(), body: json!({}), what: "sync".into() });
@@ -272,6 +286,22 @@ impl Shell {
 
     pub(crate) fn keys_section(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div().flex().flex_col();
+        if self.keys.protected && self.keys.plain > 0 {
+            let many = self.keys.plain > 1;
+            list = list.child(
+                widgets::glass(t)
+                    .my(px(10.))
+                    .p(px(14.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().flex_1().min_w_0().child(format!("{} {} still in a plain text file", self.keys.plain, if many { "keys are" } else { "key is" })).child(div().text_size(px(12.)).text_color(t.muted).child("Any program you run can read it. The app can check the keys, keep them encrypted and empty the lines in the file.")))
+                    .child(primary(t, "protect-keys", if self.keys.reading { "Working" } else { "Encrypt them" }, !self.keys.reading).on_click(cx.listener(|this, _, _, cx| {
+                        this.read_key_file();
+                        cx.notify();
+                    }))),
+            );
+        }
         let Some(rows) = &self.keys.list else {
             return self.load_state(t, "keys", "Loading providers.", cx);
         };
@@ -294,7 +324,11 @@ impl Shell {
             .child(self.setting_row(
                 t,
                 "Where keys are kept",
-                &format!("{} on this computer. It is a plain file in your own user folder, never in the project, so other programs you run can read it too.", self.keys.file),
+                &if self.keys.protected {
+                    format!("Encrypted by Windows for your account, never in the project. You can also write one in {}: \"Read it again\" takes it over and empties the line.", self.keys.file)
+                } else {
+                    format!("{} on this computer. It is a plain file in your own user folder, never in the project, so other programs you run can read it too.", self.keys.file)
+                },
                 div()
                     .flex()
                     .flex_none()
@@ -304,9 +338,7 @@ impl Shell {
                         cx.notify();
                     })))
                     .child(ghost(t, "read-keys", if self.keys.reading { "Reading" } else { "Read it again" }).tooltip(tip(t, "After you changed the file by hand")).on_click(cx.listener(|this, _, _, cx| {
-                        if !std::mem::replace(&mut this.keys.reading, true) {
-                            this.send_cmd(Cmd::Side { method: "POST", path: "/v1/keys/reload".into(), body: json!({}), what: "keys-read".into() });
-                        }
+                        this.read_key_file();
                         cx.notify();
                     }))),
             ))
@@ -334,7 +366,7 @@ impl Shell {
         } else if found {
             "Found a key in this computer's environment variables. Not used yet".into()
         } else if ready {
-            format!("{}{} models", if row.from_env { "Uses the key from your environment variables. " } else if row.has_key { "Key saved. " } else { "Runs on this computer. " }, row.models)
+            format!("{}{} model{}", if row.from_env { "Uses the key from your environment variables. " } else if row.has_key { "Key saved. " } else { "Runs on this computer. " }, row.models, if row.models == 1 { "" } else { "s" })
         } else if row.needs_key {
             "No key yet".into()
         } else {
@@ -400,7 +432,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().flex_1().rounded(px(3.)).border_1().border_color(t.accent).overflow_hidden().child(self.keys.field.clone()))
+                        .child(div().flex_1().rounded(px(widgets::R_SMALL)).border_1().border_color(t.accent).overflow_hidden().child(self.keys.field.clone()))
                         .child(primary(t, "key-save", "Save and check", filled).on_click(cx.listener(|this, _, window, cx| {
                             this.save_key(window, cx);
                             cx.notify();

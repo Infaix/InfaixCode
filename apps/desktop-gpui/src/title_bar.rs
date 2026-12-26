@@ -75,7 +75,7 @@ impl Shell {
                 control(t, SharedString::from(format!("layout-{}", dock.name())), format!("{} panel", dock.name()))
                     .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
                     .size(px(28.))
-                    .rounded(px(3.))
+                    .rounded(px(widgets::R_SMALL))
                     .border_1()
                     .border_color(alpha(t.line, 0.))
                     .flex()
@@ -83,7 +83,7 @@ impl Shell {
                     .justify_center()
                     .hover(move |style| style.bg(hover))
                     .tooltip(tip(t, format!("Show or hide the {} panel", dock.name().to_lowercase())))
-                    .child(div().w(px(16.)).h(px(13.)).rounded(px(2.)).border_1().border_color(t.muted).flex().map(|el| match dock {
+                    .child(div().w(px(16.)).h(px(13.)).rounded(px(4.)).border_1().border_color(t.muted).flex().map(|el| match dock {
                         Dock::Left => el,
                         Dock::Right => el.justify_end(),
                         Dock::Bottom => el.items_end(),
@@ -122,7 +122,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .rounded(px(3.))
+                    .rounded(px(widgets::R_SMALL))
                     .border_1()
                     .border_color(t.line)
                     .bg(t.panel)

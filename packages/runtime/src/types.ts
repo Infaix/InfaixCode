@@ -114,6 +114,8 @@ export interface AgentRunOptions {
   /** Go on with these, in order, when the model cannot answer. */
   fallbacks?: Array<{ model: string; contextLimit?: number }>;
   compactThreshold?: number;
+  /** Another model answered before this one. */
+  switched?: boolean;
   /** PreCompact hook: returned text is appended to the summary prompt. */
   preCompact?: () => Promise<string | void>;
 }

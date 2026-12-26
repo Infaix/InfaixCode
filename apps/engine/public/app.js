@@ -3081,7 +3081,8 @@ function wire() {
   });
 
   $("#input").addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey) {
+    // Enter makes a new line. Ctrl+Enter sends, and Enter still picks a command from the open list.
+    if (event.key === "Enter" && !event.shiftKey && (event.ctrlKey || event.metaKey || state.paletteOpen)) {
       event.preventDefault();
       if (state.paletteOpen) {
         const active = $("#commandList .command-item.active");

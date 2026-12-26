@@ -160,7 +160,7 @@ struct Carried(View, Theme);
 
 impl Render for Carried {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px(px(10.)).py(px(5.)).rounded(px(3.)).bg(self.1.panel_2).border_1().border_color(self.1.accent).text_size(px(12.)).font_family(UI).text_color(self.1.text).child(self.0.name())
+        div().px(px(10.)).py(px(5.)).rounded(px(widgets::R_SMALL)).bg(self.1.panel_2).border_1().border_color(self.1.accent).text_size(px(12.)).font_family(UI).text_color(self.1.text).child(self.0.name())
     }
 }
 
@@ -294,7 +294,7 @@ impl Shell {
                     .hover(move |style| style.bg(hover))
                     .tooltip(tip(t, format!("{}. Drag it to another edge to move it.", view.about())))
                     .child(view.name())
-                    .children(self.view_badge(view).map(|count| div().px(px(4.)).rounded(px(3.)).bg(t.panel_2).text_size(px(11.)).text_color(t.text).child(if count > 99 { "99+".to_string() } else { count.to_string() })))
+                    .children(self.view_badge(view).map(|count| div().px(px(4.)).rounded(px(widgets::R_SMALL)).bg(t.panel_2).text_size(px(11.)).text_color(t.text).child(if count > 99 { "99+".to_string() } else { count.to_string() })))
                     .on_drag(view, move |view, _, _, cx| cx.new(|_| Carried(*view, theme)))
                     .drag_over::<View>(move |style, _, _, _| style.bg(alpha(drop, 0.25)))
                     .on_drop(cx.listener(move |this, dragged: &View, _, cx| {

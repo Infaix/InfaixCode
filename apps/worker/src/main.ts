@@ -186,6 +186,7 @@ async function start(req: RunRequest): Promise<void> {
     contextLimit: req.contextLimit,
     box: req.box,
     compactThreshold: req.compactAt,
+    switched: req.switched,
     fallbacks: req.fallbacks,
     allowedTools: req.tools,
     checkFile: req.checks?.length

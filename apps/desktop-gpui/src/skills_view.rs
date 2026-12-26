@@ -151,7 +151,7 @@ impl Shell {
                         div()
                             .px(px(16.))
                             .pt(px(12.))
-                            .child(div().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(self.skill_query.clone())),
+                            .child(div().rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(self.skill_query.clone())),
                     )
                     .child(
                         div()
@@ -185,7 +185,7 @@ impl Shell {
                                         control(t, "skills-prev", "Previous page")
                                             .px(px(10.))
                                             .py(px(4.))
-                                            .rounded(px(3.))
+                                            .rounded(px(widgets::R_SMALL))
                                             .border_1()
                                             .border_color(t.line)
                                             .text_color(if page == 0 { t.muted } else { t.text })
@@ -200,7 +200,7 @@ impl Shell {
                                         control(t, "skills-next", "Next page")
                                             .px(px(10.))
                                             .py(px(4.))
-                                            .rounded(px(3.))
+                                            .rounded(px(widgets::R_SMALL))
                                             .border_1()
                                             .border_color(t.line)
                                             .text_color(if page + 1 >= pages { t.muted } else { t.text })

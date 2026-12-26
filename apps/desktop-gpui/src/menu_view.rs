@@ -37,7 +37,7 @@ pub(crate) fn key_hint(t: &Theme, keys: &'static str) -> gpui::Div {
         .flex_none()
         .px(px(6.))
         .py(px(1.))
-        .rounded(px(3.))
+        .rounded(px(widgets::R_SMALL))
         .border_1()
         .border_color(t.edge())
         .bg(t.bg_soft)
@@ -73,6 +73,7 @@ impl Shell {
             action("Go to Chat", "Ctrl+2", Act::Show(Tab::Chat)),
             action("Go to Cowork", "Ctrl+3", Act::Show(Tab::Cowork)),
             action("Go to the map", "Ctrl+4", Act::Show(Tab::Map)),
+            action("Go to the Marketplace", "Ctrl+5", Act::Show(Tab::Market)),
             action("Show activity", "Ctrl+Shift+A", Act::Activity),
             action("Open settings", "Ctrl+,", Act::Show(Tab::Settings)),
             action(self.skin.switch_label(), "Ctrl+T", Act::Theme),
@@ -120,7 +121,7 @@ impl Shell {
             Act::Theme => self.toggle_theme(cx),
             Act::Activity => self.show_activity(window, cx),
             Act::Motion => self.reduced = !self.reduced,
-            Act::Voice => self.toggle_voice(),
+            Act::Voice => self.toggle_voice(cx),
             Act::Skills => self.open_skills(window, cx),
             Act::FindFile => self.open_quick(window, cx),
             Act::Models => self.open_models(window, cx),
@@ -188,7 +189,7 @@ impl Shell {
             .max_h(px(480.))
             .child(
                 div().px(px(10.)).pb(px(10.)).border_b_1().border_color(t.line).child(
-                    div().rounded(px(3.)).border_1().border_color(t.accent).overflow_hidden().child(self.menu_query.clone()),
+                    div().rounded(px(widgets::R_SMALL)).border_1().border_color(t.accent).overflow_hidden().child(self.menu_query.clone()),
                 ),
             )
             .child(div().id("menu-list").flex_1().min_h_0().overflow_y_scroll().pb(px(6.)).child(list));

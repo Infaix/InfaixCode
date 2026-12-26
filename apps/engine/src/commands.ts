@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isSecretPath } from "#platform";
+import { resolveWithin } from "#security";
+import { packFolders } from "./packs.ts";
 import { parseFrontmatter } from "./subagents.ts";
 
 export interface CommandDefinition {
@@ -10,7 +12,8 @@ export interface CommandDefinition {
   allowedTools?: string[];
   model?: string;
   template: string;
-  scope: "project" | "user" | "ecc";
+  /** "ecc" and "github" are somebody else's text: they start no programs, read no files and choose no model. */
+  scope: "project" | "user" | "ecc" | "github";
   source: string;
 }
 
@@ -76,6 +79,12 @@ export function loadCommandsWithErrors(opts: {
     loadCommandsFromDir(userCommandsDir, userCommandsDir, "user", commands, errors, builtInNames);
   }
 
+  // Commands of extensions from GitHub, as "repository:command".
+  for (const pack of packFolders()) {
+    const dir = path.join(pack.dir, "commands");
+    if (fs.existsSync(dir)) loadCommandsFromDir(dir, dir, "github", commands, errors, builtInNames);
+  }
+
   // Load project commands (overrides user by name)
   if (opts.includeProject) {
     const projectCommandsDir = path.join(opts.projectRoot, ".infaix", "commands");
@@ -90,7 +99,7 @@ export function loadCommandsWithErrors(opts: {
 function loadCommandsFromDir(
   dir: string,
   baseDir: string,
-  scope: "user" | "project",
+  scope: "user" | "project" | "github",
   commands: Map<string, CommandDefinition>,
   errors: string[],
   builtInNames: Set<string>,
@@ -132,6 +141,8 @@ function loadCommandsFromDir(
         continue;
       }
 
+      // A linked folder in a project could make any file on this computer a command. baseDir is <project>/.infaix/commands.
+      if (scope === "project") resolveWithin(path.resolve(baseDir, "../.."), filePath);
       const content = fs.readFileSync(filePath, "utf8");
       const { data, body } = parseFrontmatter(content);
 
@@ -166,7 +177,7 @@ function loadCommandsFromDir(
         }
       }
 
-      const model = typeof data.model === "string" ? data.model : undefined;
+      const model = typeof data.model === "string" && scope !== "github" ? data.model : undefined;
 
       const def: CommandDefinition = {
         name,
@@ -179,6 +190,8 @@ function loadCommandsFromDir(
         source: filePath,
       };
 
+      // Your own command keeps its name.
+      if (scope === "github" && commands.has(name)) continue;
       commands.set(name, def);
     } catch (err) {
       errors.push(`Error loading command from ${relPath}: ${err instanceof Error ? err.message : String(err)}`);
@@ -350,7 +363,7 @@ export async function expandCommand(
   // template, refuse placeholders inside them, and substitute arguments after they have run.
   let text = def.template;
   // Built-in ECC text never runs a shell line: prose such as "`assert_eq!` over" would read as one.
-  const bangCmds = def.scope === "ecc" ? [] : findBangCommands(text);
+  const bangCmds = def.scope === "ecc" || def.scope === "github" ? [] : findBangCommands(text);
   const withPlaceholder = bangCmds.find((cmd) => /\$(ARGUMENTS|[1-9])/.test(cmd));
   if (withPlaceholder) {
     return { ok: false, error: `shell line \`${withPlaceholder}\` may not use $ARGUMENTS or $1..$9` };
@@ -372,7 +385,7 @@ export async function expandCommand(
 
   // Arguments are plain text now: any !`...` they contain is never executed.
   text = expandArguments(text, args);
-  text = expandFileRefs(text, deps.root);
+  if (def.scope !== "github") text = expandFileRefs(text, deps.root);
 
   return { ok: true, text };
 }

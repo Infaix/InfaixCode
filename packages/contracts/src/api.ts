@@ -74,6 +74,8 @@ export interface Settings {
   box: boolean;
   /** Other agents on this computer that the user turned on, such as "claude". */
   agents: string[];
+  /** Skills that go with every message without being pinned. */
+  alwaysSkills: string[];
 }
 
 /** Another agent on this computer, ready to be started by the worker. */
@@ -99,6 +101,7 @@ export const defaultSettings: Settings = {
   maxTurns: 12,
   instructions: true,
   ecc: true,
+  alwaysSkills: ["infaix-router", "using-superpowers", "ponytail"],
   modelOrder: [],
   compactAt: 0.85,
   checks: true,
@@ -142,6 +145,8 @@ export interface RunRequest {
   box?: { kind: "windows" | "macos" | "linux"; helper: string; temp: string; hide: string[] };
   /** What belongs to this message only, such as what a hook added. Kept out of the instructions, so providers can reuse those. */
   context?: string;
+  /** Another model answered before: older parts are summarised before this one reads them all again. */
+  switched?: boolean;
   /** The user's choice of when to summarise. */
   compactAt?: number;
   /** Checkpoint for this turn (HF-05): worker snapshots files into blobDir before mutating. */

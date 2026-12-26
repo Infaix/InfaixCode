@@ -763,7 +763,7 @@ impl Render for TextInput {
             .role(gpui::Role::TextInput)
             .aria_label(self.placeholder.clone())
             .aria_value(self.shown())
-            .key_context("TextInput")
+            .key_context(if self.max_rows > 1 { "TextInput Lines" } else { "TextInput" })
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -827,7 +827,7 @@ impl TextInput {
         }
     }
 
-    /// A box that wraps, takes Shift+Enter, and grows to this many rows before it scrolls.
+    /// A box that wraps, where Enter makes a new line, and that grows to this many rows before it scrolls.
     pub fn multiline(placeholder: &str, rows: usize, cx: &mut Context<Self>) -> Self {
         Self { max_rows: rows.max(2), ..Self::new(placeholder, cx) }
     }
@@ -863,5 +863,54 @@ impl TextInput {
         let text = self.content.to_string();
         self.reset(window, cx);
         text
+    }
+}
+
+/// In a box with several lines Enter makes a new one, so nothing is sent by accident.
+pub(crate) fn enter_keys() -> [gpui::KeyBinding; 4] {
+    let send = if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" };
+    [
+        gpui::KeyBinding::new("shift-enter", Newline, Some("TextInput")),
+        gpui::KeyBinding::new("enter", crate::Submit, Some("TextInput")),
+        gpui::KeyBinding::new("enter", Newline, Some("TextInput && Lines")),
+        gpui::KeyBinding::new(send, crate::Submit, Some("TextInput")),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Entity, TestAppContext};
+
+    struct Form {
+        lines: Entity<TextInput>,
+        one: Entity<TextInput>,
+        sent: usize,
+    }
+
+    impl Render for Form {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().on_action(cx.listener(|this, _: &crate::Submit, _, _| this.sent += 1)).child(self.lines.clone()).child(self.one.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn enter_adds_a_line_and_only_ctrl_enter_sends(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.bind_keys(enter_keys()));
+        let (form, cx) = cx.add_window_view(|_, cx| Form { lines: cx.new(|cx| TextInput::multiline("", 8, cx)), one: cx.new(|cx| TextInput::new("", cx)), sent: 0 });
+        let (lines, one) = form.read_with(cx, |form, _| (form.lines.clone(), form.one.clone()));
+        cx.update(|window, cx| window.focus(&lines.focus_handle(cx), cx));
+        cx.run_until_parked();
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("b");
+        assert_eq!((lines.read_with(cx, |input, _| input.text().to_string()), form.read_with(cx, |form, _| form.sent)), ("a\nb".to_string(), 0));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-enter" } else { "ctrl-enter" });
+        assert_eq!((lines.read_with(cx, |input, _| input.text().to_string()), form.read_with(cx, |form, _| form.sent)), ("a\nb".to_string(), 1));
+        // A field with one line still confirms with Enter.
+        cx.update(|window, cx| window.focus(&one.focus_handle(cx), cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(form.read_with(cx, |form, _| form.sent), 2);
     }
 }

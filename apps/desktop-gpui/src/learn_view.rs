@@ -188,7 +188,7 @@ impl Shell {
                 .gap(px(10.))
                 .px(px(12.))
                 .py(px(7.))
-                .rounded(px(4.))
+                .rounded(px(widgets::R_CARD))
                 .bg(t.panel_2)
                 .border_1()
                 .border_color(t.line)
@@ -281,7 +281,7 @@ impl Shell {
                 div()
                     .mb(px(12.))
                     .p(px(12.))
-                    .rounded(px(4.))
+                    .rounded(px(widgets::R_CARD))
                     .border_1()
                     .border_color(t.line)
                     .flex()
@@ -291,7 +291,7 @@ impl Shell {
                     .child(div().text_size(px(13.)).child(draft.description.clone()))
                     .when(draft.replaces, |el| el.child(hint("This replaces a skill the agent wrote before. The old one is kept as SKILL.previous.md.".into())))
                     .when(open, |el| {
-                        el.child(div().id("draft-body").max_h(px(360.)).overflow_y_scroll().p(px(10.)).bg(t.panel_2).rounded(px(3.)).font_family(MONO).text_size(px(12.)).child(draft.body.clone()))
+                        el.child(div().id("draft-body").max_h(px(360.)).overflow_y_scroll().p(px(10.)).bg(t.panel_2).rounded(px(widgets::R_SMALL)).font_family(MONO).text_size(px(12.)).child(draft.body.clone()))
                     })
                     .child(
                         div()
@@ -377,7 +377,7 @@ impl Shell {
                     this.save_note(cx);
                     cx.notify();
                 }))
-                .child(div().flex_1().min_w_0().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(self.learn.input.clone()))
+                .child(div().flex_1().min_w_0().rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(self.learn.input.clone()))
                 .child(primary(t, "note-save", if changing { "Save change" } else { "Remember" }, typed).on_click(cx.listener(|this, _, _, cx| {
                     this.save_note(cx);
                     cx.notify();

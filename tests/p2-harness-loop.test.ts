@@ -120,6 +120,21 @@ describe("agent loop recovery", () => {
     assert.match(toolMessages().at(-1)!.content, /^word word/);
   });
 
+  it("summarises a long conversation when another model takes over, and leaves a short one alone", async () => {
+    const said = (words: number) => Array.from({ length: 6 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: `part ${i} ${"word ".repeat(words)}` })) as AgentRunOptions["history"];
+    const long = run([say("Goal: ship. Decided: use sqlite."), say("done")], { history: said(2000), contextLimit: 128_000, switched: true });
+    await long.result;
+    assert.ok(long.events.some((e) => e.type === "context.compacted"));
+    assert.match(JSON.stringify(requests[1].messages), /Decided: use sqlite/);
+    const read = JSON.stringify(requests[1].messages);
+    assert.ok(!read.includes("part 0 word") && read.includes("part 5 word"), "old parts are summarised, the newest stay word for word");
+    const same = run([say("done")], { history: said(2000), contextLimit: 128_000 });
+    await same.result;
+    const short = run([say("done")], { history: said(20), contextLimit: 128_000, switched: true });
+    await short.result;
+    assert.ok(![...same.events, ...short.events].some((e) => e.type === "context.compacted"));
+  });
+
   it("recovers once when the provider says the context is too long", async () => {
     fs.writeFileSync(path.join(root, "big.txt"), "word ".repeat(1500));
     const overflow = { status: 502, text: "provider returned 400: maximum context length exceeded" };

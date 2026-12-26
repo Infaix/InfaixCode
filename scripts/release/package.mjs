@@ -9,6 +9,8 @@
 //   --skip-build        use the programs that are built already
 //   --collect           stop after dist/app, without needing a key
 //   --from-app          go on from a dist/app of another job: checks it against this checkout, then makes and signs
+//   --unsigned          stop after the installer, without needing a key
+//   --sign              only sign the installer that --unsigned made. Starts no other program
 //   --app-id <name>     install under another name, for trying it out beside a real copy
 //   --public-key <file> --notes <file>           instead of the ones in the repository, for tests
 //
@@ -19,6 +21,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -38,6 +41,9 @@ const WANTED = [
   /^packages\/store\/migrations\//,
   /^packaging\/windows\/path\.ps1$/,
 ];
+
+/** Not in the checkout: that can be on a USB stick, where Windows may refuse cargo's folder and a build takes far longer. */
+export const buildFolder = () => path.resolve(process.env.CARGO_TARGET_DIR || path.join(os.tmpdir(), "infaixcode-build"));
 
 export const wanted = (file) => WANTED.some((rule) => rule.test(file));
 
@@ -241,11 +247,19 @@ function signFile(file) {
   if (done.status !== 0) throw new Error(`${path.basename(file)} could not be signed with INFAIX_SIGN_COMMAND`);
 }
 
-function updateKeys(test, publicFile, publicOnly) {
+/** Out of the environment at once, so that no program we start (cargo, NSIS, signtool) gets the key. */
+export function takeKey(env = process.env) {
+  const { INFAIX_UPDATE_KEY: text, INFAIX_UPDATE_KEY_FILE: file } = env;
+  delete env.INFAIX_UPDATE_KEY;
+  delete env.INFAIX_UPDATE_KEY_FILE;
+  return { text, file };
+}
+
+function updateKeys(given, test, publicFile, publicOnly) {
   if (test) return {};
   if (!fs.existsSync(publicFile)) throw new Error("There is no update key yet. Make one with: npm run release:key. To only try the installer, add --test.");
   if (publicOnly) return {};
-  const text = process.env.INFAIX_UPDATE_KEY ?? (process.env.INFAIX_UPDATE_KEY_FILE && fs.readFileSync(process.env.INFAIX_UPDATE_KEY_FILE, "utf8"));
+  const text = given.text ?? (given.file && fs.readFileSync(given.file, "utf8"));
   if (!text) throw new Error("The private update key is missing. Set INFAIX_UPDATE_KEY_FILE to where it is. To only try the installer, add --test.");
   let secret;
   try {
@@ -267,8 +281,18 @@ export function pack({ out, app, version, appId, lines, keys, quick = false }) {
   if (process.env.INFAIX_SIGN_COMMAND) defines.SIGN = process.env.INFAIX_SIGN_COMMAND;
   if (fs.existsSync(path.join(ROOT, "LICENSE"))) defines.LICENSE_FILE = path.join(ROOT, "LICENSE");
   const made = spawnSync(makensis(), ["/V2", "/WX", "/INPUTCHARSET", "UTF8", ...Object.entries(defines).map(([name, value]) => `/D${name}=${value}`), path.join(ROOT, "packaging/windows/installer.nsi")], { stdio: ["ignore", "inherit", "inherit"] });
-  if (made.status !== 0) throw new Error("NSIS did not make the installer");
+  if (made.status !== 0) {
+    // Half an installer must never be there for --sign to find.
+    fs.rmSync(setup, { force: true });
+    throw new Error("NSIS did not make the installer");
+  }
   signFile(setup);
+  return describe({ out, version, lines, keys });
+}
+
+/** update.json, its signature and the checksums for an installer that is there. */
+export function describe({ out, version, lines, keys }) {
+  const setup = path.join(out, `InfaixCode-Setup-${version}.exe`);
   const text = Buffer.from(`${JSON.stringify(manifest(version, setup, lines), null, 2)}\n`);
   fs.writeFileSync(path.join(out, "update.json"), text);
   const files = [path.basename(setup), "update.json"];
@@ -283,27 +307,29 @@ export function pack({ out, app, version, appId, lines, keys, quick = false }) {
 }
 
 function main() {
-  const { values } = parseArgs({ options: { out: { type: "string" }, "build-only": { type: "boolean" }, "skip-build": { type: "boolean" }, collect: { type: "boolean" }, "from-app": { type: "boolean" }, test: { type: "boolean" }, "app-id": { type: "string" }, "public-key": { type: "string" }, notes: { type: "string" } } });
+  const given = takeKey();
+  const { values } = parseArgs({ options: { out: { type: "string" }, "build-only": { type: "boolean" }, "skip-build": { type: "boolean" }, collect: { type: "boolean" }, "from-app": { type: "boolean" }, unsigned: { type: "boolean" }, sign: { type: "boolean" }, test: { type: "boolean" }, "app-id": { type: "string" }, "public-key": { type: "string" }, notes: { type: "string" } } });
   if (process.platform !== "win32" || process.arch !== "x64") throw new Error("The Windows installer is built on 64-bit Windows.");
   const appId = values["app-id"] ?? "InfaixCode";
   if (!/^[A-Za-z][A-Za-z0-9]{2,30}$/.test(appId)) throw new Error("--app-id takes only letters and digits");
   const version = agreed();
-  const target = path.resolve(process.env.CARGO_TARGET_DIR || path.join(ROOT, "target/package"));
+  const target = buildFolder();
   if (values["build-only"]) return build(target);
   const publicFile = path.resolve(values["public-key"] ?? path.join(ROOT, "apps/updater/update-key.pub"));
   // All that can be missing is looked for first: the build takes minutes.
-  const keys = updateKeys(values.test, publicFile, values.collect);
+  const keys = updateKeys(given, values.test, publicFile, values.collect || values.unsigned);
   const lines = notes(fs.readFileSync(values.notes ?? path.join(ROOT, "CHANGELOG.md"), "utf8"), version);
+  const out = path.resolve(values.out ?? path.join(ROOT, "dist"));
+  if (values.sign) return finished(describe({ out, version, lines, keys }), keys);
   const node = runtime();
   makensis();
   if (!fs.existsSync(path.join(ROOT, "LICENSE"))) say("Note: the repository has no LICENSE file, so the installer shows none.");
 
-  const out = path.resolve(values.out ?? path.join(ROOT, "dist"));
   const app = path.join(out, "app");
   if (values["from-app"]) {
     sameAsSource(app, publicFile);
     for (const name of PROGRAMS) signFile(path.join(app, name));
-    return finished(pack({ out, app, version, appId, lines, keys }), keys);
+    return finished(pack({ out, app, version, appId, lines, keys }), keys, values.unsigned);
   }
   if (!values["skip-build"]) build(target);
   const built = programs(target);
@@ -312,11 +338,11 @@ function main() {
   if (values.collect) return;
   for (const name of PROGRAMS) signFile(path.join(app, name));
   say("Making the installer");
-  finished(pack({ out, app, version, appId, lines, keys }), keys);
+  finished(pack({ out, app, version, appId, lines, keys }), keys, values.unsigned);
 }
 
-function finished(setup, keys) {
-  say(`Done: ${setup} (${Math.round(fs.statSync(setup).size / 1e6)} MB)${keys.secret ? "" : ". A test build: it never updates itself, so do not publish it."}`);
+function finished(setup, keys, unsigned) {
+  say(`Done: ${setup} (${Math.round(fs.statSync(setup).size / 1e6)} MB)${keys.secret ? "" : unsigned ? ". Not signed yet: go on with --sign." : ". A test build: it never updates itself, so do not publish it."}`);
   if (!process.env.INFAIX_SIGN_COMMAND) say("It has no Windows certificate, so SmartScreen will warn people at the first start.");
 }
 

@@ -22,6 +22,7 @@ mod diff;
 mod discovery;
 mod editor;
 mod activity;
+mod attach;
 mod flow;
 mod flow_view;
 mod graph;
@@ -50,6 +51,8 @@ mod term;
 mod theme;
 mod transcript_view;
 mod updates;
+mod icons;
+mod market_view;
 mod voice;
 mod widgets;
 mod worker;
@@ -76,7 +79,8 @@ use flow::{Cache, Undo};
 use docks::{Dock, View};
 use image_view::Picture;
 use menubar::{Do, What};
-use voice::{Voice, VoiceMsg, append_phrase};
+use icons::{Icon, icon};
+use voice::{Heard, Voice, VoiceMsg, append_phrase};
 use title_bar::BAR_H;
 use widgets::{bind, DISPLAY, MONO, UI, avatar, ghost, primary, tag, tip};
 use worker::{ChangeRow, Cmd, MissionRow, ModelRow, Msg, SkillRow};
@@ -108,7 +112,7 @@ actions!(
     shell,
     [
         SaveFile, CloseFile, NextFile, PreviousFile, AddSelection, ToggleRail, ToggleAgent, ToggleTerminal, ShowActivity,
-        Submit, ToggleTheme, ShowChat, ShowDev, ShowCowork, ShowMap, ToggleCommands, Dismiss, ToggleMotion, PrevModel, NextModel,
+        Submit, ToggleTheme, ShowChat, ShowDev, ShowCowork, ShowMap, ShowMarket, ToggleCommands, Dismiss, ToggleMotion, PrevModel, NextModel,
         ToggleVoice, QuickOpen, FocusAgent, ShowSettings, ToggleSkills, FocusNext, FocusPrev,
         ChooseModel, StopTurn, Allow, Deny, NewSession, GoBack
     ]
@@ -120,6 +124,7 @@ enum Tab {
     Chat,
     Cowork,
     Map,
+    Market,
     Settings,
 }
 
@@ -229,7 +234,7 @@ impl Render for CardDrag {
             .w(px(252.))
             .px(px(14.))
             .py(px(11.))
-            .rounded(px(4.))
+            .rounded(px(widgets::R_CARD))
             .bg(self.t.panel_2)
             .border_1()
             .border_color(self.t.accent)
@@ -382,6 +387,11 @@ struct Shell {
     voice: Voice,
     voice_state: VoiceState,
     voice_last: String,
+    heard: Heard,
+    /// Files that go along with the next message, and those of the last one until it has arrived.
+    attached: Vec<attach::Attached>,
+    /// The files of the message in `pending`.
+    sent_files: Vec<attach::Attached>,
     skills: Option<Vec<SkillRow>>,
     pinned: Vec<String>,
     skills_open: bool,
@@ -417,7 +427,11 @@ impl Focusable for Shell {
 
 impl Shell {
     fn t(&self) -> Theme {
-        self.custom.unwrap_or(theme(self.skin))
+        match self.custom {
+            Some(custom) => custom,
+            None if self.prefs.glass => theme::see_through(theme(self.skin)),
+            None => theme(self.skin),
+        }
     }
 
     fn id(&mut self) -> u64 {
@@ -619,7 +633,7 @@ impl Shell {
                     self.send_cmd(Cmd::Side { method: "GET", path: "/v1/settings".into(), body: Value::Null, what: "settings".into() });
                     self.send_cmd(Cmd::Usage);
                     self.send_cmd(Cmd::Files { root: self.project_root.clone(), dir: String::new() });
-                    if matches!(self.tab, Tab::Cowork | Tab::Map | Tab::Settings) {
+                    if matches!(self.tab, Tab::Cowork | Tab::Map | Tab::Market | Tab::Settings) {
                         self.load_tab();
                     }
                 }
@@ -826,16 +840,17 @@ impl Shell {
                     self.voice_state = VoiceState::Listening;
                     self.set_status("listening");
                 }
+                VoiceMsg::Level(level) => self.heard.level(level),
+                VoiceMsg::Part(text) => self.heard.part = text,
                 VoiceMsg::Text(phrase) => {
-                    self.voice_last = phrase.clone();
-                    let next = append_phrase(&self.composer.read(cx).text(), &phrase);
-                    self.composer.update(cx, |input, cx| input.set_text(&next, cx));
+                    self.heard.phrase(&phrase);
+                    self.voice_last = phrase;
                 }
                 VoiceMsg::Error(err) => {
-                    self.voice_state = VoiceState::Off;
+                    self.voice_done(cx);
                     self.toast(format!("Voice input stopped: {err}"), Tone::Danger);
                 }
-                VoiceMsg::Stopped => self.voice_state = VoiceState::Off,
+                VoiceMsg::Stopped => self.voice_done(cx),
             }
         }
         changed
@@ -909,7 +924,7 @@ impl Shell {
                 self.live = false;
                 let id = text("during");
                 self.waiting.retain(|(known, _)| *known != id);
-                self.push_line(Who::You, text("text"));
+                self.push_line(Who::You, attach::shown(&text("text")));
             }
             "message.user" => {
                 self.question = None;
@@ -919,10 +934,10 @@ impl Shell {
                 // Already on screen since you pressed Send: the engine's copy confirms it.
                 let mine = if replay { None } else { self.pending.take() };
                 match mine.and_then(|(id, _)| self.lines.iter_mut().find(|line| line.id == id)) {
-                    Some(line) if !line.text.starts_with('/') => line.text = text("text"),
+                    Some(line) if !line.text.starts_with('/') => line.text = attach::shown(&text("text")),
                     Some(_) => {}
                     None => {
-                        self.push_line(Who::You, text("text"));
+                        self.push_line(Who::You, attach::shown(&text("text")));
                     }
                 }
             }
@@ -1132,6 +1147,8 @@ impl Shell {
         let mut back_in_box = false;
         let mut unsent: Option<String> = None;
         if let Some((line, text)) = self.pending.take() {
+            let files = std::mem::take(&mut self.sent_files);
+            self.files_back(files);
             self.lines.retain(|l| l.id != line);
             back_in_box = self.composer.read(cx).text().trim().is_empty();
             unsent = Some(text.clone());
@@ -1175,6 +1192,7 @@ impl Shell {
         self.set_status("sending");
         let line = self.push_line(Who::You, text.clone()).id;
         self.pending = Some((line, text.clone()));
+        self.sent_files.clear();
         if let Some(name) = command {
             let args = text[name.len()..].trim().to_string();
             self.send_cmd(Cmd::Command { session: self.session.clone(), root: self.project_root.clone(), name, args, mode: self.prefs.mode.clone() });
@@ -1183,7 +1201,8 @@ impl Shell {
         self.used_model(&model);
         self.settle_carousel(true);
         let comparing = self.tab == Tab::Chat && !self.chats.rivals.is_empty();
-        let extra = if typed { self.mentioned(&text, cx) } else { String::new() };
+        self.sent_files = std::mem::take(&mut self.attached);
+        let extra = if typed { self.mentioned(&text, cx) } else { String::new() } + &attach::packed(&self.sent_files);
         let mut skills = self.pinned.clone();
         let text = match skill {
             Some((id, say)) => {
@@ -1313,10 +1332,12 @@ impl Shell {
             self.toast(if command { "Commands wait until the agent has finished. It is still in the box." } else { "The agent is just starting or stopping. Your message is still in the box." }, Tone::Info);
             return false;
         };
-        let extra = if typed { self.mentioned(&text, cx) } else { String::new() };
+        let files = attach::packed(&std::mem::take(&mut self.attached));
+        let extra = if typed { self.mentioned(&text, cx) } else { String::new() } + &files;
         let id = self.id();
         self.send_cmd(Cmd::Side { method: "POST", path: format!("/v1/sessions/{session}/steer"), body: json!({ "text": text.clone() + &extra }), what: format!("steer {id}") });
-        self.steering.push((id, session, text));
+        // The files come back with the words if the engine does not take them.
+        self.steering.push((id, session, text + &files));
         true
     }
 
@@ -1346,7 +1367,8 @@ impl Shell {
                 let whole = body["text"].as_str().unwrap_or("");
                 // What was attached goes along again when you send it, so only your own words come back.
                 let own = self.typed.iter().filter(|typed| !typed.is_empty() && whole.starts_with(typed.as_str())).max_by_key(|typed| typed.len()).cloned();
-                let text = own.unwrap_or_else(|| whole.to_string());
+                let (words, files) = attach::split(whole);
+                let text = own.unwrap_or(words) + &attach::packed(&files);
                 if self.session.as_deref() == Some(session) {
                     self.back_in_box(&text, cx);
                 } else {
@@ -1368,8 +1390,10 @@ impl Shell {
 
     /// Before what is typed there now, never over it.
     fn back_in_box(&mut self, text: &str, cx: &mut Context<Self>) {
+        let (text, files) = attach::split(text);
+        self.files_back(files);
         // Once in the box it counts as typed, so words you did not type lose their "@" and "/" first.
-        let text = if self.typed.contains(text) { text.to_string() } else { agent_edits::harmless(text) };
+        let text = if self.typed.contains(&text) { text } else { agent_edits::harmless(&text) };
         self.composer.update(cx, |input, cx| {
             let draft = input.text().to_string();
             input.set_text(&if draft.trim().is_empty() { text } else { format!("{text}\n{draft}") }, cx);
@@ -1384,7 +1408,14 @@ impl Shell {
             return;
         }
         let text = self.composer.read(cx).text().trim().to_string();
+        if self.voice.listening() {
+            // Look at what was heard first.
+            return self.toggle_voice(cx);
+        }
         if text.is_empty() {
+            if !self.attached.is_empty() {
+                self.toast("Say in the box what should happen with the files.", Tone::Info);
+            }
             return;
         }
         self.typed.insert(text.clone());
@@ -1435,12 +1466,24 @@ impl Shell {
         });
     }
 
-    fn toggle_voice(&mut self) {
+    /// The recording is over: what was heard goes into the message box, where you can change it before you send it.
+    fn voice_done(&mut self, cx: &mut Context<Self>) {
+        self.voice_state = VoiceState::Off;
+        let said = std::mem::take(&mut self.heard).whole();
+        if !said.is_empty() {
+            let next = append_phrase(&self.composer.read(cx).text(), &said);
+            self.composer.update(cx, |input, cx| input.set_text(&next, cx));
+            self.refocus = true;
+        }
+    }
+
+    fn toggle_voice(&mut self, cx: &mut Context<Self>) {
         if self.voice.listening() {
             self.voice.stop();
-            self.voice_state = VoiceState::Off;
+            self.voice_done(cx);
             self.set_status("voice off");
         } else {
+            self.heard = Heard::default();
             self.voice_state = VoiceState::Starting;
             self.set_status("starting voice input");
             self.voice.start(&self.prefs.voice_lang);
@@ -1739,6 +1782,10 @@ fn odometer_view(t: &Theme, value: f64) -> gpui::Div {
 
 // ---------- render ----------
 
+pub(crate) fn background(glass: bool) -> gpui::WindowBackgroundAppearance {
+    if glass { gpui::WindowBackgroundAppearance::Blurred } else { gpui::WindowBackgroundAppearance::Opaque }
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Theme wipe: sweep the new ground across, swap the skin under it, then fade it away.
@@ -1763,6 +1810,7 @@ impl Render for Shell {
             Tab::Dev => self.dev_view(&t, window, cx),
             Tab::Cowork => self.cowork_view(&t, cx),
             Tab::Map => self.map_view(&t, cx),
+            Tab::Market => self.market_view(&t, cx),
             Tab::Settings => self.settings_view(&t, cx),
         };
 
@@ -1789,6 +1837,10 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &ShowMap, _, cx| {
                 this.set_tab(Tab::Map);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowMarket, _, cx| {
+                this.set_tab(Tab::Market);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewSession, window, cx| {
@@ -1821,7 +1873,7 @@ impl Render for Shell {
                     return;
                 }
                 let studio = &mut this.studio;
-                let closed = studio.confirm.take().is_some() || studio.moving.take().is_some() || studio.picked_file.take().is_some() || studio.renaming.take().is_some() || studio.asking.take().is_some();
+                let closed = studio.look.take().is_some() || studio.confirm.take().is_some() || studio.moving.take().is_some() || studio.picked_file.take().is_some() || studio.renaming.take().is_some() || studio.asking.take().is_some();
                 if closed || this.space.ask.take().is_some() || std::mem::take(&mut this.space.naming) || this.close_back() {
                     this.focus_main(window, cx);
                     cx.notify();
@@ -1863,7 +1915,7 @@ impl Render for Shell {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleVoice, _, cx| {
-                this.toggle_voice();
+                this.toggle_voice(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &QuickOpen, window, cx| {
@@ -1997,7 +2049,7 @@ impl Render for Shell {
                     .when(peek > 1., |el| {
                         let place = self.back.last().map(|(tab, _)| tab.name()).unwrap_or("");
                         el.child(
-                            div().absolute().left(px(10.)).top(px(14.)).px(px(10.)).py(px(6.)).rounded(px(4.)).bg(t.panel_2).border_1().border_color(t.accent).shadow_md().child(format!("Back to {place}")),
+                            div().absolute().left(px(10.)).top(px(14.)).px(px(10.)).py(px(6.)).rounded(px(widgets::R_CARD)).bg(t.panel_2).border_1().border_color(t.accent).shadow_md().child(format!("Back to {place}")),
                         )
                     })
             })
@@ -2007,6 +2059,7 @@ impl Render for Shell {
             .when(self.model_open, |el| el.child(self.models_sheet(&t, cx)))
             .when(self.space.ask.is_some(), |el| el.child(self.close_dialog(&t, cx)))
             .when(self.back_open(), |el| el.child(self.back_dialog(&t, cx)))
+            .children(self.look_sheet(&t, cx))
             .child(self.status_bar(&t, cx))
             .children(self.move_menu(&t, cx))
             .children(self.file_menu(&t, cx))
@@ -2048,7 +2101,7 @@ impl Shell {
 
     /// The strip on the left edge: the editor is the app, Chat and Cowork stand beside it.
     fn side_tabs(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let tab = |label: &'static str, value: Tab, cx: &mut Context<Self>| {
+        let tab = |label: &'static str, value: Tab, picture: Icon, cx: &mut Context<Self>| {
             let active = self.tab == value;
             let hover_text = t.text;
             let keys = match value {
@@ -2056,24 +2109,29 @@ impl Shell {
                 Tab::Dev => "Code, agents and terminal. Ctrl+1",
                 Tab::Cowork => "Mission loop and board. Ctrl+3",
                 Tab::Map => "Which file refers to which. Ctrl+4",
+                Tab::Market => "Skills, themes and tools to install. Ctrl+5",
                 Tab::Settings => "Profile and settings. Ctrl+,",
             };
             widgets::control(t, label, label)
                 .role(gpui::Role::Tab)
                 .tooltip(tip(t, keys))
                 .w_full()
-                .h(px(48.))
+                .h(px(56.))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .border_l_2()
-                .text_size(px(12.))
-                .bg(if active { t.panel } else { alpha(t.panel, 0.0) })
-                .border_color(if active { t.accent } else { alpha(t.accent, 0.0) })
+                .gap(px(4.))
+                .rounded(px(widgets::R_CARD))
+                .border_1()
+                .text_size(px(11.))
+                .when(active, |el| el.bg(widgets::sheen(t)).shadow_sm())
+                .border_color(if active { t.edge() } else { alpha(t.accent, 0.0) })
                 .text_color(if active { t.text } else { t.muted })
                 .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                 .cursor_pointer()
                 .hover(move |style| style.text_color(hover_text))
+                .child(icon(picture, 20., if active { t.accent } else { t.muted }))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.set_tab(value);
@@ -2084,18 +2142,21 @@ impl Shell {
             .id("side-tabs")
             .role(gpui::Role::TabList)
             .aria_label("Parts of the app")
-            .w(px(64.))
+            .w(px(76.))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
+            .gap(px(4.))
+            .p(px(6.))
             .bg(t.bg_soft)
             .border_r_1()
             .border_color(t.line)
-            .child(tab("Editor", Tab::Dev, cx))
-            .child(tab("Chat", Tab::Chat, cx))
-            .child(tab("Cowork", Tab::Cowork, cx))
-            .child(tab("Map", Tab::Map, cx))
+            .child(tab("Editor", Tab::Dev, Icon::Code, cx))
+            .child(tab("Chat", Tab::Chat, Icon::Chat, cx))
+            .child(tab("Cowork", Tab::Cowork, Icon::Team, cx))
+            .child(tab("Map", Tab::Map, Icon::Graph, cx))
+            .child(tab("Market", Tab::Market, Icon::Store, cx))
             .into_any_element()
     }
 
@@ -2141,7 +2202,7 @@ impl Shell {
                     .h(px(height * (1.0 - close)))
                     .overflow_hidden()
                     .opacity(fade)
-                    .rounded(px(4.))
+                    .rounded(px(widgets::R_CARD))
                     .bg(t.panel_2)
                     .border_1()
                     .border_color(alpha(tone, 0.6))
@@ -2371,7 +2432,7 @@ impl Shell {
                     .aria_label(format!("Use {}", row.label))
                     // Dimmer further out, but still readable.
                     .opacity((1.0 - 0.12 * d.abs()).max(0.0))
-                    .rounded(px(4.))
+                    .rounded(px(widgets::R_CARD))
                     .bg(if selected { t.panel } else { t.bg_soft })
                     .border_1()
                     .border_color(if selected { t.accent } else { t.line })
@@ -2473,7 +2534,7 @@ impl Shell {
             .flex_col()
             .gap(px(8.))
             .p(px(10.))
-            .rounded(px(4.))
+            .rounded(px(widgets::R_CARD))
             .bg(t.bg_soft)
             .border_1()
             .border_color(t.line)
@@ -2509,7 +2570,7 @@ impl Shell {
                     .overflow_hidden()
                     .px(px(12.))
                     .py(px(10.))
-                    .rounded(px(4.))
+                    .rounded(px(widgets::R_CARD))
                     .bg(t.panel)
                     .border_1()
                     .border_color(t.line)
@@ -2585,6 +2646,7 @@ fn main() {
         if let Err(err) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(INTER_TTF), std::borrow::Cow::Borrowed(GROTESK_TTF)]) {
             eprintln!("fonts not loaded: {err}");
         }
+        cx.bind_keys(input::enter_keys());
         cx.bind_keys([
             KeyBinding::new("backspace", input::Backspace, None),
             KeyBinding::new("delete", input::Delete, None),
@@ -2603,8 +2665,6 @@ fn main() {
             KeyBinding::new("down", input::Down, None),
             KeyBinding::new("shift-up", input::SelectUp, None),
             KeyBinding::new("shift-down", input::SelectDown, None),
-            KeyBinding::new("shift-enter", input::Newline, Some("TextInput")),
-            KeyBinding::new("enter", Submit, Some("TextInput")),
             bind("mod-shift-n", NewSession, None),
             // Option with an arrow moves by word on a Mac.
             KeyBinding::new(if cfg!(target_os = "macos") { "cmd-alt-left" } else { "alt-left" }, GoBack, None),
@@ -2642,6 +2702,7 @@ fn main() {
             KeyBinding::new("shift-alt-enter", Do(What::Settle(false)), None),
             bind("mod-3", ShowCowork, None),
             bind("mod-4", ShowMap, None),
+            bind("mod-5", ShowMarket, None),
             bind("mod-k", ToggleCommands, None),
             KeyBinding::new("escape", Dismiss, None),
             bind("mod-m", ToggleMotion, None),
@@ -2676,6 +2737,7 @@ fn main() {
                 // Below this the three Dev columns no longer fit.
                 window_min_size: Some(size(px(1040.0), px(640.0))),
                 titlebar: Some(gpui::TitlebarOptions { title: Some("InfaixCode".into()), appears_transparent: true, traffic_light_position: Some(point(px(12.), px(12.))) }),
+                window_background: background(prefs.glass),
                 ..Default::default()
             },
             move |window, cx| {
@@ -2851,6 +2913,9 @@ fn main() {
                         voice: Voice::new(),
                         voice_state: VoiceState::Off,
                         voice_last: String::new(),
+            heard: Heard::default(),
+            attached: Vec::new(),
+            sent_files: Vec::new(),
                         skills: None,
                         skills_open: false,
                         skill_query,
@@ -3046,6 +3111,9 @@ mod tests {
             voice: Voice::new(),
             voice_state: VoiceState::Off,
             voice_last: String::new(),
+            heard: Heard::default(),
+            attached: Vec::new(),
+            sent_files: Vec::new(),
             skills: None,
             pinned: Vec::new(),
             skills_open: false,
@@ -3290,6 +3358,46 @@ mod tests {
             assert!(shell.order.stuck.is_none());
             assert!(shell.lines.iter().any(|line| line.who == Who::You && line.text == order_view::CONTINUE));
             assert!(shell.pending.as_ref().is_some_and(|(_, text)| text == order_view::CONTINUE));
+        });
+    }
+
+    #[gpui::test]
+    fn files_stay_with_their_own_message(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        let sent = |cmds: &std::sync::mpsc::Receiver<Cmd>| {
+            cmds.try_iter().filter_map(|cmd| match cmd { Cmd::Send { text, .. } => Some(text), Cmd::Side { path, body, .. } if path.ends_with("/steer") => body["text"].as_str().map(str::to_string), _ => None }).last().unwrap()
+        };
+        let file = |name: &str| attach::Attached { path: name.into(), name: name.into(), text: "inside".into() };
+        shell.update(cx, |shell, cx| {
+            shell.tab = Tab::Chat;
+            shell.session = Some("s1".into());
+            shell.models = vec![model_row("p/m1", "M1")];
+            shell.typed.extend(["fix this".to_string(), "more".into()]);
+            // Refused: words and file are back, and go out together the next time.
+            shell.attached = vec![file("a.txt")];
+            assert!(shell.send_text("fix this".into(), cx) && shell.attached.is_empty());
+            assert!(sent(&cmds).contains("[Attached file: a.txt]"));
+            shell.send_failed(Some("s1".into()), "offline".into(), cx);
+            assert_eq!(shell.attached.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+            assert!(shell.send_text("fix this".into(), cx));
+            let whole = sent(&cmds);
+            shell.ingest(&json!({ "type": "message.user", "sessionId": "s1", "payload": { "text": whole } }), false);
+            // While it works: refused with a file, and both come back.
+            shell.attached = vec![file("b.txt")];
+            assert!(shell.send_text("more".into(), cx));
+            assert!(sent(&cmds).contains("b.txt"));
+            let id = shell.steering[0].0.to_string();
+            shell.steer_answer(&id, Err("the agent is not working any more (409)".into()));
+            let back = shell.returned.remove("s1").unwrap();
+            shell.composer.update(cx, |input, cx| input.set_text("", cx));
+            shell.back_in_box(&back, cx);
+            assert_eq!((shell.composer.read(cx).text().to_string(), shell.attached.len(), shell.attached[0].name.as_str()), ("more".into(), 1, "b.txt"));
+            // The same words again, without a file: no file from before.
+            shell.attached.clear();
+            shell.running.clear();
+            shell.starting = false;
+            assert!(shell.send_text("fix this".into(), cx));
+            assert!(!sent(&cmds).contains("Attached file"));
         });
     }
 

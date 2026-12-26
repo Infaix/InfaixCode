@@ -21,7 +21,9 @@ One brand palette everywhere: the desktop app, the CLI and the browser UI. Cedri
 - fill `#9146ff` (--purple) for the one primary action, white text 4.7:1; accent `#b36bff` (--highlight) for focus, links, the active tab
 - ok `#7ee2b0`, danger `#e09999`
 - Light skin: pale violet ground `#f6f4fa`, ink `#16131d`, fill and accent `#6d2ee0`. Every control and text field follows the skin.
-- Radius: 2 to 4 px like the site, full circles only for avatars, switches and radio dots.
+- Radius: 8 px for controls, 12 px for cards and sheets, full circles only for avatars, switches and radio dots. Cedric asked for rounded corners (2026-12-26); the browser UI and the CLI keep the site's 2 to 4 px.
+- Glass (desktop): asked for by Cedric on 2026-12-26, so it overrides the usual limit on glass. The window is blurred by the system and the ground covers 90 percent of it. Cards, controls and the primary button carry one soft top-to-bottom sheen in solid colours, so text never sits on something see-through. `theme.rs` has a contrast test for the worst case behind the window. Settings, Appearance turns it off; installed themes stay solid.
+- Icons (desktop): drawn in `icons.rs`, one line weight, only where the picture is a common sign (attach, microphone, the five parts of the app). The side strip keeps its words.
 
 Browser themes: Infaix dark (default, `brand`), Infaix light (`sky`), Studio, Ocean, Tree, City, Cyberpunk, Gaming. Every theme sets ground, panel, text, muted, accent, fill, ok, danger, and code background. The theme picker must work in every shipped theme.
 
@@ -57,7 +59,7 @@ Cedric asked for an OpenCode-like layout with a massive INFAIXCODE in the logo's
 
 ## Editor, Cowork and Activity (desktop)
 
-- **Side strip:** Editor, Chat, Cowork on the left edge, in words. The editor is the app; the other two stand beside it. Cedric asked for Cursor's arrangement with these two added.
+- **Side strip:** Editor, Chat, Cowork, Map and Market on the left edge, an icon over the word. The editor is the app; the other two stand beside it. Cedric asked for Cursor's arrangement with these two added.
 - **Title bar:** 40 px, part of the app: logo, menus, folder, panel buttons, profile and window buttons in one row, so no height goes to an empty system bar. The free space between them drags the window.
 - **Steps** read like sentences ("Read src/a.rs"). Two or more finished steps fold into one line; a failure shows in red words, also when folded.
 - **Edges** of anything you can press are brighter than dividing lines and reach 3:1 (`Theme::edge`).
@@ -114,7 +116,9 @@ No em dash. No marketing buzzwords. Buttons name the action: Save key, Open fold
 - Replies are formatted (headings, lists, tables, code with Copy). Links show their address next to the label, so a label cannot hide where it goes.
 - A tool call is one row with its command or path. It opens on click to the full output.
 - New text scrolls the view only while you are at the end. Otherwise a Jump to latest button appears.
-- Send becomes Stop while a turn runs. The message box grows to eight rows, Shift+Enter adds a line.
+- Send becomes Stop while a turn runs. The message box grows to eight rows. Enter adds a line, Ctrl+Enter or the button sends, and the box says so.
+- Attached files are chips above the message box with their size and a remove button. In the transcript a message names its files and does not print them.
+- While you speak, bars show the loudness and the words so far run in a quiet line that fades at its left edge. Stop puts the text in the box to check. It never sends by itself.
 - A list that fails to load says why and offers Try again. Loading and failed never look the same.
 
 ## Feedback and movement

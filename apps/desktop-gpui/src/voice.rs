@@ -9,6 +9,10 @@ use std::thread;
 
 pub enum VoiceMsg {
     Listening,
+    /// How loud it is, 0 to 1.
+    Level(f32),
+    /// What the last words sound like so far. It still changes.
+    Part(String),
     Text(String),
     Error(String),
     Stopped,
@@ -24,19 +28,37 @@ pub struct Voice {
 
 const SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
+function Say($text) { [Console]::Out.WriteLine($text); [Console]::Out.Flush() }
 try {
+  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
   Add-Type -AssemblyName System.Speech
   $culture = [System.Globalization.CultureInfo]::new($env:INFAIX_VOICE_LANG)
   $engine = [System.Speech.Recognition.SpeechRecognitionEngine]::new($culture)
   $engine.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
   $engine.SetInputToDefaultAudioDevice()
-  [Console]::Out.WriteLine('READY'); [Console]::Out.Flush()
+  Register-ObjectEvent $engine SpeechHypothesized -SourceIdentifier PART
+  Register-ObjectEvent $engine SpeechRecognized -SourceIdentifier TEXT
+  Register-ObjectEvent $engine RecognizeCompleted -SourceIdentifier END
+  $engine.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
+  Say 'READY'
+  $last = 0
   while ($true) {
-    $result = $engine.Recognize([TimeSpan]::FromSeconds(20))
-    if ($result -and $result.Text) { [Console]::Out.WriteLine('TEXT ' + $result.Text); [Console]::Out.Flush() }
+    foreach ($event in @(Get-Event)) {
+      Remove-Event -EventIdentifier $event.EventIdentifier
+      $said = $event.SourceEventArgs
+      switch ($event.SourceIdentifier) {
+        'PART' { Say ('PART ' + $said.Result.Text) }
+        'TEXT' { Say ('TEXT ' + $said.Result.Text) }
+        'END' { if ($said.Error) { throw $said.Error }; exit }
+      }
+    }
+    $level = $engine.AudioLevel
+    if ($level -or $last) { Say ('LEVEL ' + $level) }
+    $last = $level
+    Start-Sleep -Milliseconds 60
   }
 } catch {
-  [Console]::Out.WriteLine('ERROR ' + $_.Exception.Message); [Console]::Out.Flush()
+  Say ('ERROR ' + $_.Exception.Message)
 }
 "#;
 
@@ -96,6 +118,10 @@ impl Voice {
                 let Ok(line) = line else { break };
                 let msg = if line == "READY" {
                     VoiceMsg::Listening
+                } else if let Some(level) = line.strip_prefix("LEVEL ") {
+                    VoiceMsg::Level(level.trim().parse::<f32>().unwrap_or(0.) / 100.)
+                } else if let Some(text) = line.strip_prefix("PART ") {
+                    VoiceMsg::Part(text.trim().to_string())
                 } else if let Some(text) = line.strip_prefix("TEXT ") {
                     VoiceMsg::Text(text.trim().to_string())
                 } else if let Some(err) = line.strip_prefix("ERROR ") {
@@ -129,6 +155,36 @@ impl Voice {
             self.stop();
         }
         msgs
+    }
+}
+
+/// What was said since you pressed the microphone. It stays out of the message box until you stop.
+#[derive(Default)]
+pub struct Heard {
+    pub text: String,
+    pub part: String,
+    pub levels: std::collections::VecDeque<f32>,
+}
+
+/// Bars of the sound picture.
+pub const BARS: usize = 48;
+
+impl Heard {
+    pub fn level(&mut self, level: f32) {
+        self.levels.push_back(level.clamp(0., 1.));
+        while self.levels.len() > BARS {
+            self.levels.pop_front();
+        }
+    }
+
+    pub fn phrase(&mut self, text: &str) {
+        self.text = append_phrase(&self.text, text);
+        self.part.clear();
+    }
+
+    /// Everything, with the words that were still being worked out.
+    pub fn whole(&self) -> String {
+        append_phrase(&self.text, &self.part)
     }
 }
 
@@ -177,7 +233,18 @@ pub fn append_phrase(current: &str, phrase: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_phrase, encoded_command};
+    use super::{BARS, Heard, append_phrase, encoded_command};
+
+    #[test]
+    fn keeps_the_last_words_when_you_stop_early() {
+        let mut heard = Heard::default();
+        heard.part = "open the".into();
+        heard.phrase("Open the page.");
+        heard.part = "then run".into();
+        assert_eq!(heard.whole(), "Open the page. Then run");
+        (0..100).for_each(|_| heard.level(3.));
+        assert_eq!((heard.levels.len(), heard.levels[0]), (BARS, 1.));
+    }
 
     #[test]
     fn encodes_utf16le_base64() {

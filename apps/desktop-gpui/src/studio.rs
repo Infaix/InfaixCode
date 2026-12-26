@@ -32,6 +32,12 @@ pub enum Tag {
     BuildState,
     Map,
     Installed,
+    Packs,
+    PackLook,
+    /// Something was installed, switched or removed: what to say when it worked.
+    Pack(&'static str),
+    PacksChecked,
+    Always,
     Found,
     ToolsFound,
     Extension,
@@ -51,6 +57,8 @@ pub(crate) struct Sides {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Shelf {
+    /// Skills and commands from GitHub.
+    Skills,
     Themes,
     Snippets,
     Tools,
@@ -93,6 +101,13 @@ pub(crate) struct Studio {
     pub ext_error: Option<String>,
     pub ext_busy: Option<String>,
     pub installed: Option<Vec<Value>>,
+    /// Extensions from GitHub that are installed.
+    pub packs: Option<Vec<Value>>,
+    /// The repository that is being looked at, and what is in it or why that is not known.
+    pub look: Option<(String, Option<Result<Value, String>>)>,
+    pub checking: bool,
+    /// Skills that go with every message.
+    pub always: Vec<String>,
     snippets: HashMap<String, Vec<Snippet>>,
     // Language servers and suggestions
     pub hub: Hub,
@@ -167,12 +182,16 @@ impl Studio {
             found: None,
             searching: false,
             search_error: None,
-            shelf: Shelf::Themes,
+            shelf: Shelf::Skills,
             ext_query,
             ext_found: None,
             ext_error: None,
             ext_busy: None,
             installed: None,
+            packs: None,
+            look: None,
+            checking: false,
+            always: Vec::new(),
             snippets: HashMap::new(),
             hub: Hub::new(root),
             problems: Default::default(),
@@ -385,11 +404,16 @@ impl Shell {
 
     pub(crate) fn load_shelf(&mut self, cx: &App) {
         let query = self.studio.ext_query.read(cx).text().to_string();
+        // An address or owner/name goes straight to that repository.
+        if self.studio.shelf == Shelf::Skills && query.contains('/') {
+            return self.look_at_repo(query.trim().to_string());
+        }
         self.studio.ext_found = None;
         self.studio.ext_error = None;
         match self.studio.shelf {
             Shelf::Themes => self.ide_get("extensions/search", &[("q", &query), ("category", "Themes")], Tag::Found),
             Shelf::Snippets => self.ide_get("extensions/search", &[("q", &query), ("category", "Snippets")], Tag::Found),
+            Shelf::Skills => self.ide_get("packs/search", &[("q", &query)], Tag::Found),
             Shelf::Tools => self.ide_get("extensions/tools", &[("q", &query)], Tag::ToolsFound),
             Shelf::Installed => self.load_installed(),
         }
@@ -397,11 +421,32 @@ impl Shell {
 
     pub(crate) fn load_installed(&mut self) {
         self.ide_get("extensions", &[], Tag::Installed);
+        self.ide_get("packs", &[], Tag::Packs);
+        self.ide("GET", "/v1/settings".into(), Value::Null, Tag::Always);
     }
 
     pub(crate) fn extension(&mut self, what: &'static str, id: &str, enabled: bool) {
         self.studio.ext_busy = Some(id.to_string());
         self.ide_post(&format!("extensions/{what}"), json!({ "id": id, "enabled": enabled }), Tag::Extension);
+    }
+
+    /// Shows what a repository would add, before anything is installed.
+    pub(crate) fn look_at_repo(&mut self, repo: String) {
+        self.ide_get("packs/look", &[("repo", &repo)], Tag::PackLook);
+        self.studio.look = Some((repo, None));
+    }
+
+    pub(crate) fn pack(&mut self, what: &'static str, id: &str, body: Value, said: &'static str) {
+        self.studio.ext_busy = Some(id.to_string());
+        self.ide_post(&format!("packs/{what}"), body, Tag::Pack(said));
+    }
+
+    pub(crate) fn set_always(&mut self, id: &str, on: bool) {
+        self.studio.always.retain(|known| known != id);
+        if on {
+            self.studio.always.push(id.to_string());
+        }
+        self.ide("PUT", "/v1/settings".into(), json!({ "alwaysSkills": self.studio.always }), Tag::Always);
     }
 
     pub(crate) fn load_usage(&mut self) {
@@ -543,6 +588,33 @@ impl Shell {
                 self.load_marks();
             }
             Tag::Found | Tag::ToolsFound => self.studio.ext_found = Some(body),
+            Tag::Packs => self.studio.packs = body["packs"].as_array().cloned(),
+            Tag::PackLook => {
+                if let Some((_, answer)) = &mut self.studio.look {
+                    *answer = Some(Ok(body));
+                }
+            }
+            Tag::Pack(said) => {
+                self.studio.ext_busy = None;
+                self.studio.look = None;
+                self.toast(said, Tone::Ok);
+                self.load_installed();
+                // New skills and commands show up in the "/" list at once.
+                self.send_cmd(Cmd::Skills { root: self.project_root.clone() });
+                self.send_cmd(Cmd::Commands { root: self.project_root.clone() });
+            }
+            Tag::PacksChecked => {
+                self.studio.checking = false;
+                let failed = body["failed"].as_array().map_or(0, Vec::len);
+                self.studio.packs = body["packs"].as_array().cloned();
+                let fresh = self.studio.packs.iter().flatten().filter(|pack| crate::market_view::newer(pack)).count();
+                match (failed, fresh) {
+                    (0, 0) => self.toast("Everything from GitHub is up to date", Tone::Ok),
+                    (0, fresh) => self.toast(format!("{fresh} {} a newer version", if fresh == 1 { "extension has" } else { "extensions have" }), Tone::Info),
+                    (failed, _) => self.toast(format!("{failed} could not be checked. GitHub may be busy: try again later."), Tone::Danger),
+                }
+            }
+            Tag::Always => self.studio.always = body["alwaysSkills"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
             Tag::Extension => {
                 self.studio.ext_busy = None;
                 self.load_installed();
@@ -635,7 +707,20 @@ impl Shell {
                 self.studio.rewriting = false;
                 self.toast(err, Tone::Danger);
             }
-            Tag::Extension => {
+            Tag::PackLook => {
+                if let Some((_, answer)) = &mut self.studio.look {
+                    *answer = Some(Err(err));
+                }
+            }
+            Tag::PacksChecked => {
+                self.studio.checking = false;
+                self.toast(err, Tone::Danger);
+            }
+            Tag::Always => {
+                self.toast(format!("The setting was not saved: {err}"), Tone::Danger);
+                self.load_installed();
+            }
+            Tag::Extension | Tag::Pack(_) => {
                 self.studio.ext_busy = None;
                 self.toast(err, Tone::Danger);
             }

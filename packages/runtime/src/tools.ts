@@ -202,7 +202,7 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
             try {
               const about = fs.statSync(file);
               // Folders with keys were left out already. That leaves the one key file outside of them, and second names.
-              if ((about.nlink > 1 || path.basename(file).toLowerCase() === "secrets.json") && isSecretPath(file)) return;
+              if ((about.nlink > 1 || path.basename(file).toLowerCase().startsWith("secrets.json")) && isSecretPath(file)) return;
               if (about.size > MAX_SEARCH_BYTES) {
                 skipped += 1;
                 return;

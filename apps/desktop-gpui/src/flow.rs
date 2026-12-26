@@ -51,6 +51,7 @@ impl Tab {
             Tab::Dev => "Editor",
             Tab::Cowork => "Cowork",
             Tab::Map => "Map",
+            Tab::Market => "Marketplace",
             Tab::Settings => "Settings",
         }
     }
@@ -141,7 +142,7 @@ impl Shell {
                     .occlude()
                     .on_mouse_move(drag)
                     .on_mouse_up(MouseButton::Left, drop)
-                    .rounded(px(4.))
+                    .rounded(px(widgets::R_CARD))
                     .bg(t.panel)
                     .border_1()
                     .border_color(t.line)
@@ -239,6 +240,11 @@ impl Shell {
         if tab == Tab::Cowork && matches!(self.engine, Engine::Ready) {
             self.send_cmd(Cmd::Missions);
             self.load_team();
+        }
+        if tab == Tab::Market && self.studio.ext_found.is_none() && matches!(self.engine, Engine::Ready) {
+            self.load_installed();
+            self.studio.shelf = studio::Shelf::Skills;
+            self.ide_get("packs/search", &[("q", "")], studio::Tag::Found);
         }
         if tab == Tab::Map {
             self.load_map();

@@ -338,7 +338,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().flex_1().min_w_0().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(self.local.query.clone()))
+                .child(div().flex_1().min_w_0().rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(self.local.query.clone()))
                 .child(ghost(t, "local-look", if self.local.looking { "Looking" } else { "Look it up" }).flex_none().when(!typed, |el| el.text_color(t.muted)).on_click(cx.listener(|this, _, _, cx| {
                     this.look_up_model(cx);
                     cx.notify();
@@ -352,7 +352,7 @@ impl Shell {
                 div()
                     .mt(px(10.))
                     .p(px(12.))
-                    .rounded(px(4.))
+                    .rounded(px(widgets::R_CARD))
                     .border_1()
                     .border_color(t.line)
                     .flex()

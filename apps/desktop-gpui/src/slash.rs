@@ -386,7 +386,7 @@ impl Shell {
                         .flex()
                         .items_center()
                         .gap(px(10.))
-                        .rounded(px(3.))
+                        .rounded(px(widgets::R_SMALL))
                         .text_size(px(13.))
                         .when(on, |el| el.bg(alpha(t.accent, 0.18)))
                         .hover(move |style| style.bg(hover))

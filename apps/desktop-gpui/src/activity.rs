@@ -326,7 +326,7 @@ impl Shell {
                         cx.notify();
                     }))),
                 )
-                .child(div().p(px(8.)).rounded(px(3.)).bg(t.code).font_family(MONO).text_size(px(12.)).child(text.chars().take(8000).collect::<String>()))
+                .child(div().p(px(8.)).rounded(px(widgets::R_SMALL)).bg(t.code).font_family(MONO).text_size(px(12.)).child(text.chars().take(8000).collect::<String>()))
         };
         // "2026-12-22T11:17:32.921Z" is UTC, and says so.
         let when = step.at.get(..19).map(|at| format!("{} UTC", at.replace('T', " "))).unwrap_or_default();

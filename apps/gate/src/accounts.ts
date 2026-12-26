@@ -72,10 +72,13 @@ function mainProvider(db: DatabaseSync, kind: string): ProviderRow | undefined {
   return listProviders(db).find((row) => row.kind === kind && isHome(kind, row.base_url)) ?? findProviderByKind(db, kind);
 }
 
-/** Keeps a key for one entry. The keys file has one line per kind, which belongs to that kind's own address. */
+/** Keeps a key for one entry, encrypted where the system can. The keys file is the other place: one line per kind. */
 export function storeKey(kind: string, baseUrl: string, keyRef: string, apiKey: string): void {
-  setSecret(keyRef, apiKey);
-  if (!hasHome(kind) || isHome(kind, baseUrl)) writeProviderKeyToFile(kind, apiKey);
+  const sealed = setSecret(keyRef, apiKey);
+  if (hasHome(kind) && !isHome(kind, baseUrl)) return;
+  // The line in the plain file would win over the encrypted key, and anyone could read it.
+  if (sealed) clearProviderKeyInFile(kind);
+  else writeProviderKeyToFile(kind, apiKey);
 }
 
 export function toProviderView(provider: ProviderRow): ProviderPublicView {

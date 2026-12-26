@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { dataPath, infaixHome, isSecretPath } from "#platform";
+import { infaixHome, isSecretPath } from "#platform";
+import { resolveWithin } from "#security";
 
 const MAX_FILE = 20_000;
 const MAX_INSTRUCTION_TEXT = 60_000;
@@ -121,9 +122,9 @@ export function loadSubdirInstructions(
   // Process from root-nearest to leaf (reverse order)
   for (const dir of dirs.reverse()) {
     const infraixPath = path.join(dir, "INFAIX.md");
-    if (!alreadyLoaded.has(infraixPath) && fs.existsSync(infraixPath) && !isSecretPath(infraixPath)) {
+    if (!alreadyLoaded.has(infraixPath) && fs.existsSync(infraixPath)) {
       try {
-        const text = fs.readFileSync(infraixPath, "utf8");
+        const text = fs.readFileSync(resolveWithin(projectRoot, infraixPath), "utf8");
         const relPath = path.relative(normalizedRoot, infraixPath);
         const expanded = expandImports(text.slice(0, MAX_FILE), path.dirname(infraixPath), [normalizedRoot], 4);
         parts.push(`# Instructions from ${relPath}\n${expanded}`);
@@ -154,10 +155,11 @@ export function loadInstructionSet(opts: {
 
   // Your own file may bring in both. One that came with a project gets nothing from your own folder.
   const tryAdd = (filePath: string, scope: InstructionSource["scope"]) => {
-    // It could be a link to a key file.
-    if (!fs.existsSync(filePath) || isSecretPath(filePath)) return false;
+    if (!fs.existsSync(filePath)) return false;
     try {
-      const text = fs.readFileSync(filePath, "utf8");
+      // It could be a link to a key, or in a project to any file on this computer. The text goes to the model provider.
+      if (scope === "user" && isSecretPath(filePath)) return false;
+      const text = fs.readFileSync(scope === "user" ? filePath : resolveWithin(projectDir, filePath), "utf8");
       const relPath = path.relative(opts.projectRoot, filePath);
       const expanded = expandImports(text.slice(0, MAX_FILE), path.dirname(filePath), scope === "user" ? [projectDir, userDir] : [projectDir], 4);
       parts.push(`# Instructions from ${relPath}\n${expanded}`);

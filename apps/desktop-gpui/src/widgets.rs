@@ -1,10 +1,10 @@
 //! Small controls shared by the tabs and the settings page. Each one is a focusable element:
 //! Tab reaches it, Enter or Space clicks it (GPUI's keyboard click), and the focus ring shows
 //! only for keyboard focus. Callers attach the behaviour with `.on_click`.
-use crate::theme::{Theme, alpha};
+use crate::theme::{Theme, alpha, mixed};
 use gpui::{
-    AnyView, App, Context, Div, ElementId, FontWeight, Render, Role, SharedString, Stateful, Toggled, Window, div,
-    prelude::*, px,
+    AnyView, App, Background, Context, Div, ElementId, FontWeight, Render, Role, SharedString, Stateful, Toggled, Window, div,
+    linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
 
 pub const MONO: &str = if cfg!(target_os = "macos") {
@@ -41,6 +41,22 @@ fn shortcut_for(text: &str, mac: bool) -> String {
     out
 }
 
+/// Corners: buttons and fields, then cards and pop-ups.
+pub const R_SMALL: f32 = 8.;
+pub const R_CARD: f32 = 12.;
+
+/// The glass look: a solid ground that is lit from above. Solid, so what is behind never makes text hard to read.
+pub fn sheen(t: &Theme) -> Background {
+    let light = t.bg.r > 0.5;
+    let (top, bottom) = if light { (rgb(0xffffff), mixed(t.panel, t.bg_soft, 0.7)) } else { (mixed(t.panel, t.text, 0.07), mixed(t.panel, t.text, 0.02)) };
+    linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(bottom, 1.))
+}
+
+/// A card made of it.
+pub fn glass(t: &Theme) -> Div {
+    div().rounded(px(R_CARD)).border_1().border_color(mixed(t.line, t.text, 0.08)).bg(sheen(t)).shadow_sm()
+}
+
 pub const DISPLAY: &str = "Space Grotesk";
 pub const UI: &str = "Inter";
 
@@ -64,9 +80,10 @@ pub fn ghost(t: &Theme, id: impl Into<ElementId>, text: impl Into<SharedString>)
     control(t, id, text.clone())
         .px(px(10.))
         .py(px(5.))
-        .rounded(px(3.))
+        .rounded(px(R_SMALL))
         .border_1()
         .border_color(t.edge())
+        .bg(sheen(t))
         .text_size(px(13.))
         .text_color(t.text)
         .hover(move |style| style.bg(hover))
@@ -81,10 +98,11 @@ pub fn primary(t: &Theme, id: impl Into<ElementId>, text: impl Into<SharedString
     control(t, id, text.clone())
         .px(px(14.))
         .py(px(7.))
-        .rounded(px(3.))
+        .rounded(px(R_SMALL))
         .border_1()
         .border_color(if enabled { fill } else { t.line })
-        .bg(if enabled { t.fill } else { t.panel_2 })
+        // Darker below, never lighter above: the white words keep their contrast.
+        .bg(if enabled { linear_gradient(180., linear_color_stop(t.fill, 0.), linear_color_stop(mixed(t.fill, rgb(0x000000), 0.16), 1.)) } else { t.panel_2.into() })
         .text_color(if enabled { t.on_fill } else { t.muted })
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
@@ -130,7 +148,7 @@ pub fn checkbox(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedStri
         .aria_toggled(if checked { Toggled::True } else { Toggled::False })
         .size(px(16.))
         .flex_none()
-        .rounded(px(3.))
+        .rounded(px(R_SMALL))
         .border_1()
         .border_color(if checked { t.fill } else { t.muted })
         .bg(if checked { t.fill } else { alpha(t.panel, 0.0) })
@@ -155,7 +173,7 @@ pub fn radio(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>
         .gap(px(8.))
         .px(px(8.))
         .py(px(5.))
-        .rounded(px(3.))
+        .rounded(px(R_SMALL))
         .border_1()
         .border_color(alpha(t.line, 0.0))
         .hover(move |style| style.bg(hover))
@@ -179,7 +197,7 @@ pub fn step_button(t: &Theme, id: impl Into<ElementId>, label: &'static str, gly
     control(t, id, label)
         .size(px(26.))
         .flex_none()
-        .rounded(px(3.))
+        .rounded(px(R_SMALL))
         .border_1()
         .border_color(t.line)
         .flex()
@@ -195,7 +213,7 @@ pub fn step_button(t: &Theme, id: impl Into<ElementId>, label: &'static str, gly
 pub fn skeleton(t: &Theme, rows: usize) -> Div {
     div().w_full().flex().flex_col().gap(px(14.)).py(px(6.)).children((0..rows).map(|i| {
         let width = [0.82, 0.64, 0.74, 0.55][i % 4];
-        div().h(px(12.)).w(gpui::relative(width)).rounded(px(3.)).bg(t.panel_2)
+        div().h(px(12.)).w(gpui::relative(width)).rounded(px(R_SMALL)).bg(t.panel_2)
     }))
 }
 
@@ -214,7 +232,7 @@ pub fn tag(t: &Theme, text: impl Into<SharedString>, color: gpui::Rgba) -> Div {
     div()
         .px(px(6.))
         .py(px(1.))
-        .rounded(px(2.))
+        .rounded(px(4.))
         .border_1()
         .border_color(alpha(color, 0.5))
         .text_size(px(11.))
@@ -253,7 +271,7 @@ impl Render for Tip {
         div()
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(3.))
+            .rounded(px(R_SMALL))
             .bg(self.t.panel_2)
             .border_1()
             .border_color(self.t.line)

@@ -13,6 +13,7 @@ import { gitAction, gitBranches, gitCommitFiles, gitDiffText, gitHub, gitLines, 
 import type { McpHub } from "./mcp.ts";
 import { findProblems, pickTask, projectTasks } from "./build.ts";
 import type { Jobs } from "./jobs.ts";
+import { checkPacks, enablePack, installPack, listPacks, lookAtPack, removePack, searchPacks } from "./packs.ts";
 import { deleteFile, editFiles, makeFolder, moveFile, replaceInProject, searchProject } from "./search.ts";
 
 export interface IdeDeps extends CompleteDeps {
@@ -158,6 +159,25 @@ export class Ide {
       case "POST extensions/remove":
         this.extensions.remove(text((await readBody()).id));
         return { ok: true };
+      case "GET packs":
+        return { packs: listPacks() };
+      case "GET packs/search":
+        return { packs: await searchPacks(get("q")) };
+      case "GET packs/look":
+        return lookAtPack(get("repo"));
+      case "POST packs/install": {
+        const body = await readBody();
+        return installPack(text(body.id), text(body.commit));
+      }
+      case "POST packs/enable": {
+        const body = await readBody();
+        return enablePack(text(body.id), body.enabled === true);
+      }
+      case "POST packs/remove":
+        removePack(text((await readBody()).id));
+        return { ok: true };
+      case "POST packs/check":
+        return checkPacks();
       case "GET extensions/tools":
         return this.extensions.tools(get("q"), get("cursor"));
       case "POST extensions/tools":

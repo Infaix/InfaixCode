@@ -137,7 +137,7 @@ export async function check(from: Source = source()): Promise<UpdateState> {
   const failed = lastFailure();
   // "failed" makes the app show it at once: people just saw it close and come back.
   if (failed) return { ...blocked(`The last update did not finish: ${failed} Your version keeps working. Check for updates to try again.`), failed: true };
-  if (!from.key) return blocked("This copy was built without an update key, so it cannot tell which releases are genuine. Download new versions from the InfaixCode page on GitHub.");
+  if (!from.key) return blocked("This is a test copy without an update key, so it cannot update itself. Install a released version over it to get updates. Your data stays.");
   let found: Awaited<ReturnType<typeof fetchManifest>>;
   try {
     found = await fetchManifest(from, from.key);

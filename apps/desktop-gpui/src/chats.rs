@@ -207,7 +207,7 @@ impl Shell {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(div().flex_none().mx(px(10.)).mb(px(6.)).rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(self.chats.query.clone()))
+            .child(div().flex_none().mx(px(10.)).mb(px(6.)).rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(self.chats.query.clone()))
             .when(self.load_errors.contains_key("sessions"), |el| {
                 el.child(
                     div().px(px(14.)).pb(px(8.)).flex().items_center().justify_between().text_size(px(12.)).text_color(t.danger).child("Showing the last known list.").child(ghost(t, "sessions-again", "Try again").on_click(cx.listener(|this, _, _, cx| {
@@ -284,7 +284,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(3.))
+                .rounded(px(widgets::R_SMALL))
                 .border_1()
                 .border_color(alpha(t.line, 0.))
                 .text_size(px(12.))
@@ -361,7 +361,7 @@ impl Shell {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().flex_1().max_w(px(420.)).rounded(px(3.)).border_1().border_color(t.accent).overflow_hidden().child(self.chats.title.clone()))
+                .child(div().flex_1().max_w(px(420.)).rounded(px(widgets::R_SMALL)).border_1().border_color(t.accent).overflow_hidden().child(self.chats.title.clone()))
                 .child(small("title-save", "Save name", "Enter").on_click(cx.listener(|this, _, _, cx| {
                     this.save_title(cx);
                     cx.notify();

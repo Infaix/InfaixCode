@@ -625,7 +625,7 @@ impl Shell {
                     .h(px(22.))
                     .flex()
                     .items_center()
-                    .rounded(px(3.))
+                    .rounded(px(widgets::R_SMALL))
                     .border_1()
                     .border_color(alpha(t.line, 0.))
                     .child(canvas(move |bounds, _, cx| {
@@ -683,7 +683,7 @@ impl Shell {
             .overflow_y_scroll()
             .occlude()
             .p(px(12.))
-            .rounded(px(4.))
+            .rounded(px(widgets::R_CARD))
             .border_1()
             .border_color(t.line)
             .bg(t.panel)
@@ -743,7 +743,7 @@ impl Shell {
         let small = |id: &'static str, text: &'static str| ghost(t, id, text).px(px(8.)).py(px(3.)).text_size(px(12.));
         let title = |text: String| div().px(px(12.)).pt(px(12.)).pb(px(4.)).text_size(px(12.)).text_color(t.muted).child(text);
         let mut side = div().id("map-side").w(px(SIDE)).h_full().flex_none().flex().flex_col().bg(t.bg_soft).border_r_1().border_color(t.line).child(
-            div().p(px(10.)).child(div().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(map.query.clone())),
+            div().p(px(10.)).child(div().rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(map.query.clone())),
         );
         let mut list = div().id("map-list").flex_1().min_h_0().overflow_y_scroll().pb(px(12.));
         if let Some(id) = map.picked {
@@ -941,7 +941,7 @@ impl Shell {
                         }))
                     })
                     .when(!legend.is_empty(), |el| {
-                        el.child(div().absolute().left(px(12.)).bottom(px(12.)).p(px(8.)).rounded(px(4.)).bg(alpha(t.panel, 0.92)).flex().flex_col().gap(px(3.)).text_size(px(12.)).children(legend.into_iter().map(|(name, color)| {
+                        el.child(div().absolute().left(px(12.)).bottom(px(12.)).p(px(8.)).rounded(px(widgets::R_CARD)).bg(alpha(t.panel, 0.92)).flex().flex_col().gap(px(3.)).text_size(px(12.)).children(legend.into_iter().map(|(name, color)| {
                             div().flex().items_center().gap(px(6.)).child(div().size(px(8.)).rounded_full().bg(color)).child(name)
                         })))
                     })

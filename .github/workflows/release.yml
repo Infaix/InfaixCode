@@ -80,8 +80,11 @@ jobs:
           path: dist/app
       - name: Install NSIS
         run: choco install nsis --version=3.11.0 --yes --no-progress --allow-downgrade
-      - name: Make and sign the installer
-        run: npm run package:windows -- --from-app
+      - name: Make the installer
+        run: npm run package:windows -- --from-app --unsigned
+      # Only this step has the key, and it starts no other program.
+      - name: Sign the update file
+        run: node scripts/release/package.mjs --sign
         env:
           INFAIX_UPDATE_KEY: ${{ secrets.INFAIX_UPDATE_KEY }}
       - name: Make the draft release

@@ -8,7 +8,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { manifest, pack, programs, runtime, stage } from "./package.mjs";
+import { buildFolder, manifest, pack, programs, runtime, stage } from "./package.mjs";
 import { ROOT, agreed } from "./version.mjs";
 
 const APP_ID = "InfaixCodeTest";
@@ -60,7 +60,7 @@ try {
   const keys = { secret: pair.privateKey, open: pair.publicKey };
   const key = path.join(dir, "key.pub");
   fs.writeFileSync(key, pair.publicKey.export({ type: "spki", format: "pem" }));
-  const built = programs(path.resolve(process.env.CARGO_TARGET_DIR || path.join(ROOT, "target/package")));
+  const built = programs(buildFolder());
   const make = (version) => {
     const out = path.join(dir, version);
     const files = path.join(out, "app");

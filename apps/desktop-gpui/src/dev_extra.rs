@@ -115,7 +115,7 @@ impl Shell {
                             .p(px(10.))
                             .border_b_1()
                             .border_color(t.line)
-                            .child(div().rounded(px(3.)).border_1().border_color(t.accent).overflow_hidden().child(self.quick_input.clone())),
+                            .child(div().rounded(px(widgets::R_SMALL)).border_1().border_color(t.accent).overflow_hidden().child(self.quick_input.clone())),
                     )
                     .child(div().id("quick-list").flex_1().overflow_y_scroll().child(list))
                     .child(
@@ -398,7 +398,7 @@ impl Shell {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(div().rounded(px(3.)).border_1().border_color(t.accent).overflow_hidden().child(self.new_file_input.clone()))
+                        .child(div().rounded(px(widgets::R_SMALL)).border_1().border_color(t.accent).overflow_hidden().child(self.new_file_input.clone()))
                         .child(div().text_size(px(11.)).text_color(t.muted).child(if self.studio.folder { "Enter creates the folder." } else { "Enter creates the file. Folders in the path are made too." })),
                 )
             })
@@ -443,7 +443,7 @@ impl Shell {
                     .child(
                         control(t, SharedString::from(format!("tab-close-{id}")), format!("Close {path}"))
                             .size(px(18.))
-                            .rounded(px(3.))
+                            .rounded(px(widgets::R_SMALL))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -638,7 +638,7 @@ impl Shell {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(3.))
+                            .rounded(px(widgets::R_SMALL))
                             .text_color(t.muted)
                             .hover(move |style| style.bg(hover).text_color(bright))
                             .tooltip(tip(t, "Delete this agent and its chat. You can undo it for a moment"))
@@ -657,7 +657,7 @@ impl Shell {
                     })),
             );
         }
-        let mut modes = div().flex().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden();
+        let mut modes = div().flex().rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden();
         for (mode, name, what) in prefs::MODES {
             let on = self.prefs.mode == mode;
             let hover = t.panel;
@@ -732,7 +732,7 @@ impl Shell {
                 el.child(
                     div()
                         .mx(px(10.))
-                        .rounded(px(4.))
+                        .rounded(px(widgets::R_CARD))
                         .border_1()
                         .border_color(t.line)
                         .bg(t.bg_soft)
@@ -804,7 +804,7 @@ impl Shell {
                     .py(px(5.))
                     .child(div().id("terms").role(gpui::Role::TabList).flex_1().min_w_0().flex().gap(px(2.)).overflow_x_scroll().children((0..self.space.terminals.len()).map(|at| {
                         let on = at == self.space.term;
-                        control(t, ("term", at), format!("Terminal {}", at + 1)).role(gpui::Role::Tab).aria_selected(on).flex_none().px(px(8.)).py(px(2.)).rounded(px(3.)).text_size(px(12.)).text_color(if on { t.text } else { t.muted }).when(on, |el| el.bg(t.panel_2)).tooltip(tip(t, "Yours. The agent never types here")).child(format!("{}", at + 1)).on_click(cx.listener(move |this, _, window, cx| {
+                        control(t, ("term", at), format!("Terminal {}", at + 1)).role(gpui::Role::Tab).aria_selected(on).flex_none().px(px(8.)).py(px(2.)).rounded(px(widgets::R_SMALL)).text_size(px(12.)).text_color(if on { t.text } else { t.muted }).when(on, |el| el.bg(t.panel_2)).tooltip(tip(t, "Yours. The agent never types here")).child(format!("{}", at + 1)).on_click(cx.listener(move |this, _, window, cx| {
                             this.space.term = at;
                             window.focus(&this.space.term_focus.clone(), cx);
                             cx.notify();

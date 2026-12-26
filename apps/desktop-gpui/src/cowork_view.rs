@@ -42,7 +42,7 @@ impl Shell {
             .flex_col()
             .gap(px(6.))
             .p(px(10.))
-            .rounded(px(4.))
+            .rounded(px(widgets::R_CARD))
             .bg(if mine { t.panel } else { t.bg_soft })
             .border_1()
             .border_color(if mine { alpha(t.accent, 0.6) } else { t.line })
@@ -108,7 +108,7 @@ impl Shell {
                     .items_center()
                     .gap(px(10.))
                     .child(div().w(px(110.)).text_size(px(12.)).text_color(t.muted).child("Done when"))
-                    .child(div().flex_1().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(self.check_input.clone()))
+                    .child(div().flex_1().rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(self.check_input.clone()))
                     .child(div().text_size(px(12.)).text_color(t.muted).child("Trust folder"))
                     .child(
                         toggle(t, "trust", "Trust this folder so check commands can run", trusted)

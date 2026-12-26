@@ -5,14 +5,14 @@ use crate::diff::Op;
 
 use crate::menubar::What;
 use crate::studio::{Shelf, outline, s};
-use widgets::{control, toggle};
+use widgets::{control, glass, toggle};
 
 fn note(t: &Theme, text: impl Into<SharedString>) -> gpui::Div {
     div().px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(t.muted).child(text.into())
 }
 
 fn field(t: &Theme, input: &Entity<TextInput>) -> gpui::Div {
-    div().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(input.clone())
+    div().rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(input.clone())
 }
 
 pub(crate) fn small(t: &Theme, id: impl Into<gpui::ElementId>, text: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
@@ -35,6 +35,9 @@ impl Shell {
     pub(crate) fn git_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let studio = &self.studio;
         let body = scroller("git").pb(px(16.));
+        if self.trusted.is_none() {
+            return body.child(note(t, "Asking the engine about this folder.")).into_any_element();
+        }
         if self.trusted != Some(true) {
             return body
                 .child(note(t, "Git can run programs that a project brings along, so it only works in folders you trust."))
@@ -45,7 +48,7 @@ impl Shell {
                 .into_any_element();
         }
         let error = studio.git_error.clone().map(|err| {
-            div().mx(px(12.)).my(px(8.)).p(px(8.)).rounded(px(3.)).border_1().border_color(alpha(t.danger, 0.6)).text_size(px(12.)).flex().flex_col().gap(px(6.)).child(div().text_color(t.text).child(err.clone())).child(
+            div().mx(px(12.)).my(px(8.)).p(px(8.)).rounded(px(widgets::R_SMALL)).border_1().border_color(alpha(t.danger, 0.6)).text_size(px(12.)).flex().flex_col().gap(px(6.)).child(div().text_color(t.text).child(err.clone())).child(
                 div()
                     .flex()
                     .gap(px(6.))
@@ -232,7 +235,7 @@ impl Shell {
 
     fn branches_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let studio = &self.studio;
-        let mut out = div().mx(px(12.)).mt(px(8.)).p(px(8.)).rounded(px(3.)).border_1().border_color(t.line).bg(t.panel).flex().flex_col().gap(px(4.));
+        let mut out = div().mx(px(12.)).mt(px(8.)).p(px(8.)).rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).bg(t.panel).flex().flex_col().gap(px(4.));
         out = out.child(
             div()
                 .flex()
@@ -497,6 +500,7 @@ impl Shell {
             "discard" => ("Discard", "A copy is kept, and Undo brings it back."),
             "delete-branch" => ("Delete branch", ""),
             "old-engine" => ("Restart anyway", "It is too old to say whether an agent is working. One that is gets cut off. Your chats and settings stay."),
+            "uninstall" => ("Uninstall", "The app closes and its programs and shortcuts are removed. Your chats, settings and keys stay in the folders .infaix and InfaixCode of your user folder."),
             "publish" => ("Publish", "This uploads every commit of this folder to your GitHub account."),
             _ => ("Go ahead", ""),
         };
@@ -520,7 +524,11 @@ impl Shell {
                     })))
                     .child(primary(t, "confirm-yes", verb, true).on_click(cx.listener(|this, _, _, cx| {
                         if let Some((_, op, body)) = this.studio.confirm.take() {
-                            if op == "old-engine" { this.stop_old_engine(true) } else { this.git(op, body) }
+                            match op {
+                                "old-engine" => this.stop_old_engine(true),
+                                "uninstall" => this.uninstall(cx),
+                                _ => this.git(op, body),
+                            }
                         }
                         cx.notify();
                     }))),
@@ -653,18 +661,20 @@ impl Shell {
     pub(crate) fn extensions_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let studio = &self.studio;
         let mut shelves = div().id("shelves").flex().flex_wrap().gap(px(2.)).role(gpui::Role::RadioGroup).aria_label("Kind of extension");
-        for (shelf, name) in [(Shelf::Themes, "Themes"), (Shelf::Snippets, "Snippets"), (Shelf::Tools, "Agent tools"), (Shelf::Installed, "Installed")] {
+        for (shelf, name) in [(Shelf::Skills, "Skills"), (Shelf::Themes, "Themes"), (Shelf::Snippets, "Snippets"), (Shelf::Tools, "Agent tools"), (Shelf::Installed, "Installed")] {
             shelves = shelves.child(widgets::radio(t, name, name, studio.shelf == shelf).px(px(5.)).on_click(cx.listener(move |this, _, _, cx| {
                 this.studio.shelf = shelf;
                 this.load_shelf(cx);
                 cx.notify();
             })));
         }
+        let wide = self.tab == Tab::Market;
         let about = match studio.shelf {
+            Shelf::Skills => "Skills and commands from GitHub. Search, or paste the address of a repository.",
             Shelf::Themes => "Colour themes made for VS Code, from Open VSX.",
             Shelf::Snippets => "Short words that grow into code, from Open VSX.",
             Shelf::Tools => "Tool servers (MCP) your agents can use, from the public registry. Each one is a program from someone else and starts switched off.",
-            Shelf::Installed => "What you added. Only themes and snippets are used; code inside an extension never runs.",
+            Shelf::Installed => "What you added, and what is always on. Code inside an extension never runs.",
         };
         let top = div()
             .p(px(12.))
@@ -679,30 +689,46 @@ impl Shell {
             .child(shelves)
             .when(studio.shelf != Shelf::Installed, |el| el.child(field(t, &studio.ext_query)))
             .child(div().text_size(px(12.)).text_color(t.muted).child(about));
-        let mut list = scroller("extensions").px(px(12.)).gap(px(8.)).pb(px(16.));
+        let mut list = scroller("extensions").px(px(12.)).gap(px(10.)).pb(px(16.)).when(wide, |el| el.flex_row().flex_wrap().items_start().content_start());
+        // Two beside each other where there is room.
+        let sized = |card: gpui::Div| if wide { card.w(gpui::relative(0.49)) } else { card.w_full() };
         if let Some(err) = &studio.ext_error {
             list = list.child(div().text_size(px(12.)).text_color(t.danger).child(err.clone())).child(div().child(small(t, "ext-retry", "Try again").on_click(cx.listener(|this, _, _, cx| {
                 this.load_shelf(cx);
                 cx.notify();
             }))));
         } else if studio.shelf == Shelf::Installed {
+            list = list.child(self.always_rows(t, cx));
+            if studio.packs.as_ref().is_some_and(|packs| !packs.is_empty()) {
+                list = list.child(div().w_full().flex().child(small(t, "packs-check", if studio.checking { "Asking GitHub" } else { "Check for newer versions" }).on_click(cx.listener(|this, _, _, cx| {
+                    this.check_packs();
+                    cx.notify();
+                }))));
+            }
+            for pack in studio.packs.iter().flatten() {
+                list = list.child(sized(self.pack_card(t, pack, cx)));
+            }
             match &studio.installed {
                 None => list = list.child(widgets::skeleton(t, 4)),
-                Some(rows) if rows.is_empty() => list = list.child(note(t, "Nothing installed yet. Pick Themes or Snippets above.")),
+                Some(rows) if rows.is_empty() && studio.packs.as_ref().is_none_or(Vec::is_empty) => list = list.child(note(t, "Nothing else installed yet. Pick Skills or Themes above.")),
                 Some(rows) => {
                     for row in rows {
-                        list = list.child(self.installed_card(t, row, cx));
+                        list = list.child(sized(self.installed_card(t, row, cx)));
                     }
                 }
             }
         } else {
-            let key = if studio.shelf == Shelf::Tools { "servers" } else { "extensions" };
+            let key = match studio.shelf {
+                Shelf::Tools => "servers",
+                Shelf::Skills => "packs",
+                _ => "extensions",
+            };
             match studio.ext_found.as_ref().map(|found| found[key].as_array().cloned().unwrap_or_default()) {
                 None => list = list.child(widgets::skeleton(t, 6)),
                 Some(rows) if rows.is_empty() => list = list.child(note(t, "Nothing matches that search.")),
                 Some(rows) => {
                     for row in &rows {
-                        list = list.child(self.found_card(t, row, cx));
+                        list = list.child(sized(if studio.shelf == Shelf::Skills { self.repo_card(t, row, cx) } else { self.found_card(t, row, cx) }));
                     }
                 }
             }
@@ -710,7 +736,7 @@ impl Shell {
         div().size_full().flex().flex_col().child(top).child(div().flex_1().min_h_0().child(list)).into_any_element()
     }
 
-    fn found_card(&self, t: &Theme, row: &Value, cx: &mut Context<Self>) -> AnyElement {
+    fn found_card(&self, t: &Theme, row: &Value, cx: &mut Context<Self>) -> gpui::Div {
         let tool = self.studio.shelf == Shelf::Tools;
         let id = s(row, "id").to_string();
         let working = self.studio.ext_busy.as_deref() == Some(&id);
@@ -722,10 +748,8 @@ impl Shell {
         };
         let blocked = row["blocked"].as_str().map(str::to_string);
         let add = id.clone();
-        div()
-            .py(px(8.))
-            .border_b_1()
-            .border_color(t.line)
+        glass(t)
+            .p(px(14.))
             .flex()
             .flex_col()
             .gap(px(3.))
@@ -741,20 +765,17 @@ impl Shell {
                     cx.notify();
                 }))),
             })
-            .into_any_element()
     }
 
-    fn installed_card(&self, t: &Theme, row: &Value, cx: &mut Context<Self>) -> AnyElement {
+    fn installed_card(&self, t: &Theme, row: &Value, cx: &mut Context<Self>) -> gpui::Div {
         let id = s(row, "id").to_string();
         let on = row["enabled"].as_bool() != Some(false);
         let themes = row["themes"].as_array().cloned().unwrap_or_default();
         let snippets = row["snippets"].as_array().map_or(0, Vec::len);
         let unused: Vec<&str> = row["unused"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let (flip, gone) = (id.clone(), id.clone());
-        div()
-            .py(px(8.))
-            .border_b_1()
-            .border_color(t.line)
+        glass(t)
+            .p(px(14.))
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -783,7 +804,6 @@ impl Shell {
                 this.extension("remove", &gone, false);
                 cx.notify();
             }))))
-            .into_any_element()
     }
 
     // ---------- outline, problems ----------

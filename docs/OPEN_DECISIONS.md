@@ -150,7 +150,8 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Issue:** AGENTS.md rule 4 and Doc 04 say provider keys are read only by the gate, from the OS keyring. `packages/platform/src/secrets.ts` stores them in `<data>/secrets.json` with mode 0600, which is advisory on Windows (any process running as the user can read it). Only the gate reads it (gate-only holds), but at-rest protection is weaker than specified. P0-06 verified `@napi-rs/keyring@2.1.2` works on Windows.
 - **Options:** (a) switch to `@napi-rs/keyring` (exact pin, OD-13) with the file as an explicit, warned fallback for headless Linux; (b) keep the file and amend Doc 04.
 - **Recommendation:** (a), together with the OD-18 dependency decision; security-reviewed (prompt C) as a credentials change.
-- **Blocks:** Doc 04 compliance for P1-06; any real provider key use. **Status:** open.
+- **Update 2026-12-26:** Cedric asked for keys to be stored securely. On Windows `secrets.json` now holds values encrypted with DPAPI for the signed-in account (Windows PowerShell, values through stdin), no new dependency. Programs running as the same user can still ask Windows to decrypt them. macOS and Linux still use the 0600 file.
+- **Blocks:** Doc 04 compliance for P1-06; any real provider key use. **Status:** open for macOS and Linux.
 
 ### OD-23 — ADR-018 (Experiential Labs excluded) is stale
 - **Issue:** ADR-018 decided Experiential Labs has no public inference API, so keep a disabled adapter slot. As of 2026-12-19 they ship an OpenAI-compatible API at `https://api.experientiallabs.ai/v1` (keys `xpl_`, `GET /v1/models`, `POST /v1/chat/completions`; docs: https://docs.experientiallabs.ai/docs/quickstart). P2-07 (web) added a native `experiential` adapter and a paste-key card. Architecture Docs 01–07 were not edited (single-writer / AGENTS.md rule 10).
@@ -168,6 +169,7 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 - **Issue:** Doc 04 and AGENTS.md rule 4 say provider keys live in the OS keyring, read only by the gate. OD-22 already records the 0600 `secrets.json` fallback under the hidden data home (`~/.infaix` or `INFAIX_HOME`). Cedric could not find that path and asked (2026-12-21) for a Notepad-editable keys folder, plus paste-in-app. The code now also reads and writes `%USERPROFILE%\InfaixCode\api-keys.env` (or `$INFAIX_HOME/keys/api-keys.env` when isolated). The gate still owns the values; the engine and UI only see the path and whether a kind has a key.
 - **Options:** (a) keep the visible keys file as the human-editable source, with paste-in-app writing the same file; (b) drop the visible file and teach Cedric the hidden `secrets.json` path; (c) move to the OS keyring and keep a visible export.
 - **Recommendation:** (a) until the keyring lands. File mode 0600 is still advisory on Windows.
+- **Update 2026-12-26:** on Windows the file is now a way in, not the store: a key saved in the app is encrypted, and "Read it again" takes over what was typed in the file and empties the line.
 - **Blocks:** FU-01 credentials review must cover the keys file. **Status:** recommended.
 
 ### OD-26 — Native desktop client in GPUI with Chat · Dev · Cowork tabs

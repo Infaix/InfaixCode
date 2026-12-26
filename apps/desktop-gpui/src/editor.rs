@@ -1065,7 +1065,7 @@ impl Editor {
                 None => format!("{n} found"),
             },
         };
-        let boxed = |field: &Entity<TextInput>| div().w(px(220.)).rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(field.clone());
+        let boxed = |field: &Entity<TextInput>| div().w(px(220.)).rounded(px(crate::widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(field.clone());
         div()
             .key_context("FindBar")
             .flex()
@@ -1632,7 +1632,7 @@ impl Editor {
                 .top(at.y)
                 .w(px(420.))
                 .py(px(4.))
-                .rounded(px(4.))
+                .rounded(px(crate::widgets::R_CARD))
                 .bg(t.panel_2)
                 .border_1()
                 .border_color(t.line)
@@ -1684,7 +1684,7 @@ impl Editor {
                 .max_w(px(520.))
                 .px(px(10.))
                 .py(px(7.))
-                .rounded(px(4.))
+                .rounded(px(crate::widgets::R_CARD))
                 .bg(t.panel_2)
                 .border_1()
                 .border_color(t.line)

@@ -17,7 +17,8 @@ export const PROVIDER_ENV: Record<string, string[]> = {
 };
 
 const TEMPLATE = `# InfaixCode API keys
-# Edit this file in Notepad, save, then click Reload keys in the app.
+# You can write a key here, save, and press "Read it again" in the app under Settings, API keys.
+# On Windows the app then keeps it encrypted and empties the line here.
 # One key per line: NAME=value
 # Leave a value empty to skip that provider.
 # Do not share this file. The gate reads it; the app never shows the values.
@@ -211,6 +212,8 @@ function realPath(target: string): string {
   return fs.existsSync(target) || parent === target ? fs.realpathSync.native(target) : path.join(realPath(parent), path.basename(target));
 }
 
+const SAVED_KEYS = /^\.?secrets\.json[^\\/]*$/i;
+
 /** Windows opens "secrets.json::$DATA" as secrets.json, and some programs "secrets.json." as well. */
 const plainPath = (target: string) => (isWindows() ? target.split(path.sep).map((part, index) => (index ? part.split(":")[0].replace(/[. ]+$/, "") : part)).join(path.sep) : target);
 
@@ -226,11 +229,13 @@ export function isSecretPath(target: string): boolean {
     const way = path.relative(realPath(secret), real);
     if (way.split(path.sep)[0] !== ".." && !path.isAbsolute(way)) return true;
   }
+  // Also a damaged one that was set aside, and what a cut-off save leaves behind.
+  if (SAVED_KEYS.test(path.relative(realPath(dataPath()), real))) return true;
   // A hard link is a second name for the same file, so no path gives it away.
   const stat = fs.statSync(real, { bigint: true, throwIfNoEntry: false });
   if (!stat?.isFile() || stat.nlink < 2n) return false;
   const inFolder = (folder: string) => (fs.existsSync(folder) ? fs.readdirSync(folder).map((name) => path.join(folder, name)) : []);
-  return [...inFolder(keysFolder()), ...inFolder(releaseKeyFolder()), ...inFolder(dataPath("run")), dataPath("secrets.json")].some((secret) => {
+  return [...inFolder(keysFolder()), ...inFolder(releaseKeyFolder()), ...inFolder(dataPath("run")), ...inFolder(dataPath()).filter((file) => SAVED_KEYS.test(path.basename(file)))].some((secret) => {
     const other = fs.statSync(secret, { bigint: true, throwIfNoEntry: false });
     return other !== undefined && other.ino === stat.ino && other.dev === stat.dev;
   });

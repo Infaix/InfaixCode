@@ -170,7 +170,7 @@ impl Shell {
             .flex_none()
             .child(row)
             .children(shown.map(|build| {
-                div().id("build-text").mx(px(12.)).mb(px(8.)).max_h(px(260.)).overflow_y_scroll().p(px(10.)).rounded(px(4.)).bg(t.code).border_1().border_color(t.line).font_family(MONO).text_size(px(12.)).child(build.output.clone())
+                div().id("build-text").mx(px(12.)).mb(px(8.)).max_h(px(260.)).overflow_y_scroll().p(px(10.)).rounded(px(widgets::R_CARD)).bg(t.code).border_1().border_color(t.line).font_family(MONO).text_size(px(12.)).child(build.output.clone())
             }))
             .into_any_element()
     }

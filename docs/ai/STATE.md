@@ -39,6 +39,23 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
+### 2026-12-26 (2) — Claude: marketplace, protected keys, attachments, live voice, glass (UNCOMMITTED)
+- Keys: `packages/platform/src/secrets.ts` encrypts with DPAPI on Windows (OD-22, OD-25 updated). A damaged file is set aside, a value Windows will not open is not asked for again for five minutes.
+- Extensions from GitHub: `apps/engine/src/packs.ts` (search, look, install at the commit you looked at, update, remove). Text only: skills and commands. A pack's command runs no shell line, reads no `@file` and picks no model, and never replaces your own command.
+- Always-on skills (`alwaysSkills`): infaix-router, using-superpowers, ponytail; left out for models with less than 32k. Superpowers 7.0.2 is vendored under `apps/engine/skills/third-party`.
+- Model switch: more than 8,000 tokens of history are summarised for the new model. `message.user` now carries the model asked for; the usage record is not used for this (it has another name for the model, and every message would have been summarised).
+- Desktop: `market_view.rs`, `attach.rs`, `icons.rs`, new recording panel in `voice.rs`/`transcript_view.rs`, Ctrl+Enter sends, order favourites / free / all, glass window and rounded corners (DESIGN.md). Web UI: Ctrl+Enter. Installer: the command line app is a named choice, on by default in a fresh install with windows.
+- An independent review found one critical (a pack command could run a shell line without asking), one high (the summary at every message) and more; all fixed with tests where practical. A second one found files that could tag along with a later message of the same words, and set-aside `secrets.json.*` files that agents could read; both fixed with tests, not reviewed again.
+- Not tried: a real microphone (loudness bars), picking a file in the real dialog, real models. Only text files can be attached. Enter still sends in the CLIs: many terminals cannot tell Ctrl+Enter from Enter.
+
+### 2026-12-26 — Claude: two findings of the push review (`28ac532`)
+- **Links out of a project:** a project's instruction files, commands, subagents and skills could be links to any file on the computer, whose text then went to the model provider. They must now lie inside the project (`resolveWithin`). Test in `tests/p2-keys-files.test.ts`; it fails on the old code.
+- **Update key:** `package.mjs` takes the key out of its environment before it starts cargo, NSIS or signtool. On GitHub the installer is made without the key (`--from-app --unsigned`), and a step of its own signs (`--sign`), which starts no other program. A failed NSIS run leaves no half installer. Tried here with a throwaway key; the workflow itself has still never run.
+- **Known, not done:** NSIS comes from Chocolatey, pinned by version but not by our own checksum.
+- **Uninstall button** in Settings, Updates and about. It asks once, closes the app and starts `uninstall.exe /YES`. A copy that was not installed says how to remove it.
+- **Tried in the real window** with a test copy: Update, Restart to finish (1.0.0 to 1.0.1, about 14 seconds), then Uninstall. The chat stayed. The source was a server on this computer, not GitHub, which has no release yet.
+- **Build folder** of `package:windows` is now in `%TEMP%`: cargo was refused its folder on Cedric's USB stick.
+
 ### 2026-12-25 (3) — Claude: Windows installer, release updater, v1.0.0
 - **Built:** version 1.0.0 in one place (`package.json`, `scripts/release/version.mjs`), a per-user NSIS installer with its own Node (`packaging/`, `scripts/release/package.mjs`), an updater for installed copies that takes only releases signed with an Ed25519 key (`apps/updater/src/release.ts`), a release workflow that ends in a draft, and `docs/RELEASING.md`. Checkouts still update through git. Plan: `docs/superpowers/plans/2026-12-25-windows-release.md`.
 - **Tried for real on Windows 11:** `npm run test:installer` installs, updates over HTTP, blocks, cuts off and removes a copy under another name.

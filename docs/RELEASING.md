@@ -55,7 +55,8 @@ start, and people have to press "More info" and "Run anyway". With one, set `INF
    ```
 
 4. The workflow **Release** builds, tests, installs, updates and removes it. A second job on a fresh computer checks the
-   files, signs them and makes a **draft** release. Only that one sees the key.
+   files, signs them and makes a **draft** release. Only its signing step sees the key, and that step starts no other
+   program.
 5. Look at the draft on GitHub, try the installer, and press **Publish release**. From then on installed copies see it.
 
 To make the same files on your own computer instead (NSIS 3 and the Node version in `packaging/node.json` are needed):
@@ -66,6 +67,8 @@ $env:INFAIX_UPDATE_KEY_FILE = "$env:USERPROFILE\InfaixCode-release\update-key.pe
 
 They are then in `dist`. Upload `InfaixCode-Setup-x.y.z.exe`, `update.json`, `update.json.sig` and `SHA256SUMS.txt` to a
 release with the tag `vx.y.z`.
+
+The programs are built in `%TEMP%\infaixcode-build`, or where `CARGO_TARGET_DIR` says.
 
 ## Trying it without a release
 
@@ -99,7 +102,9 @@ To let an installed copy look at another place for updates, set `INFAIX_UPDATE_F
 | What the updater did | `%USERPROFILE%\.infaix\logs\update.log` |
 
 Silent install: `InfaixCode-Setup-1.0.0.exe /S`, with `/D=C:\another folder` as the last thing if you want. Exit code 0
-means installed, 2 means it was not and the old version is still there. Silent uninstall:
+means installed, 2 means it was not and the old version is still there.
+
+People uninstall in the app under Settings, Updates and about, or in Windows under Settings, Apps. Silent uninstall:
 `"%LOCALAPPDATA%\Programs\InfaixCode\uninstall.exe" /S`; exit code 3 means it is still in use.
 
 ## What it needs and what it does not do

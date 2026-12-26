@@ -10,13 +10,13 @@ The engine, spend gate, and worker stay in Node. Provider keys stay in the gate.
 
 | Key | Action |
 |---|---|
-| Enter | Send (Run in the terminal box) |
-| Shift+Enter | New line in the message box |
+| Ctrl+Enter | Send the message (Cmd+Enter on a Mac) |
+| Enter | New line in the message box. In one-line fields and the terminal it confirms |
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Choose a model: search every synced model, or show free ones only |
 | Ctrl+Y / Ctrl+N | Allow / deny the tool call that is waiting |
 | Up / Down | Move in the model and file lists |
-| Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 | Editor / Chat / Cowork / Map |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 / Ctrl+5 | Editor / Chat / Cowork / Map / Marketplace |
 | F10 | Menu bar; arrows and Enter move through it |
 | Ctrl+T | Switch dark and light (wipe) |
 | / | In the message box: commands, their values and skills. Up and Down choose, Tab fills in, Enter runs |

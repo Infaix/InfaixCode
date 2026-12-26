@@ -85,7 +85,7 @@ impl Shell {
                 .aria_selected(on)
                 .px(px(10.))
                 .py(px(4.))
-                .rounded(px(3.))
+                .rounded(px(widgets::R_SMALL))
                 .border_1()
                 .border_color(if on { t.accent } else { t.edge() })
                 .when(on, |el| el.bg(alpha(t.accent, 0.18)))

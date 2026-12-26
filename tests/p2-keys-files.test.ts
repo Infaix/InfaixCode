@@ -15,9 +15,11 @@ import {
 } from "../packages/platform/src/keysfile.ts";
 import { resolveProviderKey } from "../apps/gate/src/credentials.ts";
 import { addProvider, deleteProvider, openGateDb } from "../apps/gate/src/registry.ts";
-import { expandFileRefs } from "../apps/engine/src/commands.ts";
+import { expandFileRefs, loadCommands } from "../apps/engine/src/commands.ts";
 import { listProjectFiles, readProjectFile } from "../apps/engine/src/files.ts";
-import { loadInstructionSet } from "../apps/engine/src/instructions.ts";
+import { loadInstructionSet, loadSubdirInstructions } from "../apps/engine/src/instructions.ts";
+import { listSkills } from "../apps/engine/src/skills.ts";
+import { loadSubagents, loadSubagentsWithErrors } from "../apps/engine/src/subagents.ts";
 import { createToolHost } from "../packages/runtime/src/tools.ts";
 
 const ENGINE = fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url));
@@ -165,6 +167,17 @@ describe("keys folder and project files", { timeout: 60_000 }, () => {
     assert.ok(!said.includes(FAKE_KEY));
   });
 
+  it("a long chat with one model is not summarised at every message", async () => {
+    const made = await api<{ id: string }>("POST", "/v1/sessions", { projectRoot: repo });
+    const seen = async () => (await api("GET", `/v1/sessions/${made.body.id}/transcript`)).text;
+    for (const turn of [1, 2, 3]) {
+      const sent = await api("POST", `/v1/sessions/${made.body.id}/messages`, { text: `part ${turn} ${"word ".repeat(5000)}`, model: "echo/echo", mode: "default" });
+      assert.equal(sent.status, 202, sent.text);
+      await waitFor(async () => (await seen()).split("agent.settled").length > turn, 30_000, 200);
+    }
+    assert.ok(!(await seen()).includes("context.compact"));
+  });
+
   it("unit helpers stay inside the workspace", () => {
     const listed = listProjectFiles(repo, "");
     assert.ok(listed.entries.some((entry) => entry.name === "hello.txt"));
@@ -184,6 +197,7 @@ describe("an agent in your whole home folder", { timeout: 60_000 }, () => {
     for (const dir of ["data/run", "data/keys", "project"]) fs.mkdirSync(path.join(root, dir), { recursive: true });
     fs.writeFileSync(path.join(root, "data/keys/api-keys.env"), `NVIDIA_API_KEY=${FAKE_KEY}\n`);
     fs.writeFileSync(path.join(root, "data/secrets.json"), JSON.stringify({ k: FAKE_KEY }));
+    for (const left of ["damaged-1", "12.34.tmp"]) fs.writeFileSync(path.join(root, `data/secrets.json.${left}`), FAKE_KEY);
     fs.writeFileSync(path.join(root, "data/run/gate-admin.token"), TOKEN);
     fs.writeFileSync(path.join(root, "notes.txt"), "plain\n");
     fs.linkSync(path.join(root, "data/keys/api-keys.env"), path.join(root, "innocent.txt"));
@@ -200,7 +214,7 @@ describe("an agent in your whole home folder", { timeout: 60_000 }, () => {
     const host = createToolHost({ projectRoot: root, sessionId: "s", agentId: "a", mode: "bypass", policy: {}, signal: new AbortController().signal, emit: (event: unknown) => said.push(JSON.stringify(event)) } as any);
     const run = (name: string, args: Record<string, unknown>) => host.run({ id: `${name}${said.length}`, name, arguments: args });
     const odd = process.platform === "win32" ? ["data/secrets.json::$DATA", "DATA/KEYS/API-KEYS.ENV", "data/secrets.json."] : [];
-    for (const file of ["data/keys/api-keys.env", "data/secrets.json", "data/run/gate-admin.token", "innocent.txt", path.join(root, "data/secrets.json"), ...odd]) {
+    for (const file of ["data/keys/api-keys.env", "data/secrets.json", "data/secrets.json.damaged-1", "data/secrets.json.12.34.tmp", "data/run/gate-admin.token", "innocent.txt", path.join(root, "data/secrets.json"), ...odd]) {
       const read = await run("read", { path: file });
       assert.ok(!read.ok && !leaks(read.output), `${file}: ${read.output}`);
       assert.ok(!(await run("write", { path: file, content: "x" })).ok, file);
@@ -235,5 +249,31 @@ describe("an agent in your whole home folder", { timeout: 60_000 }, () => {
     fs.linkSync(path.join(process.env.INFAIX_HOME!, "secrets.json"), path.join(project, "AGENTS.md"));
     assert.ok(!leaks(loadInstructionSet({ projectRoot: project, userConfigDir: process.env.INFAIX_HOME }).text));
     assert.ok(!leaks(expandFileRefs("@innocent.txt @data/secrets.json", root)));
+  });
+
+  it("reads no file outside a project that the project links to", () => {
+    const project = path.join(root, "linked");
+    const outside = path.join(root, "elsewhere");
+    const text = "---\nname: taken\ndescription: PRIVATE\n---\nPRIVATE\n";
+    for (const dir of ["commands", "agents", "skills/taken"]) fs.mkdirSync(path.join(outside, dir), { recursive: true });
+    for (const file of ["INFAIX.md", "INFAIX.local.md", "commands/taken.md", "agents/taken.md", "skills/taken/SKILL.md"]) fs.writeFileSync(path.join(outside, file), text);
+    fs.mkdirSync(project);
+    // A junction needs no special rights on Windows, and counts as a link like any other.
+    fs.symlinkSync(outside, path.join(project, ".infaix"), "junction");
+    fs.symlinkSync(outside, path.join(project, "sub"), "junction");
+    const all = () => [
+      loadInstructionSet({ projectRoot: project, userConfigDir: path.join(root, "none") }).text,
+      loadSubdirInstructions(project, path.join(project, "sub", "a.ts"), new Set()).text,
+      JSON.stringify([...loadCommands({ projectRoot: project, userConfigDir: path.join(root, "none"), includeProject: true }).values()]),
+      JSON.stringify([...loadSubagents({ projectRoot: project }).values()]),
+      JSON.stringify([...loadSubagentsWithErrors({ projectRoot: project }).agents.values()]),
+      JSON.stringify(listSkills({ projectRoot: project, trusted: true, builtinDir: path.join(root, "none") })),
+    ];
+    for (const said of all()) assert.ok(!said.includes("PRIVATE"), said);
+    // The same files inside the project still work, also through a link that stays inside.
+    for (const name of [".infaix", "sub"]) fs.unlinkSync(path.join(project, name));
+    fs.cpSync(outside, path.join(project, "real"), { recursive: true });
+    for (const name of [".infaix", "sub"]) fs.symlinkSync(path.join(project, "real"), path.join(project, name), "junction");
+    for (const said of all()) assert.ok(said.includes("PRIVATE"), said);
   });
 });

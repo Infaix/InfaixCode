@@ -39,14 +39,13 @@ enum Entry {
     Model(usize),
 }
 
-/// Favourites first in the order you gave them, then the ones you used last, then the rest.
-fn arrange(found: &[usize], routes: &[&str], favourites: &[String], recent: &[String]) -> Vec<Entry> {
+/// Favourites first in the order you gave them, then the free ones, then the rest.
+fn arrange(found: &[usize], routes: &[&str], favourites: &[String], free: impl Fn(usize) -> bool) -> Vec<Entry> {
     let pick = |wanted: &[String]| -> Vec<usize> { wanted.iter().filter_map(|route| found.iter().copied().find(|i| routes[*i] == route)).collect() };
     let first = pick(favourites);
-    let second: Vec<usize> = pick(recent).into_iter().filter(|i| !first.contains(i)).collect();
-    let rest: Vec<usize> = found.iter().copied().filter(|i| !first.contains(i) && !second.contains(i)).collect();
+    let (second, rest): (Vec<usize>, Vec<usize>) = found.iter().copied().filter(|i| !first.contains(i)).partition(|i| free(*i));
     let mut out = Vec::new();
-    for (head, part) in [("Favourites", first), ("Recent", second), ("All models", rest)] {
+    for (head, part) in [("Favourites", first), ("Free", second), ("All models", rest)] {
         if !part.is_empty() {
             out.push(Entry::Head(head));
             out.extend(part.into_iter().map(Entry::Model));
@@ -89,7 +88,7 @@ fn price_text(row: &ModelRow) -> String {
     }
 }
 
-/// A line of the dropdown: favourites, recent ones, then every provider under its own name.
+/// A line of the dropdown: favourites, free ones, then every provider under its own name.
 #[derive(Clone, PartialEq, Debug)]
 enum Choice {
     Head(String),
@@ -225,7 +224,7 @@ impl Shell {
                     .aria_label("Choose a model")
                     .occlude()
                     .w(px(340.))
-                    .rounded(px(4.))
+                    .rounded(px(widgets::R_CARD))
                     .border_1()
                     .border_color(t.line)
                     .bg(t.panel)
@@ -239,7 +238,7 @@ impl Shell {
                         window.focus(&this.composer.focus_handle(cx), cx);
                         cx.notify();
                     }))
-                    .child(div().p(px(8.)).border_b_1().border_color(t.line).child(div().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(self.model_query.clone())))
+                    .child(div().p(px(8.)).border_b_1().border_color(t.line).child(div().rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(self.model_query.clone())))
                     .child(list)
                     .child(
                         div()
@@ -328,7 +327,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(3.))
+                    .rounded(px(widgets::R_SMALL))
                     .border_1()
                     .border_color(alpha(t.line, 0.))
                     .text_color(if loved { t.accent } else { t.muted })
@@ -394,7 +393,7 @@ impl Shell {
             })
             .map(|(i, _)| i)
             .collect();
-        let mut entries = arrange(&found, &routes, &self.prefs.favourites, &self.prefs.recent_models);
+        let mut entries = arrange(&found, &routes, &self.prefs.favourites, |i| self.models[i].free);
         // Automatic stands above everything, where it makes sense at all.
         let fits = self.provider.is_none() && !matches!(self.picking, PickFor::Compare | PickFor::Order) && matches("automatic your order", &query);
         if let Some(at) = self.models.iter().position(|row| fits && row.route == order_view::AUTO) {
@@ -613,7 +612,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(3.))
+                    .rounded(px(widgets::R_SMALL))
                     .border_1()
                     .border_color(alpha(t.line, 0.))
                     .text_size(px(16.))
@@ -697,7 +696,7 @@ impl Shell {
                     .items_center()
                     .gap(px(12.))
                     .child(div().px(px(4.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().flex_1().rounded(px(3.)).border_1().border_color(t.accent).overflow_hidden().child(self.model_query.clone()))
+                    .child(div().flex_1().rounded(px(widgets::R_SMALL)).border_1().border_color(t.accent).overflow_hidden().child(self.model_query.clone()))
                     .child(div().text_size(px(12.)).text_color(t.muted).child("Free only"))
                     .child(toggle(t, "free-only", "Show free models only", free).on_click(cx.listener(|this, _, _, cx| {
                         this.model_free = !this.model_free;
@@ -740,9 +739,9 @@ mod tests {
     fn favourites_come_first_and_nothing_shows_twice() {
         let routes = ["a", "b", "c", "d"];
         let own = |list: &[&str]| list.iter().map(|route| route.to_string()).collect::<Vec<_>>();
-        let rows = arrange(&[0, 1, 2, 3], &routes, &own(&["d", "gone", "b"]), &own(&["b", "a"]));
-        assert_eq!(rows, [Entry::Head("Favourites"), Entry::Model(3), Entry::Model(1), Entry::Head("Recent"), Entry::Model(0), Entry::Head("All models"), Entry::Model(2)]);
-        assert_eq!(arrange(&[2], &routes, &own(&["d"]), &[]), [Entry::Head("All models"), Entry::Model(2)], "a search leaves out what does not match");
+        let rows = arrange(&[0, 1, 2, 3], &routes, &own(&["d", "gone", "b"]), |i| i < 2);
+        assert_eq!(rows, [Entry::Head("Favourites"), Entry::Model(3), Entry::Model(1), Entry::Head("Free"), Entry::Model(0), Entry::Head("All models"), Entry::Model(2)]);
+        assert_eq!(arrange(&[2], &routes, &own(&["d"]), |_| false), [Entry::Head("All models"), Entry::Model(2)], "a search leaves out what does not match");
     }
 
     #[test]

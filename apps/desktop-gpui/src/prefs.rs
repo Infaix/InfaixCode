@@ -35,6 +35,8 @@ pub struct Prefs {
     pub map: crate::map_view::MapPrefs,
     /// "dark", "light", "system", or the id of an installed theme. Empty in files from before there was a choice.
     pub theme: String,
+    /// The window lets a little of the desktop shine through.
+    pub glass: bool,
     // Editor
     pub code_size: u8,
     pub tab_size: u8,
@@ -84,6 +86,7 @@ impl Default for Prefs {
             places: Default::default(),
             map: Default::default(),
             theme: String::new(),
+            glass: true,
             code_size: 13,
             tab_size: 4,
             spaces: true,

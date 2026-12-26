@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { infaixHome } from "#platform";
 import { resolveWithin } from "#security";
 import { ECC_DIR, eccAgents, eccCommands } from "./ecc.ts";
+import { packFolders } from "./packs.ts";
 
 export const BUILTIN_SKILLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills");
 const MAX_BODY = 24_000;
@@ -16,7 +17,7 @@ export interface SkillInfo {
   id: string;
   name: string;
   description: string;
-  source: "official" | "third-party" | "ecc" | "user" | "project";
+  source: "official" | "third-party" | "ecc" | "user" | "project" | "github";
   dir: string;
 }
 
@@ -40,7 +41,7 @@ export function parseFrontmatter(text: string): { fields: Record<string, string>
   return { fields, body: text.slice(m[0].length) };
 }
 
-function scan(root: string, source: SkillInfo["source"], out: Map<string, SkillInfo>) {
+function scan(root: string, source: SkillInfo["source"], out: Map<string, SkillInfo>, projectRoot?: string, prefix: string = source) {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(root, { withFileTypes: true });
@@ -54,6 +55,8 @@ function scan(root: string, source: SkillInfo["source"], out: Map<string, SkillI
     try {
       // A linked SKILL.md could pull any file on disk into the prompt, so links are skipped.
       if (fs.lstatSync(path.join(dir, "SKILL.md")).isSymbolicLink() || fs.lstatSync(dir).isSymbolicLink()) continue;
+      // The folder above them can be a link as well.
+      if (projectRoot) resolveWithin(projectRoot, path.join(dir, "SKILL.md"));
       text = fs.readFileSync(path.join(dir, "SKILL.md"), "utf8");
     } catch {
       continue;
@@ -61,7 +64,7 @@ function scan(root: string, source: SkillInfo["source"], out: Map<string, SkillI
     const { fields } = parseFrontmatter(text);
     const name = fields.name || e.name;
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(name)) continue;
-    const id = source === "official" || source === "third-party" ? name : `${source}:${name}`;
+    const id = source === "official" || source === "third-party" ? name : `${prefix}:${name}`;
     // Later sources do not shadow built-ins of the same name; they get their own prefixed id.
     if (!out.has(id)) out.set(id, { id, name, description: (fields.description || "").slice(0, 400), source, dir });
   }
@@ -120,7 +123,8 @@ export function builtinsReady(): Promise<void> {
 export function listSkills(opts: { projectRoot?: string; trusted?: boolean; builtinDir?: string } = {}): SkillInfo[] {
   const out = new Map(builtinSkills(opts.builtinDir ?? BUILTIN_SKILLS_DIR));
   scan(path.join(infaixHome(), "skills"), "user", out);
-  if (opts.projectRoot && opts.trusted) scan(path.join(opts.projectRoot, ".infaix", "skills"), "project", out);
+  for (const pack of packFolders()) scan(path.join(pack.dir, "skills"), "github", out, undefined, pack.slug);
+  if (opts.projectRoot && opts.trusted) scan(path.join(opts.projectRoot, ".infaix", "skills"), "project", out, opts.projectRoot);
   return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -161,7 +165,7 @@ export function findSkills(skills: SkillInfo[], query: string): { ok: boolean; o
       if (row.about.has(word)) row.score += weight;
     }
   }
-  const rank = (skill: SkillInfo) => ["project", "user", "official", "third-party", "ecc"].indexOf(skill.source);
+  const rank = (skill: SkillInfo) => ["project", "user", "official", "third-party", "ecc", "github"].indexOf(skill.source);
   const found = rows
     .filter((row) => row.score > 0)
     .sort((a, b) => b.score - a.score || rank(a.skill) - rank(b.skill) || a.skill.name.length - b.skill.name.length)
@@ -192,7 +196,7 @@ export function loadSkill(skills: SkillInfo[], args: Record<string, unknown>): {
 }
 
 /** Instruction block for the skills pinned to one turn. Unknown ids are an error, not silently dropped. */
-export function pinnedSkillText(ids: unknown, skills: SkillInfo[]): { text: string; unknown: string[] } {
+export function pinnedSkillText(ids: unknown, skills: SkillInfo[], lead = "The user pinned these skills for this turn. Follow them where they apply."): { text: string; unknown: string[] } {
   if (!Array.isArray(ids)) return { text: "", unknown: [] };
   const wanted = [...new Set(ids.filter((x): x is string => typeof x === "string"))].slice(0, MAX_PINNED);
   const byId = new Map(skills.map((s) => [s.id, s]));
@@ -203,6 +207,6 @@ export function pinnedSkillText(ids: unknown, skills: SkillInfo[]): { text: stri
       const s = byId.get(id)!;
       return `## Skill: ${s.name}\n${s.description ? `${s.description}\n\n` : ""}${skillBody(s).trim()}`;
     });
-  const text = blocks.length ? `The user pinned these skills for this turn. Follow them where they apply.\n\n${blocks.join("\n\n")}` : "";
+  const text = blocks.length ? `${lead}\n\n${blocks.join("\n\n")}` : "";
   return { text, unknown };
 }

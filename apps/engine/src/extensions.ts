@@ -76,7 +76,7 @@ export function parseLoose(text: string): unknown {
   return JSON.parse(out.join("").replace(/^\uFEFF/, ""));
 }
 
-async function download(url: string, max: number, allowed: string[]): Promise<Buffer> {
+export async function download(url: string, max: number, allowed: string[]): Promise<Buffer> {
   let next = url;
   for (let hop = 0; hop < 5; hop++) {
     const target = new URL(next);

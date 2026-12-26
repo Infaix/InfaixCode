@@ -163,7 +163,7 @@ impl Fields {
             mate_learned: cx.new(|cx| TextInput::multiline("Nothing remembered", 7, cx)),
             note: cx.new(|cx| TextInput::multiline("Add a note for the next step (optional)", 4, cx)),
             time: cx.new(|cx| TextInput::new("09:30", cx)),
-            say: cx.new(|cx| TextInput::multiline("Ask or tell this teammate something. Shift+Enter for a new line", 6, cx)),
+            say: cx.new(|cx| TextInput::multiline("Ask or tell this teammate something. Ctrl+Enter sends it", 6, cx)),
         };
         for field in fields.all() {
             cx.observe(field, |this: &mut Shell, _, cx| {
@@ -648,7 +648,7 @@ impl Shell {
             .flex_col()
             .gap(px(4.))
             .child(div().text_size(px(12.)).text_color(t.muted).child(name))
-            .child(div().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(field.clone()))
+            .child(div().rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(field.clone()))
     }
 
     pub(crate) fn chip(&self, t: &Theme, id: String, name: impl Into<SharedString>, on: bool) -> gpui::Stateful<gpui::Div> {
@@ -667,7 +667,7 @@ impl Shell {
                 .mx(px(6.))
                 .px(px(8.))
                 .py(px(6.))
-                .rounded(px(3.))
+                .rounded(px(widgets::R_SMALL))
                 .border_1()
                 .border_color(alpha(t.accent, 0.))
                 .flex()
@@ -792,7 +792,7 @@ impl Shell {
             .top(px(step.y))
             .w(px(NODE_W))
             .h(px(NODE_H))
-            .rounded(px(4.))
+            .rounded(px(widgets::R_CARD))
             .bg(t.panel)
             .border_1()
             .border_color(edge)
@@ -1095,7 +1095,7 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(div().w(px(90.)).rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(self.crew.fields.time.clone()))
+            .child(div().w(px(90.)).rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(self.crew.fields.time.clone()))
             .child(self.chip(t, "daily-at".into(), daily.map(|time| format!("Every day at {time}")).unwrap_or_else(|| "Every day at this time".into()), now.as_ref().is_some_and(|schedule| schedule.daily_at.is_some())).on_click(cx.listener(|this, _, _, cx| {
                 let time = this.crew.fields.time.read(cx).text().trim().to_string();
                 let input = this.crew.fields.task.read(cx).text().to_string();
@@ -1179,7 +1179,7 @@ impl Shell {
             let key = u64::MAX - step.n as u64;
             let asking = step.status == "asking";
             let preview: String = step.output.lines().find(|line| !line.trim().is_empty()).unwrap_or("").chars().take(120).collect();
-            let mut card = div().flex().flex_col().gap(px(6.)).p(px(10.)).rounded(px(4.)).border_1().border_color(if asking { t.syn_number } else { t.line }).bg(t.bg_soft).child(
+            let mut card = div().flex().flex_col().gap(px(6.)).p(px(10.)).rounded(px(widgets::R_CARD)).border_1().border_color(if asking { t.syn_number } else { t.line }).bg(t.bg_soft).child(
                 control(t, SharedString::from(format!("result-{}", step.n)), format!("{} {text}. {}", run.title(&step.step_id), if open { "Hide result" } else { "Show result" }))
                     .flex()
                     .items_center()
@@ -1328,7 +1328,7 @@ impl Shell {
                     .gap(px(8.))
                     .px(px(6.))
                     .py(px(5.))
-                    .rounded(px(3.))
+                    .rounded(px(widgets::R_SMALL))
                     .text_size(px(12.))
                     .when(run.id == shown, |el| el.bg(t.panel_2))
                     .hover(move |style| style.bg(hover))

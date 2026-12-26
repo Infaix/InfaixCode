@@ -142,6 +142,20 @@ pub fn from_palette(value: &serde_json::Value) -> Option<(Theme, bool)> {
     Some((theme, value.get("dark")?.as_bool()?))
 }
 
+/// How much of the desktop shines through the app's ground, when the window is see-through.
+const GLASS: f32 = 0.9;
+
+/// The same colours with a ground you can see through a little. Text sits on it in places, so it stays dark (or light) enough.
+pub fn see_through(t: Theme) -> Theme {
+    Theme { bg: alpha(t.bg, GLASS), bg_soft: alpha(t.bg_soft, GLASS), ..t }
+}
+
+/// `part` of the way from one colour to the other.
+pub fn mixed(from: Rgba, to: Rgba, part: f32) -> Rgba {
+    let mix = |a: f32, b: f32| a + (b - a) * part;
+    Rgba { r: mix(from.r, to.r), g: mix(from.g, to.g), b: mix(from.b, to.b), a: from.a }
+}
+
 /// Same hue, scaled alpha. Used for fades instead of whole-element opacity.
 pub fn alpha(color: Rgba, factor: f32) -> Rgba {
     Rgba { a: color.a * factor.clamp(0.0, 1.0), ..color }
@@ -149,7 +163,7 @@ pub fn alpha(color: Rgba, factor: f32) -> Rgba {
 
 #[cfg(test)]
 mod tests {
-    use super::{Skin, theme};
+    use super::{GLASS, Skin, mixed, theme};
     use gpui::Rgba;
 
     fn contrast(a: Rgba, b: Rgba) -> f32 {
@@ -177,6 +191,14 @@ mod tests {
                 assert!(contrast(t.edge(), back) >= 3., "edges in {skin:?}: {:.2}", contrast(t.edge(), back));
             }
             assert!(contrast(t.on_fill, t.fill) >= 4.5, "button in {skin:?}: {:.2}", contrast(t.on_fill, t.fill));
+            // The lit top of a card, and a see-through window over a white or a black desktop.
+            let behind = [0x000000, 0xffffff].map(gpui::rgb);
+            let grounds = [mixed(t.panel, t.text, 0.07)].into_iter().chain([t.bg, t.bg_soft].into_iter().flat_map(|ground| behind.map(|back| mixed(back, ground, GLASS))));
+            for back in grounds.filter(|_| skin == Skin::Hermes).chain(behind.map(|back| mixed(back, theme(Skin::Sky).bg, GLASS)).into_iter().filter(|_| skin == Skin::Sky)) {
+                for (name, front) in [("text", t.text), ("muted", t.muted), ("accent", t.accent)] {
+                    assert!(contrast(front, back) >= 4.5, "{name} on glass in {skin:?}: {:.2}", contrast(front, back));
+                }
+            }
         }
     }
 }

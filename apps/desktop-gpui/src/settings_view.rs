@@ -28,7 +28,7 @@ pub(crate) const SECTIONS: [(&str, &str, &str, &str); 21] = [
     ("sandbox", "Sandbox and checks", "What agents may do by themselves", "box isolate safe permission commands language server errors tidy undo"),
     ("trust", "Trust and Git", "What this folder may do", "github permission source control"),
     ("spend", "Spending", "Today's usage and the last weeks", "cost budget tokens"),
-    ("about", "Updates and about", "Get the latest version, and where things live", "version settings file json"),
+    ("about", "Updates and about", "Get the latest version, uninstall, and where things live", "version settings file json remove"),
 ];
 
 impl Shell {
@@ -200,7 +200,10 @@ impl Shell {
             "extensions" => {
                 let count = self.studio.installed.as_ref().map_or(0, Vec::len);
                 list.child(self.setting_row(t, "Installed", "Themes and snippets come from Open VSX, the open registry for VS Code extensions. Code inside an extension never runs here.", div().font_family(MONO).child(count.to_string())))
-                    .child(div().py(px(10.)).flex().child(primary(t, "open-extensions", "Browse extensions", true).on_click(cx.listener(|this, _, window, cx| this.show_view(View::Extensions, window, cx)))))
+                    .child(div().py(px(10.)).flex().child(primary(t, "open-extensions", "Open the Marketplace", true).on_click(cx.listener(|this, _, _, cx| {
+                        this.show_market(studio::Shelf::Skills, cx);
+                        cx.notify();
+                    }))))
                     .into_any_element()
             }
             "trust" => {
@@ -275,7 +278,7 @@ impl Shell {
                             div()
                                 .flex()
                                 .gap(px(8.))
-                                .child(div().w(px(240.)).rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(self.name_input.clone()))
+                                .child(div().w(px(240.)).rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(self.name_input.clone()))
                                 .child(primary(t, "save-name", "Save name", changed).on_click(cx.listener(|this, _, _, cx| {
                                     this.save_name(cx);
                                     cx.notify();
@@ -301,6 +304,17 @@ impl Shell {
                         }
                         self.setting_row(t, "Theme", "Dark is the Infaix brand ground. Light keeps the same purple. More themes are under Extensions.", choices)
                     })
+                    .child(self.setting_row(
+                        t,
+                        "Glass window",
+                        "The edges of the window let a little of your desktop shine through. Themes you installed stay solid.",
+                        toggle(t, "glass", "Glass window", self.prefs.glass).on_click(cx.listener(|this, _, window, cx| {
+                            this.prefs.glass = !this.prefs.glass;
+                            window.set_background_appearance(background(this.prefs.glass));
+                            this.save_prefs();
+                            cx.notify();
+                        })),
+                    ))
                     .child(self.setting_row(
                         t,
                         "Reduce motion",
@@ -338,6 +352,7 @@ impl Shell {
                 .setting_row(t, "Dictation", "Click the message box, then press the dictation key on your keyboard. You set it up in System Settings, under Keyboard.", div())
                 .into_any_element(),
             "voice" => {
+                let hearing = self.heard.whole();
                 let mut langs = div().flex().gap(px(4.));
                 for (code, name) in LANGS {
                     let selected = self.prefs.voice_lang == code;
@@ -359,14 +374,14 @@ impl Shell {
                     .child(self.setting_row(
                         t,
                         "Try it",
-                        if self.voice_last.is_empty() { "Phrases you say go into the message box." } else { "Last phrase heard:" },
+                        if !hearing.is_empty() { "Hearing this. It goes into the message box when you stop:" } else if self.voice_last.is_empty() { "What you say goes into the message box when you stop." } else { "Last phrase heard:" },
                         ghost(t, "voice-test", if listening { "Stop listening" } else { "Start listening" }).on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_voice();
+                            this.toggle_voice(cx);
                             cx.notify();
                         })),
                     ))
-                    .when(!self.voice_last.is_empty(), |el| {
-                        el.child(div().py(px(8.)).font_family(MONO).text_size(px(12.)).text_color(t.text).child(self.voice_last.clone()))
+                    .when(!self.voice_last.is_empty() || !hearing.is_empty(), |el| {
+                        el.child(div().py(px(8.)).font_family(MONO).text_size(px(12.)).text_color(t.text).child(if hearing.is_empty() { self.voice_last.clone() } else { hearing.clone() }))
                     })
                     .into_any_element()
             }
@@ -531,6 +546,7 @@ impl Shell {
                 .child(self.setting_row(t, "Engine", &if self.port == 0 { "Not connected".to_string() } else { format!("Running on 127.0.0.1:{}", self.port) }, div()))
                 .child(self.setting_row(t, "This folder", &self.project_root, div()))
                 .child(self.setting_row(t, "Fonts", "Space Grotesk and Inter, both under the SIL Open Font License.", div()))
+                .child(self.uninstall_setting(t, cx))
                 .into_any_element(),
         }
     }
@@ -558,7 +574,7 @@ impl Shell {
         let mut nav = div().id("settings-nav").w(px(230.)).h_full().flex_none().overflow_y_scroll().flex().flex_col().gap(px(1.)).p(px(12.)).bg(t.bg_soft).border_r_1().border_color(t.line);
         nav = nav
             .child(div().px(px(8.)).pb(px(8.)).font_family(DISPLAY).text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Settings"))
-            .child(div().mb(px(8.)).flex_none().rounded(px(3.)).border_1().border_color(t.line).overflow_hidden().child(self.studio.setting_query.clone()));
+            .child(div().mb(px(8.)).flex_none().rounded(px(widgets::R_SMALL)).border_1().border_color(t.line).overflow_hidden().child(self.studio.setting_query.clone()));
         for (key, name, _, _) in SECTIONS.into_iter().filter(|row| found.contains(&row.0)) {
             let open = query.is_empty() && self.section == key;
             let hover = t.panel;
@@ -569,7 +585,7 @@ impl Shell {
                     .flex_none()
                     .px(px(8.))
                     .py(px(5.))
-                    .rounded(px(3.))
+                    .rounded(px(widgets::R_SMALL))
                     .border_1()
                     .border_color(alpha(t.line, 0.))
                     .text_size(px(13.))

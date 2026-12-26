@@ -14,7 +14,7 @@ import { VERSION } from "../packages/platform/src/index.ts";
 // @ts-expect-error plain JavaScript, so it runs before anything is set up
 import { PLACES, agreed, setVersion } from "../scripts/release/version.mjs";
 // @ts-expect-error plain JavaScript
-import { MIN_WINDOWS_BUILD, manifest, mayShip, neededLibraries, notes, sources, wanted } from "../scripts/release/package.mjs";
+import { MIN_WINDOWS_BUILD, manifest, mayShip, neededLibraries, notes, sources, takeKey, wanted } from "../scripts/release/package.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const windows = process.platform === "win32";
@@ -88,6 +88,15 @@ describe("the package", () => {
   it("reads which libraries a program needs", { skip: !windows }, () => {
     assert.ok(neededLibraries(process.execPath).some((name: string) => /^kernel32\.dll$/i.test(name)));
     assert.throws(() => neededLibraries(path.join(ROOT, "package.json").replace("package.json", "apps/desktop-gpui/assets/infaix.ico")));
+  });
+  it("keeps the update key away from every program it starts", () => {
+    const env: Record<string, string> = { INFAIX_UPDATE_KEY: "made up", INFAIX_UPDATE_KEY_FILE: "somewhere", OTHER: "stays" };
+    assert.deepEqual(takeKey(env), { text: "made up", file: "somewhere" });
+    assert.deepEqual(env, { OTHER: "stays" });
+    // On GitHub only the step that signs has it, and that one starts nothing.
+    const steps = fs.readFileSync(path.join(ROOT, ".github/workflows/release.yml"), "utf8").split(/^ {6}- /m).filter((step) => step.includes("secrets.INFAIX_UPDATE_KEY"));
+    assert.equal(steps.length, 1);
+    assert.match(steps[0], /run: node scripts\/release\/package\.mjs --sign\r?\n/);
   });
   it("pins one official Node", () => {
     const pinned = JSON.parse(fs.readFileSync(path.join(ROOT, "packaging/node.json"), "utf8"));

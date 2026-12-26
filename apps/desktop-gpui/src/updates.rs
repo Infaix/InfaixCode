@@ -89,6 +89,12 @@ fn updater(args: &[&str]) -> Result<Command, String> {
     Ok(program)
 }
 
+/// What the Windows installer left beside the app folder.
+pub(crate) fn uninstaller() -> Option<PathBuf> {
+    let file = installed()?.parent()?.join("uninstall.exe");
+    file.is_file().then_some(file)
+}
+
 /// How stopping the engine went, from the updater's last line.
 fn read_stop(output: &str) -> Result<String, String> {
     let last: Value = output.lines().last().and_then(|line| serde_json::from_str(line).ok()).unwrap_or(Value::Null);
@@ -148,6 +154,26 @@ impl Shell {
         if self.may_quit(cx) {
             self.updates.state = Update::Working("Stopping the engine".into());
             self.updates.lines = Some(run("finish"));
+        }
+    }
+
+    /// Closes the app and lets the uninstaller do the rest. It stops the engine and never touches your data.
+    pub(crate) fn uninstall(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.updates.state, Update::Working(_) | Update::Restarting | Update::Installing) {
+            self.toast("An update is under way. Let it finish first.", Tone::Info);
+            return;
+        }
+        if !self.running.is_empty() {
+            self.toast("An agent is still working. Stop it or let it finish first.", Tone::Info);
+            return;
+        }
+        let Some(program) = uninstaller() else { return };
+        if self.may_quit(cx) {
+            // Not from our own folder: Windows would keep that one.
+            match Command::new(program).arg("/YES").current_dir(std::env::temp_dir()).spawn() {
+                Ok(_) => cx.quit(),
+                Err(err) => self.toast(format!("The uninstaller did not start: {err}"), Tone::Danger),
+            }
         }
     }
 
@@ -250,6 +276,18 @@ impl Shell {
                 .into_any_element(),
             _ => return None,
         })
+    }
+
+    pub(crate) fn uninstall_setting(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        if uninstaller().is_none() {
+            let place = find_repo_root().map(|root| root.display().to_string()).unwrap_or_default();
+            return self.setting_row(t, "Uninstall", &format!("This copy was not installed: it runs from {place}. To remove it, close InfaixCode and delete that folder."), div()).into_any_element();
+        }
+        let button = ghost(t, "uninstall", "Uninstall").text_color(t.danger).on_click(cx.listener(|this, _, _, cx| {
+            this.studio.confirm = Some(("Uninstall InfaixCode?".into(), "uninstall", Value::Null));
+            cx.notify();
+        }));
+        self.setting_row(t, "Uninstall", "Removes the programs and shortcuts from this computer. Your chats, settings and keys stay.", button).into_any_element()
     }
 
     pub(crate) fn update_setting(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {

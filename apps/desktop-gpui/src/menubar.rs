@@ -83,7 +83,7 @@ pub(crate) fn row(t: &Theme, id: impl Into<gpui::ElementId>, label: impl Into<Sh
         .flex()
         .items_center()
         .gap(px(24.))
-        .rounded(px(3.))
+        .rounded(px(widgets::R_SMALL))
         .text_size(px(13.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
@@ -101,7 +101,7 @@ pub(crate) fn popup(t: &Theme, at: gpui::Point<gpui::Pixels>, rows: Vec<gpui::St
                 .occlude()
                 .min_w(px(200.))
                 .p(px(4.))
-                .rounded(px(4.))
+                .rounded(px(widgets::R_CARD))
                 .bg(t.panel_2)
                 .border_1()
                 .border_color(t.line)
@@ -248,6 +248,7 @@ impl Shell {
                     item("Chat", "Ctrl+2", ShowChat),
                     item("Cowork", "Ctrl+3", ShowCowork),
                     item("Map", "Ctrl+4", ShowMap),
+                    item("Marketplace", "Ctrl+5", ShowMarket),
                 ],
             ),
             ("Run", run),
@@ -371,7 +372,7 @@ impl Shell {
                             .max_h(px(700.))
                             .overflow_y_scroll()
                             .p(px(4.))
-                            .rounded(px(4.))
+                            .rounded(px(widgets::R_CARD))
                             .bg(t.panel_2)
                             .border_1()
                             .border_color(t.line)
@@ -400,7 +401,7 @@ impl Shell {
                         .aria_expanded(open)
                         .px(px(7.))
                         .py(px(4.))
-                        .rounded(px(3.))
+                        .rounded(px(widgets::R_SMALL))
                         .text_size(px(13.))
                         .cursor_pointer()
                         .when(open, |el| el.bg(t.panel_2))

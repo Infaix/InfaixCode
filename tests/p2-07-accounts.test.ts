@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ApiError, ErrorCodes } from "#contracts";
-import { getSecret, readProviderKeyFromFile, setSecret } from "#platform";
+import { getSecret, isWindows, readProviderKeyFromFile, setSecret, writeProviderKeyToFile } from "#platform";
 import { listCatalog, removeProviderKey, requireOwnKey, saveProviderKey } from "../apps/gate/src/accounts.ts";
 import { resolveRowKey } from "../apps/gate/src/credentials.ts";
 import { addProvider, findProviderByKind, getProvider, listModels as listModelRows, openGateDb } from "../apps/gate/src/registry.ts";
@@ -81,8 +81,17 @@ describe("P2-07 accounts catalog and paste-key", () => {
   it("keeps a proxy's key out of the line for the real provider", async () => {
     await saveProviderKey(db, { kind: "openai", apiKey: FAKE_KEY });
     const proxy = await saveProviderKey(db, { kind: "openai", apiKey: "sk-proxy-key", baseUrl: "http://127.0.0.1:8080/v1" });
-    assert.equal(readProviderKeyFromFile("openai"), FAKE_KEY);
+    const own = findProviderByKind(db, "openai")!;
+    assert.equal(resolveRowKey(own).value, FAKE_KEY);
     assert.equal(resolveRowKey(getProvider(db, proxy.provider.id)!).value, "sk-proxy-key");
+  });
+
+  it("moves a key out of the plain file once it is encrypted", { skip: !isWindows() }, async () => {
+    writeProviderKeyToFile("nvidia", "an-older-key");
+    await saveProviderKey(db, { kind: "nvidia", apiKey: FAKE_KEY });
+    assert.equal(readProviderKeyFromFile("nvidia"), undefined);
+    assert.ok(!fs.readFileSync(path.join(home, "secrets.json"), "utf8").includes(FAKE_KEY));
+    assert.equal(resolveRowKey(findProviderByKind(db, "nvidia")!).value, FAKE_KEY, "and not the older one");
   });
 
   it("says when a key comes from an environment variable", async () => {

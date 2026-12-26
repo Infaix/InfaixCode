@@ -38,7 +38,7 @@ import { abortRun as abortSessionRun, anyRun, decideToolApproval, getRun, startR
 import { hasCopy } from "./copies.ts";
 import { TEMPLATES } from "./templates.ts";
 import { assertModeAllowed, checkpointBlobDir, checkpointForTurn, cutOffNotice, engineHook, readTrusted, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
-import { builtinsReady, listSkills, pinnedSkillText, skillBody } from "./skills.ts";
+import { MAX_PINNED, builtinsReady, listSkills, pinnedSkillText, skillBody } from "./skills.ts";
 import { McpHub } from "./mcp.ts";
 import { Team } from "./team.ts";
 import { MissionRunner, checksRunning } from "./missions.ts";
@@ -430,6 +430,28 @@ export function missionsFor(state: EngineState): MissionRunner {
 /** Sessions whose turn is being prepared (hooks, route token) but not yet handed to the supervisor. */
 const startingTurns = new Set<string>();
 
+/** Skills that are always on need about 3000 tokens. A model with less room than this is better off without them. */
+const ALWAYS_NEEDS = 32_000;
+
+/** The skills that go with every message, without the ones you pinned anyway. */
+function alwaysText(ids: string[], pinned: unknown): string {
+  const all = listSkills();
+  const wanted = ids.filter((id) => !(Array.isArray(pinned) && pinned.includes(id)) && all.some((skill) => skill.id === id));
+  return pinnedSkillText(wanted, all, 'These skills are always on. Where one of them names a "Skill" tool, use find_skills and load_skill. What the user says comes before any skill.').text;
+}
+
+/** The model that answered last in this chat. */
+function lastModel(state: EngineState, sessionId: string): string | undefined {
+  // Not from the usage records: those also hold summaries and subagents, and a provider's own name for a model.
+  const rows = state.db.prepare("SELECT type, payload_json AS payload FROM events WHERE session_id = ? AND type IN ('message.user', 'model.switched') ORDER BY id DESC LIMIT 40").all(sessionId) as Array<{ type: string; payload: string }>;
+  for (const row of rows) {
+    const { model, to } = JSON.parse(row.payload) as { model?: unknown; to?: unknown };
+    const found = row.type === "model.switched" ? to : model;
+    if (typeof found === "string") return found;
+  }
+  return undefined;
+}
+
 /** Start one agent turn in a session (messages + custom commands). Throws ApiError on refusal. */
 export async function startTurn(state: EngineState, sessionId: string, input: TurnInput): Promise<void> {
   const session = getSession(state.db, sessionId);
@@ -472,6 +494,7 @@ async function prepareAndStartTurn(
   const pinned = readTrusted(projectRoot, (trusted) => pinnedSkillText(input.skills, listSkills({ projectRoot, trusted })));
   if (pinned.unknown.length) throw new ApiError(ErrorCodes.BAD_REQUEST, `unknown skill '${pinned.unknown[0]}'`);
   const history = sessionHistory(state.db, sessionId);
+  const before = lastModel(state, sessionId);
   const extraContext: string[] = [];
   if (pinned.text) extraContext.push(pinned.text);
   const first: string[] = [];
@@ -517,9 +540,9 @@ async function prepareAndStartTurn(
   const servers = allowedTools || mode === "plan" ? { tools: [], allow: [] } : await mcpFor(state).tools();
   const background = !allowedTools && mode !== "plan";
   const own = allowedTools ? [] : ownTools({ watched: !input.onSettled, skills: skillsFor(state, projectRoot, prepared.trusted), notes: Boolean(project) && mode !== "plan", background, draft: input.draft });
-  await startWithRoute(state, sessionId, model, ({ token: routeToken, model: first }) => {
+  await startWithRoute(state, sessionId, model, ({ token: routeToken, model: first, contextLimit }) => {
     // Only now: a message that no model can take must not stay in the history without an answer.
-    const userEvent = createEvent("message.user", { text, ...(model === AUTO ? { auto: true } : {}) }, { sessionId, projectId: project?.id });
+    const userEvent = createEvent("message.user", { text, model: first, ...(model === AUTO ? { auto: true } : {}) }, { sessionId, projectId: project?.id });
     state.broadcast(userEvent);
     asked = userEvent.id;
     jobsFor(state).heard(sessionId);
@@ -537,7 +560,8 @@ async function prepareAndStartTurn(
       gateUrl: state.gateUrl,
       routeToken,
       // The same from message to message, so a provider that remembers the beginning of a request can use it again.
-      instructions: [prepared.instructions, ...extraContext].filter(Boolean).join("\n\n"),
+      instructions: [prepared.instructions, allowedTools || (contextLimit ?? 0) < ALWAYS_NEEDS ? "" : alwaysText(settings.alwaysSkills, input.skills), ...extraContext].filter(Boolean).join("\n\n"),
+      switched: before !== undefined && before !== first,
       context: now.filter(Boolean).join("\n\n") || undefined,
       policy: { ...prepared.policy, allow: [...(prepared.policy.allow ?? []), ...servers.allow, ...own.map((tool) => tool.name)] },
       mcpTools: [...own, ...servers.tools],
@@ -1302,6 +1326,7 @@ export function createHandler(state: EngineState) {
         if (typeof body.maxTurns === "number") patch.maxTurns = Math.min(Math.max(Math.floor(body.maxTurns), 1), 50);
         if (typeof body.instructions === "boolean") patch.instructions = body.instructions;
         if (typeof body.ecc === "boolean") patch.ecc = body.ecc;
+        if (Array.isArray(body.alwaysSkills)) patch.alwaysSkills = [...new Set(body.alwaysSkills.filter((id): id is string => typeof id === "string" && id.length < 200))].slice(0, MAX_PINNED);
         if (typeof body.checks === "boolean") patch.checks = body.checks;
         if (typeof body.box === "boolean") patch.box = body.box;
         if (Array.isArray(body.agents)) patch.agents = agentList(getSettings(state.db)).map((agent) => agent.id).filter((id) => (body.agents as unknown[]).includes(id));

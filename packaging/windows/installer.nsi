@@ -6,6 +6,8 @@
 ;   ... /UPDATE                              write what went wrong to failed.txt beside this file
 ;   ... /D=C:\another folder                 always last, and without quotes
 ;
+;   uninstall.exe /YES                       the app has asked already, so start right away
+;
 ; An update puts the new version beside the old one and then swaps two folder names. Until the second name is changed
 ; the old version is whole, and it goes back when anything fails.
 
@@ -88,6 +90,7 @@ Var Swapped       ; 1: the old version has moved aside
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
+!define MUI_PAGE_CUSTOMFUNCTION_PRE un.AskedAlready
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
@@ -389,7 +392,7 @@ Section "Shortcut on the desktop" SecDesktop
   CreateShortcut "$DESKTOP\${APP_ID}.lnk" "$INSTDIR\app\InfaixCode.exe"
 SectionEnd
 
-Section /o "The infaix command in every terminal" SecPath
+Section /o "Command line app (infaix)" SecPath
   nsExec::Exec '"${POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\app\packaging\windows\path.ps1" add "$INSTDIR\app"'
   Pop $1
   ${If} $1 == 0
@@ -417,7 +420,7 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecApp} "The desktop app, the command line app and everything they need."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "InfaixCode is in the Start menu either way."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Lets you type infaix in a terminal. It adds one folder to your own PATH."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Type infaix in any terminal. It uses the same chats, keys, skills and settings as the desktop app. Adds one folder to your own PATH."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Function .onInit
@@ -468,6 +471,9 @@ Function .onInit
     ${If} $0 == "1"
       !insertmacro SelectSection ${SecPath}
     ${EndIf}
+  ${ElseIfNot} ${Silent}
+    ; Suggested the first time. An install without questions leaves your PATH alone.
+    !insertmacro SelectSection ${SecPath}
   ${EndIf}
 FunctionEnd
 
@@ -478,6 +484,15 @@ Function un.onInit
     MessageBox MB_OK|MB_ICONSTOP "InfaixCode is not in $INSTDIR." /SD IDOK
     SetErrorLevel 2
     Quit
+  ${EndIf}
+FunctionEnd
+
+Function un.AskedAlready
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/YES" $1
+  ${IfNot} ${Errors}
+    Abort ; skips this page
   ${EndIf}
 FunctionEnd
 

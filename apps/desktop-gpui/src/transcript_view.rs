@@ -3,6 +3,7 @@
 use super::*;
 use crate::markdown::{Block, Inline, Marks};
 use gpui::{ClipboardItem, FontStyle, HighlightStyle, StyledText, UnderlineStyle};
+use theme::mixed;
 use widgets::control;
 
 /// Reading width of the Chat column, about 90 characters.
@@ -50,7 +51,7 @@ fn copy_button(t: &Theme, id: String, name: &'static str, text: String, cx: &mut
         .min_h(px(28.))
         .flex()
         .items_center()
-        .rounded(px(3.))
+        .rounded(px(widgets::R_SMALL))
         .border_1()
         .border_color(alpha(t.line, 0.0))
         .text_size(px(12.))
@@ -68,7 +69,67 @@ fn copy_button(t: &Theme, id: String, name: &'static str, text: String, cx: &mut
 /// Marks the first step of a folded row in the set of open rows.
 const FOLD: u64 = 1 << 63;
 
+/// A square button with a picture. Its name is for screen readers and stands in the tooltip.
+fn icon_button(t: &Theme, id: &'static str, name: &'static str, picture: Icon, color: gpui::Rgba) -> gpui::Stateful<gpui::Div> {
+    let hover = t.panel_2;
+    widgets::control(t, id, name)
+        .flex_none()
+        .size(px(30.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(widgets::R_SMALL))
+        .border_1()
+        .border_color(t.edge())
+        .bg(widgets::sheen(t))
+        .hover(move |style| style.bg(hover))
+        .child(icon(picture, 17., color))
+}
+
 impl Shell {
+    /// While the microphone is on: how loud it is, and the words so far. Older words step back.
+    fn recording(&self, t: &Theme, pulse: f32) -> AnyElement {
+        let ready = self.voice_state == VoiceState::Listening;
+        let missing = voice::BARS.saturating_sub(self.heard.levels.len());
+        let bars = std::iter::repeat_n(0., missing).chain(self.heard.levels.iter().copied()).map(|level: f32| {
+            // Speech is quiet on this scale, so the lower half gets most of the height.
+            div().w(px(3.)).h(px(3. + 25. * level.sqrt())).rounded_full().bg(if level > 0.02 { t.accent } else { t.edge() })
+        });
+        let words: Vec<(String, bool)> = self.heard.text.split_whitespace().map(|word| (word.to_string(), false)).chain(self.heard.part.split_whitespace().map(|word| (word.to_string(), true))).collect();
+        let count = words.len();
+        let shown = words.into_iter().enumerate().skip(count.saturating_sub(40)).map(|(at, (word, open))| {
+            let age = (count - at) as f32 / 40.;
+            div().text_color(mixed(t.text, t.muted, (age * 1.4).min(1.))).when(open, |el| el.italic()).child(word)
+        });
+        div()
+            .id("recording")
+            .role(gpui::Role::Status)
+            .aria_label(if self.heard.text.is_empty() { "Recording".to_string() } else { self.heard.text.clone() })
+            .mx(px(8.))
+            .mt(px(8.))
+            .p(px(10.))
+            .rounded(px(widgets::R_SMALL))
+            .bg(alpha(t.accent, 0.08))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().size(px(8.)).flex_none().rounded_full().bg(alpha(t.danger, pulse)))
+                    .child(div().h(px(28.)).flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(2.)).children(bars))
+                    .child(div().flex_none().text_size(px(12.)).text_color(t.muted).child(if ready { "Recording" } else { "Starting" })),
+            )
+            .child(if count == 0 {
+                div().text_size(px(13.)).text_color(t.muted).child(if ready { "Speak now. Your words show up here." } else { "Getting the microphone ready." })
+            } else {
+                div().max_h(px(88.)).overflow_hidden().flex().flex_wrap().gap_x(px(4.)).text_size(px(13.)).children(shown)
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn at_end(&self) -> bool {
         let handle = &self.transcript_scroll;
         handle.max_offset().y + handle.offset().y <= px(NEAR_END)
@@ -103,7 +164,7 @@ impl Shell {
                 Block::Rule => col.child(div().h(px(1.)).my(px(4.)).bg(t.line)),
                 Block::Code { lang, text } => col.child(
                     div()
-                        .rounded(px(4.))
+                        .rounded(px(widgets::R_CARD))
                         .border_1()
                         .border_color(t.line)
                         .bg(t.code)
@@ -138,7 +199,7 @@ impl Shell {
                 ),
                 Block::Table(rows) => {
                     let columns = rows.iter().map(Vec::len).max().unwrap_or(1);
-                    let mut table = div().rounded(px(4.)).border_1().border_color(t.line).overflow_hidden().text_size(px(base - 1.));
+                    let mut table = div().rounded(px(widgets::R_CARD)).border_1().border_color(t.line).overflow_hidden().text_size(px(base - 1.));
                     for (r, row) in rows.iter().enumerate() {
                         let mut line = div().flex().when(r > 0, |el| el.border_t_1().border_color(t.line)).when(r == 0, |el| {
                             el.bg(t.panel_2).font_weight(FontWeight::SEMIBOLD)
@@ -163,7 +224,7 @@ impl Shell {
     fn code_buttons(&self, t: &Theme, id: &str, text: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let small = |name: String, words: &'static str| {
             let bright = t.text;
-            control(t, SharedString::from(name), words).px(px(6.)).min_h(px(28.)).flex().items_center().rounded(px(3.)).border_1().border_color(alpha(t.line, 0.)).text_size(px(12.)).text_color(t.muted).hover(move |style| style.text_color(bright)).child(words)
+            control(t, SharedString::from(name), words).px(px(6.)).min_h(px(28.)).flex().items_center().rounded(px(widgets::R_SMALL)).border_1().border_color(alpha(t.line, 0.)).text_size(px(12.)).text_color(t.muted).hover(move |style| style.text_color(bright)).child(words)
         };
         let mut out = Vec::new();
         if self.editor().is_some() {
@@ -220,7 +281,7 @@ impl Shell {
             .gap(px(8.))
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(3.))
+            .rounded(px(widgets::R_SMALL))
             .border_1()
             .border_color(alpha(t.line, 0.0))
             .hover(move |style| style.bg(hover))
@@ -245,7 +306,7 @@ impl Shell {
                 el.child(
                     div()
                         .mt(px(4.))
-                        .rounded(px(4.))
+                        .rounded(px(widgets::R_CARD))
                         .border_1()
                         .border_color(t.line)
                         .bg(t.code)
@@ -280,7 +341,7 @@ impl Shell {
             .gap(px(8.))
             .px(px(8.))
             .py(px(4.))
-            .rounded(px(3.))
+            .rounded(px(widgets::R_SMALL))
             .border_1()
             .border_color(alpha(t.line, 0.0))
             .hover(move |style| style.bg(hover))
@@ -411,7 +472,7 @@ impl Shell {
                             .max_w(relative(0.88))
                             .px(px(12.))
                             .py(px(8.))
-                            .rounded(px(4.))
+                            .rounded(px(widgets::R_CARD))
                             .bg(t.panel_2)
                             .border_1()
                             .border_color(t.line)
@@ -449,7 +510,7 @@ impl Shell {
                 Who::Note if line.ok == Some(false) => div()
                     .px(px(12.))
                     .py(px(8.))
-                    .rounded(px(4.))
+                    .rounded(px(widgets::R_CARD))
                     .border_1()
                     .border_color(alpha(t.danger, 0.5))
                     .text_size(px(13.))
@@ -568,7 +629,7 @@ impl Shell {
                 .mx(px(16.))
                 .mb(px(8.))
                 .p(px(12.))
-                .rounded(px(4.))
+                .rounded(px(widgets::R_CARD))
                 .bg(t.panel_2)
                 .border_1()
                 .border_color(t.accent)
@@ -584,7 +645,7 @@ impl Shell {
                             .overflow_y_scroll()
                             .px(px(10.))
                             .py(px(6.))
-                            .rounded(px(3.))
+                            .rounded(px(widgets::R_SMALL))
                             .bg(t.code)
                             .font_family(MONO)
                             .text_size(px(12.))
@@ -631,7 +692,7 @@ impl Shell {
                 .mx(px(16.))
                 .mb(px(8.))
                 .p(px(12.))
-                .rounded(px(4.))
+                .rounded(px(widgets::R_CARD))
                 .bg(t.panel_2)
                 .border_1()
                 .border_color(t.line)
@@ -694,29 +755,23 @@ impl Shell {
                     .when(self.tab == Tab::Chat, |el| el.max_w(px(COLUMN)))
                     .flex()
                     .flex_col()
-                    .rounded(px(4.))
+                    .rounded(px(widgets::R_CARD))
                     .border_1()
-                    .border_color(t.line)
-                    .bg(t.panel)
-                    .when(!self.pinned.is_empty(), |el| el.child(div().px(px(8.)).pt(px(8.)).child(chips)))
-                    .when(listening, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .px(px(10.))
-                                .pt(px(8.))
-                                .text_size(px(12.))
-                                .text_color(t.muted)
-                                .child(div().size(px(8.)).rounded_full().bg(alpha(t.danger, pulse)))
-                                .child(if self.voice_state == VoiceState::Listening {
-                                    "Listening on this computer. Speak, then press Ctrl+Space to stop."
-                                } else {
-                                    "Starting speech recognition."
-                                }),
-                        )
+                    .border_color(mixed(t.line, t.text, 0.12))
+                    .bg(widgets::sheen(t))
+                    .shadow_md()
+                    // Files can be dropped anywhere on the box.
+                    .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
+                        this.attach_files(paths.paths());
+                        cx.notify();
+                    }))
+                    .drag_over::<gpui::ExternalPaths>({
+                        let edge = t.accent;
+                        move |style, _, _, _| style.border_color(edge)
                     })
+                    .when(!self.pinned.is_empty(), |el| el.child(div().px(px(8.)).pt(px(8.)).child(chips)))
+                    .children(self.attached_row(t, cx))
+                    .when(listening, |el| el.child(self.recording(t, pulse)))
                     .when(self.tab == Tab::Cowork, |el| {
                         el.child(div().px(px(12.)).pt(px(8.)).text_size(px(12.)).text_color(t.muted).child("Goal for the loop, or one message to the Lead"))
                     })
@@ -786,6 +841,10 @@ impl Shell {
                                         cx.notify();
                                     })),
                             )
+                            .child(icon_button(t, "attach", "Attach files", Icon::Clip, t.text).tooltip(tip(t, "Attach text files. You can also drop them on this box")).on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_files(cx);
+                                cx.notify();
+                            })))
                             .children(self.effort_button(t, compact, cx))
                             // The narrow panel has no room for it. Skills are in the "/" list there.
                             .when(!compact, |el| el.child(
@@ -796,20 +855,18 @@ impl Shell {
                             ))
                             .when(voice::HERE, |el| {
                                 el.child(
-                                    ghost(t, "mic", if listening { "Stop voice" } else { "Voice" })
-                                        .flex_none()
-                                        .when(compact, |el| el.px(px(8.)).text_size(px(12.)))
-                                        .when(listening, |el| el.border_color(t.danger).text_color(t.danger))
-                                        .tooltip(tip(t, "Dictate offline with Windows speech recognition. Ctrl+Space"))
+                                    icon_button(t, "mic", if listening { "Stop recording" } else { "Record your voice" }, if listening { Icon::Square } else { Icon::Mic }, if listening { t.danger } else { t.text })
+                                        .when(listening, |el| el.border_color(t.danger))
+                                        .tooltip(tip(t, if listening { "Stop. The text goes into the box, so you can check it first. Ctrl+Space" } else { "Dictate. Windows turns it into text on this computer. Ctrl+Space" }))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_voice();
+                                            this.toggle_voice(cx);
                                             cx.notify();
                                         })),
                                 )
                             })
                             .child(div().flex_1())
                             .when(!compact, |el| el.children(self.context_meter(t, cx)))
-                            .when(self.tab == Tab::Chat, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child(if busy { "Enter sends it to the working agent" } else { "/ for commands" })))
+                            .when(self.tab == Tab::Chat, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child(widgets::shortcut(if busy { "Ctrl+Enter sends it to the working agent" } else { "Ctrl+Enter sends" }))))
                             .child(if busy {
                                 primary(t, "stop", if self.stopping { "Stopping" } else { "Stop" }, !self.stopping)
                                     .flex_none()
@@ -822,7 +879,7 @@ impl Shell {
                                 // Start loop is the one filled button on that screen.
                                 ghost(t, "send-lead", "Send to the Lead").on_click(cx.listener(|this, _, window, cx| this.submit_message(window, cx)))
                             } else {
-                                primary(t, "send", "Send", ready).flex_none().on_click(cx.listener(|this, _, window, cx| this.submit_message(window, cx)))
+                                primary(t, "send", "Send", ready).flex_none().tooltip(tip(t, "Send. Ctrl+Enter")).on_click(cx.listener(|this, _, window, cx| this.submit_message(window, cx)))
                             }),
                     ),
             )

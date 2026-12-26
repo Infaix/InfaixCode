@@ -40,6 +40,9 @@ export async function runAgent(opts: AgentRunOptions): Promise<AgentResult> {
   return new AgentRun(opts).run();
 }
 
+/** A conversation longer than this is summarised when another model takes over. */
+const SWITCH_TOKENS = 8_000;
+
 /** Manual /compact: summarise the whole stored history except the last exchange. */
 export async function compactHistory(opts: AgentRunOptions, focus?: string): Promise<{ summary: string; costUsd: number }> {
   const messages: ChatMessage[] = [{ role: "system", content: opts.systemPrompt }];
@@ -188,6 +191,8 @@ class AgentRun {
   }
 
   async run(): Promise<AgentResult> {
+    // A new model has none of this conversation in its cache and would pay for every word of it. A short one stays as it is.
+    if (this.opts.switched && estimateTokens(this.opts.history) > SWITCH_TOKENS) await this.fitContext(this.host.specs, true);
     let turns = 0;
     let lastText = "";
     let cutOff = ""; // text of a reply being continued

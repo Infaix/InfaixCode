@@ -12,6 +12,8 @@ import {
   readProviderKeyFromFile,
   randomToken,
   readJson,
+  sealSecrets,
+  secretsProtected,
   writeJson,
   APP_ROOT,
   VERSION,
@@ -63,6 +65,8 @@ delete process.env.INFAIX_GATE_ADMIN_TOKEN;
 ensureDir(dataPath("run"));
 writeJson(gateAdminTokenPath(), { token: adminToken }, { mode: 0o600 });
 ensureKeysFolder();
+// An earlier version kept them as plain text.
+sealSecrets();
 
 const db = openGateDb();
 
@@ -152,7 +156,7 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
       const row = listProviders(db).find((provider) => provider.kind === kind);
       configured[kind] = Boolean(resolveProviderKey(kind, row?.key_ref).value) || keysFileHasKind(kind);
     }
-    sendJson(res, 200, { folder: location.folder, file: location.file, configured });
+    sendJson(res, 200, { folder: location.folder, file: location.file, configured, protected: secretsProtected(), plain: kinds.filter(keysFileHasKind) });
     return;
   }
   if (action === "keys" && method === "POST" && segments[2] === "reload") {

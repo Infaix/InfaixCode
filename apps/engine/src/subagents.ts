@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { dataPath } from "#platform";
 import type { ToolSpec, ToolResult } from "#runtime";
+import { resolveWithin } from "#security";
 
 export interface SubagentDefinition {
   name: string;
@@ -171,6 +172,8 @@ export function loadSubagents(opts: { projectRoot: string; userConfigDir?: strin
     for (const file of files) {
       if (file.endsWith(".md")) {
         try {
+          // A link could make any file on this computer part of a prompt.
+          resolveWithin(opts.projectRoot, path.join(projectAgentsDir, file));
           const def = parseSubagentFile(path.join(projectAgentsDir, file), "project");
           agents.set(def.name, def);
         } catch {
@@ -220,6 +223,7 @@ export function loadSubagentsWithErrors(opts: {
       if (file.endsWith(".md")) {
         const filePath = path.join(projectAgentsDir, file);
         try {
+          resolveWithin(opts.projectRoot, filePath);
           const def = parseSubagentFile(filePath, "project");
           agents.set(def.name, def);
         } catch (err) {
