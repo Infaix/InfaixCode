@@ -17,6 +17,8 @@ export interface RawToolCall {
 
 export interface AgentUsage {
   inputTokens: number;
+  /** The part of the input that came from the provider's cache. */
+  cacheReadTokens?: number;
   outputTokens: number;
   costUsd: number;
   provider: string;
@@ -104,6 +106,7 @@ function applyChunk(turn: GateTurn, chunk: Record<string, unknown>): void {
     if (typeof infaix.provider === "string") turn.usage.provider = infaix.provider;
     if (typeof infaix.model === "string") turn.usage.model = infaix.model;
     if (typeof infaix.costUsd === "number") turn.usage.costUsd = infaix.costUsd;
+    if (typeof infaix.cacheReadTokens === "number" && infaix.cacheReadTokens > 0) turn.usage.cacheReadTokens = infaix.cacheReadTokens;
     if (typeof infaix.estimated === "boolean") turn.usage.estimated = infaix.estimated;
   }
 }

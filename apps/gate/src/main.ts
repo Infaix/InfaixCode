@@ -43,7 +43,7 @@ import {
   listModels as listModelRows,
   listProviders,
   listUsage,
-  reportUsage, summarizeUsage,
+  bucketUsage, reportUsage, summarizeUsage,
   lookupRouteToken,
   openGateDb,
   resolveRoute,
@@ -298,6 +298,10 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
     sendJson(res, 200, summarizeUsage(db));
     return;
   }
+  if (action === "usage" && method === "GET" && segments[2] === "buckets") {
+    sendJson(res, 200, bucketUsage(db));
+    return;
+  }
   if (action === "usage" && method === "GET" && segments[2] === "report") {
     sendJson(res, 200, reportUsage(db));
     return;
@@ -383,7 +387,7 @@ function streamCompletion(
   res.write(
     `data: ${JSON.stringify({
       usage: { prompt_tokens: meta.inputTokens, completion_tokens: meta.outputTokens },
-      infaix: { provider: meta.provider, model: meta.model, costUsd: meta.costUsd, classification: meta.classification, estimated: meta.estimated },
+      infaix: { provider: meta.provider, model: meta.model, costUsd: meta.costUsd, classification: meta.classification, estimated: meta.estimated, cacheReadTokens: meta.cacheReadTokens ?? 0 },
     })}\n\n`,
   );
   res.write("data: [DONE]\n\n");
@@ -552,6 +556,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
       outputTokens,
       costUsd,
       estimated,
+      cachedTokens: cacheReadTokens,
     });
     if (eligibility.classification === "paid_approved" && eligibility.grantId) {
       incrementGrantUsage(db, eligibility.grantId, costUsd);

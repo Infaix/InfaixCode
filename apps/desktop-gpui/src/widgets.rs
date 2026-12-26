@@ -57,6 +57,23 @@ pub fn glass(t: &Theme) -> Div {
     div().rounded(px(R_CARD)).border_1().border_color(mixed(t.line, t.text, 0.08)).bg(sheen(t)).shadow_sm()
 }
 
+/// Glass for what floats over the page: menus, lists, sheets and notes. Light falls on its upper rim. When the glass look
+/// is on, a trace of the page shows through; so little that words on it stay as easy to read (theme.rs tests that).
+pub fn lens(t: &Theme) -> Background {
+    let light = t.bg.r > 0.5;
+    let clear = if t.bg.a < 1. { LENS } else { 1. };
+    let (top, bottom) = if light { (rgb(0xffffff), mixed(t.panel, t.bg_soft, 0.5)) } else { (mixed(t.panel_2, t.text, 0.06), t.panel_2) };
+    linear_gradient(180., linear_color_stop(alpha(top, 1.), 0.), linear_color_stop(alpha(bottom, clear), 1.))
+}
+
+/// How solid the lower edge of floating glass is.
+pub const LENS: f32 = 0.93;
+
+/// Its edge, a little brighter than other lines.
+pub fn rim(t: &Theme) -> gpui::Rgba {
+    mixed(t.line, t.text, 0.16)
+}
+
 pub const DISPLAY: &str = "Space Grotesk";
 pub const UI: &str = "Inter";
 
@@ -156,7 +173,7 @@ pub fn checkbox(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedStri
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.))
+        .text_size(px(12.))
         .font_weight(FontWeight::BOLD)
         .text_color(t.on_fill)
         .when(checked, |el| el.child("✓"))
@@ -236,7 +253,7 @@ pub fn tag(t: &Theme, text: impl Into<SharedString>, color: gpui::Rgba) -> Div {
         .rounded(px(4.))
         .border_1()
         .border_color(alpha(color, 0.5))
-        .text_size(px(11.))
+        .text_size(px(12.))
         .text_color(color)
         .font_family(MONO)
         .child(text.into())

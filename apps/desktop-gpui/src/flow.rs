@@ -52,6 +52,7 @@ impl Tab {
             Tab::Cowork => "Cowork",
             Tab::Map => "Map",
             Tab::Market => "Marketplace",
+            Tab::Stats => "Stats",
             Tab::Settings => "Settings",
         }
     }
@@ -143,9 +144,9 @@ impl Shell {
                     .on_mouse_move(drag)
                     .on_mouse_up(MouseButton::Left, drop)
                     .rounded(px(widgets::R_CARD))
-                    .bg(t.panel)
+                    .bg(widgets::lens(&t))
                     .border_1()
-                    .border_color(t.line)
+                    .border_color(widgets::rim(&t))
                     .shadow_lg()
                     .flex()
                     .flex_col()
@@ -245,6 +246,9 @@ impl Shell {
             self.load_installed();
             self.studio.shelf = studio::Shelf::Skills;
             self.ide_get("packs/search", &[("q", "")], studio::Tag::Found);
+        }
+        if tab == Tab::Stats && matches!(self.engine, Engine::Ready) {
+            self.load_stats();
         }
         if tab == Tab::Map {
             self.load_map();

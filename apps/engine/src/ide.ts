@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import { dataPath } from "#platform";
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiError, ErrorCodes } from "#contracts";
 import { Completer } from "./complete.ts";
@@ -15,6 +16,8 @@ import { findProblems, pickTask, languageTools, projectTasks } from "./build.ts"
 import type { Jobs } from "./jobs.ts";
 import { checkPacks, enablePack, installPack, listPacks, lookAtPack, removePack, searchPacks } from "./packs.ts";
 import { deleteFile, editFiles, makeFolder, moveFile, replaceInProject, searchProject } from "./search.ts";
+import { daysOf, readAgain, refreshPrices, setPrice, setSource, statsReport } from "./stats.ts";
+import type { GateRow } from "./stats.ts";
 import { installVoice, listVoice, removeVoice, stopVoice } from "./voice.ts";
 
 export interface IdeDeps extends CompleteDeps {
@@ -23,6 +26,9 @@ export interface IdeDeps extends CompleteDeps {
   /** Starts an empty session for a project folder and returns its id. */
   newSession: (projectRoot: string, title: string) => string;
   busy: (sessionId: string) => boolean;
+  /** What the gate has counted, and the engine's own database. */
+  usage: () => Promise<GateRow[]>;
+  db: DatabaseSync;
   /** The model used when the request names none. */
   model: () => string;
   /** The model that Automatic means right now. Suggestions and commit messages do not move on to another by themselves. */
@@ -121,6 +127,22 @@ export class Ide {
         const body = await readBody();
         return deleteFile(body.root, body.path);
       }
+      case "GET stats":
+        return statsReport(this.deps.db, this.deps.usage, { ...daysOf(get("period"), get("day")), source: get("source") });
+      case "POST stats/source": {
+        const body = await readBody();
+        await setSource(body.id, body.on);
+        return { ok: true };
+      }
+      case "POST stats/price": {
+        const body = await readBody();
+        setPrice(body.provider, body.model, body.price);
+        return { ok: true };
+      }
+      case "POST stats/refresh":
+        readAgain();
+        await refreshPrices();
+        return { ok: true };
       case "GET languages":
         return { tools: languageTools() };
       case "GET tasks":

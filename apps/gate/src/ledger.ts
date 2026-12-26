@@ -121,10 +121,11 @@ export function recordUsage(
     outputTokens: number;
     costUsd: number;
     estimated: boolean;
+    cachedTokens?: number;
   },
 ): void {
   db.prepare(
-    "INSERT INTO usage (id, ts, session_id, provider, model, input_tokens, output_tokens, cost_usd, estimated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO usage (id, ts, session_id, provider, model, input_tokens, output_tokens, cost_usd, estimated, cached_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   ).run(
     usage.id,
     new Date().toISOString(),
@@ -135,6 +136,7 @@ export function recordUsage(
     usage.outputTokens,
     usage.costUsd,
     usage.estimated ? 1 : 0,
+    usage.cachedTokens ?? null,
   );
 }
 

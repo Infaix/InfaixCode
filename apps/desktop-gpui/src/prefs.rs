@@ -40,6 +40,8 @@ pub struct Prefs {
     /// Routes in the order they are shown.
     pub favourites: Vec<String>,
     pub recent_models: Vec<String>,
+    /// The two lists above went to the engine, which shares them with the command line.
+    pub models_shared: bool,
     pub pinned_chats: Vec<String>,
     /// Chats taken off the list that the engine still has to delete.
     pub deleting: Vec<String>,
@@ -77,6 +79,9 @@ pub struct Prefs {
     /// Where the app opens when it was started from a shortcut.
     pub last_folder: String,
     pub recent_folders: Vec<String>,
+    pub achievements: bool,
+    pub pet: bool,
+    pub pet_kind: String,
     // Code suggestions
     pub suggest: bool,
     pub suggest_model: String,
@@ -108,6 +113,7 @@ impl Default for Prefs {
             default_model: String::new(),
             favourites: Vec::new(),
             recent_models: Vec::new(),
+            models_shared: false,
             pinned_chats: Vec::new(),
             deleting: Vec::new(),
             include_open_file: true,
@@ -138,6 +144,9 @@ impl Default for Prefs {
             last_break: false,
             last_folder: String::new(),
             recent_folders: Vec::new(),
+            achievements: true,
+            pet: false,
+            pet_kind: crate::pet::PETS[0].0.into(),
             suggest: false,
             suggest_model: String::new(),
         }

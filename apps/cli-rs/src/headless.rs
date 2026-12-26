@@ -1,8 +1,11 @@
 use crate::args::{CliArgs, OutputFormat};
+use crate::activity::Activity;
 use crate::http::{json_str, Client};
+use crate::models::encode;
 use crate::sse::spawn_sse;
+use crate::text::tame;
 use serde_json::{json, Value};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +18,9 @@ pub fn run_headless(client: &Client, args: &CliArgs) -> i32 {
         }
     }
 }
+
+/// How long nothing may happen before a run counts as lost. A slow test or build says nothing for minutes.
+const SILENCE: Duration = Duration::from_secs(20 * 60);
 
 fn run_headless_inner(client: &Client, args: &CliArgs) -> Result<i32, String> {
     let project = args
@@ -42,9 +48,21 @@ fn run_headless_inner(client: &Client, args: &CliArgs) -> Result<i32, String> {
     if let Some(mode) = &args.permission_mode {
         body["mode"] = json!(mode);
     }
+    if !args.skills.is_empty() {
+        // A name that is wrong should not run without the skill.
+        for name in &args.skills {
+            client.get(&format!("/v1/skills/{}?root={}", encode(name), encode(&project))).map_err(|err| format!("skill {name}: {err}"))?;
+        }
+        body["skills"] = json!(args.skills);
+    }
     client.post(&format!("/v1/sessions/{session_id}/messages"), body)?;
 
-    let deadline = Instant::now() + Duration::from_secs(120);
+    // Beside the answer and only for people: a script reads the answer alone.
+    let watched = args.output_format == OutputFormat::Text && io::stderr().is_terminal();
+    let (seen, told) = (io::stdout().is_terminal(), io::stderr().is_terminal());
+    let mut activity = Activity::default();
+    // A long job is fine as long as something still happens.
+    let mut deadline = Instant::now() + SILENCE;
     let mut final_text = String::new();
     let mut saw_delta = false;
     let mut usage = json!({ "inputTokens": 0, "outputTokens": 0, "costUsd": 0 });
@@ -52,16 +70,33 @@ fn run_headless_inner(client: &Client, args: &CliArgs) -> Result<i32, String> {
     while Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(event) => {
-                if event.get("sessionId").and_then(Value::as_str).is_some_and(|id| id != session_id) {
-                    continue;
-                }
                 let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
                 let payload = event.get("payload").cloned().unwrap_or(Value::Null);
+                if let Some(id) = event.get("sessionId").and_then(Value::as_str).filter(|id| *id != session_id) {
+                    if activity.knows(id) {
+                        deadline = Instant::now() + SILENCE;
+                        activity.hear_agent(id, kind, &payload);
+                    }
+                    continue;
+                }
+                deadline = Instant::now() + SILENCE;
+                activity.hear(kind, &payload, event.get("ts").and_then(Value::as_str).unwrap_or(""));
+                if watched {
+                    match kind {
+                        "tool.requested" => eprintln!("  {}", activity.step().unwrap_or("")),
+                        "subagent.updated" => {
+                            if let Some(agent) = activity.agents.iter().find(|agent| Some(agent.id.as_str()) == payload["id"].as_str()) {
+                                eprintln!("  subagent {}: {}", agent.name, agent.state.word());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 match kind {
                     "message.assistant.delta" => {
                         let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
                         if args.output_format == OutputFormat::Text {
-                            print!("{text}");
+                            print!("{}", tame(text, seen));
                             let _ = io::stdout().flush();
                             saw_delta = true;
                         } else if args.output_format == OutputFormat::StreamJson {
@@ -70,7 +105,7 @@ fn run_headless_inner(client: &Client, args: &CliArgs) -> Result<i32, String> {
                     }
                     // Beside the answer, so a script that reads the answer is not disturbed.
                     "model.switched" if args.output_format == OutputFormat::Text => {
-                        eprintln!("{}", payload.get("text").and_then(Value::as_str).unwrap_or(""));
+                        eprintln!("{}", tame(payload.get("text").and_then(Value::as_str).unwrap_or(""), told));
                     }
                     "message.assistant.final" => {
                         final_text = payload.get("content").and_then(Value::as_str).unwrap_or("").to_string();
@@ -112,7 +147,11 @@ fn run_headless_inner(client: &Client, args: &CliArgs) -> Result<i32, String> {
         }
     }
 
-    let settled = settled.ok_or_else(|| "run did not settle".to_string())?;
+    let Some(settled) = settled else {
+        // Nobody waits for it any more, so it must not go on and spend.
+        let _ = client.post(&format!("/v1/sessions/{session_id}/abort"), json!({}));
+        return Err("The agent gave no sign of life, so it was stopped".into());
+    };
     let ok = settled.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let aborted = settled.get("aborted").and_then(Value::as_bool).unwrap_or(false);
     let error = settled.get("error").and_then(Value::as_str).unwrap_or("");
@@ -121,10 +160,13 @@ fn run_headless_inner(client: &Client, args: &CliArgs) -> Result<i32, String> {
             if saw_delta {
                 println!();
             } else if !final_text.is_empty() {
-                println!("{final_text}");
+                println!("{}", tame(&final_text, seen));
             }
             if !error.is_empty() {
-                eprintln!("run failed: {error}");
+                eprintln!("run failed: {}", tame(error, told));
+            }
+            if let Some(line) = activity.summary().filter(|_| watched) {
+                eprintln!("{line}");
             }
         }
         OutputFormat::Json => {

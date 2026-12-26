@@ -56,6 +56,11 @@ mod market_view;
 mod dictation;
 mod folder_view;
 mod run_view;
+mod pet;
+mod stats_view;
+mod working;
+#[path = "../../cli-rs/src/secrets.rs"]
+mod secrets;
 mod languages;
 mod speech;
 mod voice;
@@ -119,7 +124,7 @@ actions!(
     shell,
     [
         SaveFile, CloseFile, NextFile, PreviousFile, AddSelection, ToggleRail, ToggleAgent, ToggleTerminal, ShowActivity,
-        Submit, ToggleTheme, ShowChat, ShowDev, ShowCowork, ShowMap, ShowMarket, ToggleCommands, Dismiss, ToggleMotion, PrevModel, NextModel,
+        Submit, ToggleTheme, ShowChat, ShowDev, ShowCowork, ShowMap, ShowMarket, ShowStats, ToggleCommands, Dismiss, ToggleMotion, PrevModel, NextModel,
         ToggleVoice, QuickOpen, FocusAgent, ShowSettings, ToggleSkills, FocusNext, FocusPrev,
         ChooseModel, StopTurn, Allow, Deny, NewSession, GoBack
     ]
@@ -132,6 +137,7 @@ enum Tab {
     Cowork,
     Map,
     Market,
+    Stats,
     Settings,
 }
 
@@ -180,14 +186,14 @@ struct Ask {
     shown: Instant,
 }
 
-/// The part of a tool call worth showing: its command, path, or search.
+/// The part of a tool call worth showing: its command, path, or search. Hidden before it is cut, so no first half of a key is left.
 fn brief_args(args: &Value) -> String {
     let parsed = args.as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok());
     let args = parsed.as_ref().unwrap_or(args);
     ["command", "path", "file_path", "pattern", "query", "url", "description", "prompt"]
         .iter()
         .find_map(|key| args.get(key).and_then(Value::as_str))
-        .map(|text| text.lines().next().unwrap_or("").chars().take(160).collect())
+        .map(|text| secrets::hide(&text.lines().next().unwrap_or("").chars().take(4000).collect::<String>()).chars().take(160).collect())
         .unwrap_or_default()
 }
 
@@ -385,6 +391,14 @@ struct Shell {
     /// Messages written by hand since the app started. Only in these do "/" and "@" mean something.
     typed: HashSet<String>,
     usage_report: Option<Value>,
+    stats: stats_view::Stats,
+    /// What the job on screen uses.
+    job: working::Job,
+    /// Since the app started, for things that move on and on.
+    clock: Instant,
+    last_busy: Instant,
+    last_done: Option<Instant>,
+    pet_drawn: (pet::Mood, Instant),
     /// Requests behind the one on screen: subagents can ask at the same time.
     asks: Vec<Ask>,
     today_tokens: Tween,
@@ -611,7 +625,8 @@ impl Shell {
         self.tick_learn();
         self.tick_build();
         self.follow_file(cx);
-        let mut changed = self.drain_workspace(cx) | self.drain_updates(cx) | self.drain_team() | self.drain_studio(window, cx);
+        self.tick_stats();
+        let mut changed = self.tick_working() | self.tick_pet() | self.drain_workspace(cx) | self.drain_updates(cx) | self.drain_team() | self.drain_studio(window, cx);
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
@@ -643,9 +658,10 @@ impl Shell {
                     self.send_cmd(Cmd::Models);
                     self.load_order();
                     self.send_cmd(Cmd::Side { method: "GET", path: "/v1/settings".into(), body: Value::Null, what: "settings".into() });
+                    self.send_cmd(Cmd::Side { method: "GET", path: "/v1/models/mine".into(), body: Value::Null, what: "mine".into() });
                     self.send_cmd(Cmd::Usage);
                     self.send_cmd(Cmd::Files { root: self.project_root.clone(), dir: String::new() });
-                    if matches!(self.tab, Tab::Cowork | Tab::Map | Tab::Market | Tab::Settings) {
+                    if matches!(self.tab, Tab::Cowork | Tab::Map | Tab::Market | Tab::Stats | Tab::Settings) {
                         self.load_tab();
                     }
                 }
@@ -658,7 +674,9 @@ impl Shell {
                     self.activity_failed();
                     self.load_errors.insert(what, err);
                 }
-                Msg::Sessions(rows, at, busy) => {
+                Msg::Sessions(mut rows, at, busy) => {
+                    // They show inside the chat that started them.
+                    rows.retain(|(_, title)| !title.starts_with("subagent: "));
                     self.chats.at = at;
                     // Once per start: after that the events say what starts and ends.
                     if !std::mem::replace(&mut self.chats.asked_running, true) {
@@ -892,6 +910,12 @@ impl Shell {
             }
             return;
         }
+        if kind == "models.mine" {
+            if !replay && let Some(mine) = event.get("payload") {
+                self.take_mine(mine);
+            }
+            return;
+        }
         if kind == "mission.updated" {
             if !replay && let Some(mission) = event.pointer("/payload/mission") {
                 let row = worker::mission_row(mission);
@@ -911,6 +935,9 @@ impl Shell {
                     }
                     "agent.settled" => {
                         self.running.remove(id);
+                        if event.pointer("/payload/ok").and_then(Value::as_bool) == Some(true) {
+                            self.last_done = Some(Instant::now());
+                        }
                         let known = self.sessions.iter().flatten().find(|(row, _)| row == id).map(|(_, title)| title.clone());
                         if let Some(title) = known.filter(|_| self.session.as_deref() != Some(id)) {
                             self.toast(format!("Finished: {title}"), Tone::Ok);
@@ -923,7 +950,8 @@ impl Shell {
                 return self.give_back(id, event.pointer("/payload/text").and_then(Value::as_str).unwrap_or(""));
             }
             let Some(current) = &self.session else { return };
-            if event.get("sessionId").and_then(Value::as_str).is_some_and(|id| id != current) {
+            if let Some(id) = event.get("sessionId").and_then(Value::as_str).filter(|id| id != current) {
+                self.job.hear_helper(id, kind, &event["payload"]);
                 return;
             }
             if !kind.ends_with(".delta") && kind != "tool.output" {
@@ -932,6 +960,11 @@ impl Shell {
         }
         let payload = event.get("payload").cloned().unwrap_or(Value::Null);
         let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        self.job.hear(kind, &payload, event.get("ts").and_then(Value::as_str).unwrap_or(""));
+        // The line that says what the job took comes below the answer.
+        if kind == "agent.settled" && self.follows(Who::Agent) {
+            self.transcript_scroll.scroll_to_bottom();
+        }
         match kind {
             "message.waiting" if !replay => self.waiting.push((text("id"), text("text"))),
             "message.taken" => {
@@ -1297,6 +1330,14 @@ impl Shell {
         if self.keys.field.focus_handle(cx).is_focused(window) {
             self.save_key(window, cx);
             cx.notify();
+            return;
+        }
+        if [&self.stats.price_in, &self.stats.price_out].iter().any(|input| input.focus_handle(cx).is_focused(window)) {
+            self.save_price(cx);
+            cx.notify();
+            return;
+        }
+        if self.stats.query.focus_handle(cx).is_focused(window) {
             return;
         }
         if self.voice_page.word.focus_handle(cx).is_focused(window) {
@@ -1843,6 +1884,7 @@ impl Render for Shell {
             Tab::Cowork => self.cowork_view(&t, cx),
             Tab::Map => self.map_view(&t, cx),
             Tab::Market => self.market_view(&t, cx),
+            Tab::Stats => self.stats_view(&t, cx),
             Tab::Settings => self.settings_view(&t, cx),
         };
 
@@ -1869,6 +1911,10 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &ShowMap, _, cx| {
                 this.set_tab(Tab::Map);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowStats, _, cx| {
+                this.set_tab(Tab::Stats);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ShowMarket, _, cx| {
@@ -2142,6 +2188,7 @@ impl Shell {
                 Tab::Cowork => "Mission loop and board. Ctrl+3",
                 Tab::Map => "Which file refers to which. Ctrl+4",
                 Tab::Market => "Skills, themes and tools to install. Ctrl+5",
+                Tab::Stats => "Tokens, skills and achievements. Ctrl+6",
                 Tab::Settings => "Profile and settings. Ctrl+,",
             };
             widgets::control(t, label, label)
@@ -2156,7 +2203,7 @@ impl Shell {
                 .gap(px(4.))
                 .rounded(px(widgets::R_CARD))
                 .border_1()
-                .text_size(px(11.))
+                .text_size(px(12.))
                 .when(active, |el| el.bg(widgets::sheen(t)).shadow_sm())
                 .border_color(if active { t.edge() } else { alpha(t.accent, 0.0) })
                 .text_color(if active { t.text } else { t.muted })
@@ -2189,6 +2236,9 @@ impl Shell {
             .child(tab("Cowork", Tab::Cowork, Icon::Team, cx))
             .child(tab("Map", Tab::Map, Icon::Graph, cx))
             .child(tab("Market", Tab::Market, Icon::Store, cx))
+            .child(tab("Stats", Tab::Stats, Icon::Bars, cx))
+            .child(div().flex_1())
+            .children(self.pet_corner(t, cx))
             .into_any_element()
     }
 
@@ -2235,7 +2285,7 @@ impl Shell {
                     .overflow_hidden()
                     .opacity(fade)
                     .rounded(px(widgets::R_CARD))
-                    .bg(t.panel_2)
+                    .bg(widgets::lens(&t))
                     .border_1()
                     .border_color(alpha(tone, 0.6))
                     .shadow_md()
@@ -2548,7 +2598,7 @@ impl Shell {
                             .text_color(if index == 0 { t.accent } else { t.text })
                             .child(initial),
                     )
-                    .child(div().text_size(px(11.)).text_color(alpha(t.muted, spread)).child(name)),
+                    .child(div().text_size(px(12.)).text_color(alpha(t.muted, spread)).child(name)),
             );
         }
         row.into_any_element()
@@ -2745,6 +2795,7 @@ fn main() {
             bind("mod-3", ShowCowork, None),
             bind("mod-4", ShowMap, None),
             bind("mod-5", ShowMarket, None),
+            bind("mod-6", ShowStats, None),
             bind("mod-k", ToggleCommands, None),
             KeyBinding::new("escape", Dismiss, None),
             bind("mod-m", ToggleMotion, None),
@@ -2945,6 +2996,12 @@ fn main() {
                         question: None,
                         typed: HashSet::new(),
                         usage_report: None,
+                        stats: stats_view::Stats::new(|hint| cx.new(|cx| TextInput::new(hint, cx))),
+                        job: Default::default(),
+                        clock: Instant::now(),
+                        last_busy: Instant::now(),
+                        last_done: None,
+                        pet_drawn: (pet::Mood::Resting, Instant::now()),
                         asks: Vec::new(),
                         today_tokens: Tween::new(0.0, 900),
                         today_cost: Tween::new(0.0, 900),
@@ -3146,6 +3203,12 @@ mod tests {
             question: None,
             typed: HashSet::new(),
             usage_report: None,
+            stats: stats_view::Stats::new(|hint| cx.new(|cx| TextInput::new(hint, cx))),
+            job: Default::default(),
+            clock: Instant::now(),
+            last_busy: Instant::now(),
+            last_done: None,
+            pet_drawn: (pet::Mood::Resting, Instant::now()),
             asks: Vec::new(),
             today_tokens: Tween::new(0.0, 900),
             today_cost: Tween::new(0.0, 900),

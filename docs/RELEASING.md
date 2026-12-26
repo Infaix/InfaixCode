@@ -18,6 +18,8 @@ These three are yours to do. Nothing here does them for you.
    `apps/updater/update-key.pub`. Commit the public one. Keep a copy of the private one somewhere safe: without it,
    installed copies can never be updated again, and whoever has it can send programs to everybody who uses InfaixCode.
 
+   Done on 2026-12-26. A copy installed before that has no key and says so; install a newer one over it once by hand.
+
 2. **Give it to GitHub**, if GitHub makes the releases. In the repository: Settings, Environments, New environment,
    name it `release`. Under "Required reviewers" add yourself, so that a pushed tag alone cannot use the key. Then add
    the secret `INFAIX_UPDATE_KEY` there, with the whole text of `update-key.pem`.

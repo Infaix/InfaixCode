@@ -226,8 +226,8 @@ impl Shell {
                     .w(px(340.))
                     .rounded(px(widgets::R_CARD))
                     .border_1()
-                    .border_color(t.line)
-                    .bg(t.panel)
+                    .border_color(widgets::rim(&t))
+                    .bg(widgets::lens(&t))
                     .shadow_lg()
                     .flex()
                     .flex_col()
@@ -440,12 +440,34 @@ impl Shell {
         self.save_prefs();
     }
 
+    /// The list the engine keeps for this app and the command line.
+    pub(crate) fn take_mine(&mut self, mine: &Value) {
+        // Before this app has added its own, the shared list must not replace them.
+        if !self.prefs.models_shared {
+            return;
+        }
+        let list = |key: &str| mine[key].as_array().map(|rows| rows.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
+        let (Some(favourites), Some(recent)) = (list("favourites"), list("recent")) else { return };
+        if (&favourites, &recent) == (&self.prefs.favourites, &self.prefs.recent_models) {
+            return;
+        }
+        (self.prefs.favourites, self.prefs.recent_models) = (favourites, recent);
+        self.save_prefs();
+        self.settle_carousel(true);
+    }
+
+    fn share_mine(&mut self, change: &str, route: &str) {
+        self.send_cmd(Cmd::Side { method: "POST", path: "/v1/models/mine".into(), body: json!({ change: route }), what: "mine-kept".into() });
+    }
+
     pub(crate) fn toggle_favourite(&mut self, route: String) {
         let list = &mut self.prefs.favourites;
-        match list.iter().position(|other| *other == route) {
+        let known = list.iter().position(|other| *other == route);
+        match known {
             Some(at) => drop(list.remove(at)),
-            None => list.push(route),
+            None => list.push(route.clone()),
         }
+        self.share_mine(if known.is_some() { "remove" } else { "add" }, &route);
         self.save_prefs();
         self.settle_carousel(true);
     }
@@ -456,6 +478,7 @@ impl Shell {
             let route = list.remove(at);
             list.insert(0, route);
         }
+        self.share_mine("first", route);
         self.save_prefs();
         self.settle_carousel(true);
     }

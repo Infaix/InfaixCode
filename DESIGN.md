@@ -22,7 +22,7 @@ One brand palette everywhere: the desktop app, the CLI and the browser UI. Cedri
 - ok `#7ee2b0`, danger `#e09999`
 - Light skin: pale violet ground `#f6f4fa`, ink `#16131d`, fill and accent `#6d2ee0`. Every control and text field follows the skin.
 - Radius: 8 px for controls, 12 px for cards and sheets, full circles only for avatars, switches and radio dots. Cedric asked for rounded corners (2026-12-26); the browser UI and the CLI keep the site's 2 to 4 px.
-- Glass (desktop): asked for by Cedric on 2026-12-26, so it overrides the usual limit on glass. The window is blurred by the system and the ground covers 90 percent of it. Cards, controls and the primary button carry one soft top-to-bottom sheen in solid colours, so text never sits on something see-through. `theme.rs` has a contrast test for the worst case behind the window. Settings, Appearance turns it off; installed themes stay solid.
+- Glass (desktop): asked for by Cedric on 2026-12-26, so it overrides the usual limit on glass. The window is blurred by the system and the ground covers 90 percent of it. Cards, controls and the primary button carry one soft top-to-bottom sheen in solid colours, so text never sits on something see-through. `theme.rs` has a contrast test for the worst case behind the window. Settings, Appearance turns it off; installed themes stay solid. Menus, lists, sheets and notes are `widgets::lens` with a bright rim: 7 percent of the page shows at their lower edge, and the same test checks text on them over the hardest page.
 - Icons (desktop): drawn in `icons.rs`, one line weight, only where the picture is a common sign (attach, microphone, the five parts of the app). The side strip keeps its words.
 
 Browser themes: Infaix dark (default, `brand`), Infaix light (`sky`), Studio, Ocean, Tree, City, Cyberpunk, Gaming. Every theme sets ground, panel, text, muted, accent, fill, ok, danger, and code background. The theme picker must work in every shipped theme.
@@ -88,7 +88,7 @@ The app icon (`apps/desktop-gpui/assets/infaix.ico`) is the logo on a dark round
 
 ## Motion
 
-Dial: ENERGY 1 / RHYTHM 2 / MOTION 2. Motion confirms a change or shows where something went. Nothing loops. `INFAIX_REDUCED_MOTION=1`, or Ctrl+M in the desktop, sets every duration to zero.
+Dial: ENERGY 1 / RHYTHM 2 / MOTION 2. Motion confirms a change or shows where something went. Nothing loops, with three exceptions Cedric asked for on 2026-12-26: the three dots while an agent works, the white dot in the command line, and the pet while it works. All stand still with reduced motion. `INFAIX_REDUCED_MOTION=1`, or Ctrl+M in the desktop, sets every duration to zero.
 
 | Effect | Where | Job |
 |---|---|---|

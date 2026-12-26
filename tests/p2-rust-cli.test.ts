@@ -146,6 +146,26 @@ describe("rust cli", { timeout: 180_000 }, () => {
     assert.equal(fs.existsSync(path.join(repo, ".infaix", "settings.json")), false, "the agent changed its own permissions");
   });
 
+  it("lists, chooses and forces models, effort and skills in a plain terminal", () => {
+    const run = (args: string[], input?: string) =>
+      spawnSync(BIN, args, { env: { ...process.env, INFAIX_HOME: home }, encoding: "utf8", timeout: 60_000, cwd: repo, input });
+    const models = run(["models"]);
+    assert.equal(models.status, 0, models.stderr);
+    assert.match(models.stdout, /echo\/echo/);
+    const chosen = run(["model", "echo/echo"]);
+    assert.equal(chosen.status, 0, chosen.stderr);
+    assert.match(run(["models"]).stdout, /\* .*echo\/echo/, "the model in use is marked");
+    assert.notEqual(run(["model", "nobody/nothing"]).status, 0, "a model that does not exist is refused");
+    assert.notEqual(run(["effort", "high"]).status, 0, "echo has no effort levels, so none can be chosen");
+    assert.match(run(["skills", "ponytail"]).stdout, /ponytail/);
+    const forced = run(["-p", "hello", "--skill", "ponytail", "--model", "echo/echo", "--project", repo, "--output-format", "json"]);
+    assert.equal(forced.status, 0, forced.stderr);
+    assert.notEqual(run(["-p", "hello", "--skill", "no-such-skill", "--model", "echo/echo", "--project", repo]).status, 0, "a skill that is not there is not left out silently");
+    const piped = run(["-p", "look at this:", "--stdin", "--model", "echo/echo", "--project", repo], "PIPED TEXT");
+    assert.match(piped.stdout, /PIPED TEXT/);
+    assert.ok(!piped.stdout.includes("\u001b"), "no terminal codes when nobody looks at a terminal");
+  });
+
   it("speaks ACP over stdio for an echo turn", async () => {
     const child = spawn(BIN, ["acp"], {
       env: { ...process.env, INFAIX_HOME: home },

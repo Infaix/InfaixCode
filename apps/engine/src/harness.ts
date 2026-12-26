@@ -23,7 +23,7 @@ import {
 } from "#store";
 import type { Db } from "#store";
 import { boxTemp, dataPath, infaixHome, killTree, readJson, shellCommand, writeJson } from "#platform";
-import { evaluateTool } from "#security";
+import { evaluateTool, redactSecrets } from "#security";
 import { boxState, changedSince, endJournal, holdBox, runHooks } from "#runtime";
 import type { HookConfig, HookEvent } from "#runtime";
 import { loadInstructionSet } from "./instructions.ts";
@@ -406,6 +406,12 @@ export function subagentRunner(
         budgetUsd: MAX_SUBAGENT_BUDGET_USD,
         spawnChild: async ({ def, tools, prompt, budgetUsd }) => {
           const child = createSession(db, { projectId: parent.projectId ?? null, title: `subagent: ${def.name}` });
+          // For the chat that started it. Its own steps carry the id of its own session.
+          const tell = (status: "working" | "done" | "stopped" | "failed") =>
+            deps().broadcast(createEvent("subagent.updated", { id: child.id, name: def.name, task: redactSecrets(prompt).replace(/\s+/g, " ").trim().slice(0, 160), status }, { sessionId: parent.sessionId, projectId: parent.projectId }));
+          tell("working");
+          let ended: "done" | "stopped" | "failed" = "failed";
+          try {
           // Own route token with a USD cap enforced by the gate (HF §5.4): never the parent's token.
           const { token: routeToken, model, contextLimit, fallbacks } = await createRoute(child.id, def.model ?? (parent.fallbacks ? AUTO : parent.model), budgetUsd, parent.sessionId);
           const request: RunRequest = {
@@ -433,14 +439,19 @@ export function subagentRunner(
             box: parent.box,
             checks: parent.checks,
           };
-          const outcome = await new Promise<{ ok: boolean; text?: string; error?: string }>((resolve) => {
+          const outcome = await new Promise<{ ok: boolean; text?: string; error?: string; aborted?: boolean }>((resolve) => {
             if (!startRun(deps(), request, resolve, parent.sessionId)) resolve({ ok: false, error: "could not start subagent" });
           }).finally(() => deps().revokeRoute(routeToken));
           const cost = db
             .prepare("SELECT COALESCE(SUM(est_cost_usd), 0) AS c FROM usage_mirror WHERE session_id = ?")
             .get(child.id) as { c: number };
+          if (outcome.aborted) ended = "stopped";
+          else if (outcome.ok) ended = "done";
           if (!outcome.ok) throw new Error(outcome.error ?? "subagent failed");
           return { text: outcome.text ?? "", costUsd: Number(cost.c) };
+          } finally {
+            tell(ended);
+          }
         },
       },
     );

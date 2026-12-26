@@ -28,7 +28,8 @@ import {
 import type { Db } from "#store";
 import { redactSecrets } from "#security";
 import { GateError, callGate } from "#runtime";
-import { Selector, readOrder } from "./selector.ts";
+import { Selector, changeMyModels, myModels, readOrder } from "./selector.ts";
+import type { MyModels } from "./selector.ts";
 import type { ModelRoute } from "./harness.ts";
 import { boxFor, dataPath, ensureKeysFolder, keysFilePath, keysFolder, openDisks, openPath, pickFolder, unmark, VERSION } from "#platform";
 import { codeMap } from "./codemap.ts";
@@ -77,6 +78,8 @@ function ideFor(state: EngineState): Ide {
       revokeRoute: (token) => depsFor(state).revokeRoute(token),
       mcp: mcpFor(state),
       jobs: () => jobsFor(state),
+      usage: () => gateAdmin(state, "/usage/buckets"),
+      db: state.db,
       model: () => getSettings(state.db).model,
       pick: (model) => (model === AUTO ? readyModels(state)[0] : model),
       // A command left running keeps files of its folder open.
@@ -452,6 +455,13 @@ function lastModel(state: EngineState, sessionId: string): string | undefined {
   return undefined;
 }
 
+/** Saves the favourites and the models used last, and tells every open app and terminal. */
+function keepMyModels(state: EngineState, patch: Partial<Settings>): MyModels {
+  const mine = myModels(putSettings(state.db, patch));
+  state.broadcast(createEvent("models.mine", mine, {}));
+  return mine;
+}
+
 /** Start one agent turn in a session (messages + custom commands). Throws ApiError on refusal. */
 export async function startTurn(state: EngineState, sessionId: string, input: TurnInput): Promise<void> {
   const session = getSession(state.db, sessionId);
@@ -493,6 +503,8 @@ async function prepareAndStartTurn(
   const allowedTools = Array.isArray(input.allowedTools) ? input.allowedTools.filter((t): t is string => typeof t === "string") : undefined;
   const pinned = readTrusted(projectRoot, (trusted) => pinnedSkillText(input.skills, listSkills({ projectRoot, trusted })));
   if (pinned.unknown.length) throw new ApiError(ErrorCodes.BAD_REQUEST, `unknown skill '${pinned.unknown[0]}'`);
+  // Kept with the message, so the app can say which skills a job had.
+  const skillsUsed = pinned.text && Array.isArray(input.skills) ? { skills: input.skills as string[] } : {};
   const history = sessionHistory(state.db, sessionId);
   const before = lastModel(state, sessionId);
   const extraContext: string[] = [];
@@ -522,7 +534,7 @@ async function prepareAndStartTurn(
     if (allowedTools) throw new ApiError(ErrorCodes.BAD_REQUEST, "This limits which tools may be used, and another agent cannot promise that. Choose a model");
     const agent = agentFor(model, settings, mode, prepared.trusted);
     agent.resume = ownConversation(state, sessionId, agent.id);
-    const userEvent = createEvent("message.user", { text, agent: agent.id }, { sessionId, projectId: project?.id });
+    const userEvent = createEvent("message.user", { text, agent: agent.id, ...skillsUsed }, { sessionId, projectId: project?.id });
     state.broadcast(userEvent);
     asked = userEvent.id;
     jobsFor(state).heard(sessionId);
@@ -542,7 +554,8 @@ async function prepareAndStartTurn(
   const own = allowedTools ? [] : ownTools({ watched: !input.onSettled, skills: skillsFor(state, projectRoot, prepared.trusted), notes: Boolean(project) && mode !== "plan", background, draft: input.draft });
   await startWithRoute(state, sessionId, model, ({ token: routeToken, model: first, contextLimit }) => {
     // Only now: a message that no model can take must not stay in the history without an answer.
-    const userEvent = createEvent("message.user", { text, model: first, ...(model === AUTO ? { auto: true } : {}) }, { sessionId, projectId: project?.id });
+    const always = allowedTools || (contextLimit ?? 0) < ALWAYS_NEEDS ? [] : settings.alwaysSkills;
+    const userEvent = createEvent("message.user", { text, model: first, ...(model === AUTO ? { auto: true } : {}), ...skillsUsed, ...(always.length ? { always } : {}) }, { sessionId, projectId: project?.id });
     state.broadcast(userEvent);
     asked = userEvent.id;
     jobsFor(state).heard(sessionId);
@@ -1076,6 +1089,8 @@ export function createHandler(state: EngineState) {
             allowedTools: body.allowedTools,
             skills: body.skills,
           });
+          const used = body.model === AUTO ? undefined : changeMyModels(getSettings(state.db), { used: body.model });
+          if (used) keepMyModels(state, used);
           sendJson(res, 202, { sessionId, accepted: true });
           return;
         }
@@ -1191,6 +1206,16 @@ export function createHandler(state: EngineState) {
       if (pathname === "/v1/models/effort" && req.method === "PUT") {
         const body = await readBody(req);
         sendJson(res, 200, await gateAdmin(state, "/effort", { method: "PUT", body: JSON.stringify({ model: body.model, level: body.level ?? null }) }));
+        return;
+      }
+      if (pathname === "/v1/models/mine" && req.method === "GET") {
+        sendJson(res, 200, myModels(getSettings(state.db)));
+        return;
+      }
+      if (pathname === "/v1/models/mine" && req.method === "POST") {
+        const patch = changeMyModels(getSettings(state.db), await readBody(req));
+        if (!patch) throw new ApiError(ErrorCodes.BAD_REQUEST, "use 'add', 'remove', 'first' or 'used' with a model such as ollama/qwen3");
+        sendJson(res, 200, keepMyModels(state, patch));
         return;
       }
       if (pathname === "/v1/models/order" && req.method === "GET") {

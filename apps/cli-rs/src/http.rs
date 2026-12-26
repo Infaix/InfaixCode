@@ -11,8 +11,17 @@ pub struct Client {
 
 impl Client {
     pub fn new(discovery: Discovery) -> Self {
+        Self::waiting(discovery, 30)
+    }
+
+    /// For what asks others on the internet first, such as every provider for its models.
+    pub fn patient(discovery: Discovery) -> Self {
+        Self::waiting(discovery, 300)
+    }
+
+    fn waiting(discovery: Discovery, seconds: u64) -> Self {
         let agent = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_global(Some(Duration::from_secs(seconds)))
             .http_status_as_error(false)
             .build()
             .into();

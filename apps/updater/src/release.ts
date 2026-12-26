@@ -146,7 +146,7 @@ export async function check(from: Source = source()): Promise<UpdateState> {
     log(`check failed: ${why}`);
     return { ...base, state: "blocked", reason: err instanceof TypeError || (err as Error).name === "TimeoutError" || /server answered|too long/.test(why) ? OFFLINE : why };
   }
-  if (!found) return blocked("There is no release on GitHub yet.");
+  if (!found) return { ...base, state: "current", reason: "There is no release on GitHub yet, so there is nothing newer." };
   const { manifest } = found;
   if (compareVersions(manifest.version, from.current) <= 0) return { ...base, state: "current" };
   if (from.windowsBuild < manifest.minWindowsBuild) return blocked(`InfaixCode ${manifest.version} needs a newer Windows (build ${manifest.minWindowsBuild}, yours is ${from.windowsBuild}). Your version keeps working.`);

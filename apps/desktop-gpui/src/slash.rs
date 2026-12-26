@@ -5,7 +5,7 @@ use models_view::provider_name;
 use widgets::control;
 
 /// Name, the value it takes ("" for none), and what it does.
-const OWN: [(&str, &str, &str); 32] = [
+const OWN: [(&str, &str, &str); 33] = [
     ("new", "", "Start a new chat"),
     ("model", "name", "Choose the model that answers"),
     ("effort", "level", "How long the model thinks before it answers"),
@@ -30,6 +30,7 @@ const OWN: [(&str, &str, &str); 32] = [
     ("sync", "", "Pull and push"),
     ("terminal", "", "Open a new terminal"),
     ("map", "", "Show how the files refer to each other"),
+    ("stats", "", "Show how many tokens your agents used"),
     ("theme", "dark, light or system", "Change the theme"),
     ("usage", "", "Tokens and cost"),
     ("local", "", "Connect LM Studio or Ollama, and download models"),
@@ -335,6 +336,7 @@ impl Shell {
             "sync" => self.perform(&What::Sync, window, cx),
             "terminal" => self.perform(&What::NewTerminal, window, cx),
             "map" => self.set_tab(Tab::Map),
+            "stats" => self.set_tab(Tab::Stats),
             "theme" => {
                 need("dark, light or system")?;
                 if !["dark", "light", "system"].contains(&value) {

@@ -122,7 +122,7 @@ impl Shell {
                         div()
                             .px(px(14.))
                             .py(px(6.))
-                            .text_size(px(11.))
+                            .text_size(px(12.))
                             .text_color(t.muted)
                             .flex()
                             .items_center()
@@ -170,12 +170,12 @@ impl Shell {
                     .when(active, |el| el.bg(t.panel))
                     .hover(move |style| style.bg(hover))
                     .child(div().flex_1().truncate().text_size(px(13.)).child(name))
-                    .child(div().font_family(MONO).text_size(px(11.)).text_color(t.muted).child(kind))
+                    .child(div().font_family(MONO).text_size(px(12.)).text_color(t.muted).child(kind))
                     .when_some(counts, |el, (add, del)| {
-                        el.child(div().font_family(MONO).text_size(px(11.)).text_color(t.ok).child(format!("+{add}")))
-                            .child(div().font_family(MONO).text_size(px(11.)).text_color(t.danger).child(format!("-{del}")))
+                        el.child(div().font_family(MONO).text_size(px(12.)).text_color(t.ok).child(format!("+{add}")))
+                            .child(div().font_family(MONO).text_size(px(12.)).text_color(t.danger).child(format!("-{del}")))
                     })
-                    .when(counts.is_none(), |el| el.child(div().font_family(MONO).text_size(px(11.)).text_color(t.muted).child("large")))
+                    .when(counts.is_none(), |el| el.child(div().font_family(MONO).text_size(px(12.)).text_color(t.muted).child("large")))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.review(path.clone());
                         cx.notify();
@@ -399,7 +399,7 @@ impl Shell {
                         .flex_col()
                         .gap(px(4.))
                         .child(div().rounded(px(widgets::R_SMALL)).border_1().border_color(t.accent).overflow_hidden().child(self.new_file_input.clone()))
-                        .child(div().text_size(px(11.)).text_color(t.muted).child(if self.studio.folder { "Enter creates the folder." } else { "Enter creates the file. Folders in the path are made too." })),
+                        .child(div().text_size(px(12.)).text_color(t.muted).child(if self.studio.folder { "Enter creates the folder." } else { "Enter creates the file. Folders in the path are made too." })),
                 )
             })
             .children(self.rename_bar(t, cx))
@@ -439,7 +439,7 @@ impl Shell {
                     .hover(move |style| style.bg(hover))
                     .tooltip(tip(t, &path))
                     .child(name)
-                    .when(twin, |el| el.child(div().text_size(px(11.)).text_color(t.muted).child(folder)))
+                    .when(twin, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child(folder)))
                     .child(
                         control(t, SharedString::from(format!("tab-close-{id}")), format!("Close {path}"))
                             .size(px(18.))

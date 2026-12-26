@@ -76,6 +76,10 @@ export interface Settings {
   agents: string[];
   /** Skills that go with every message without being pinned. */
   alwaysSkills: string[];
+  /** Models the user marked, best first, shared by the app and the command line. Unset until the first one is known. */
+  favourites?: string[];
+  /** Models used last, newest first. */
+  recentModels?: string[];
 }
 
 /** Another agent on this computer, ready to be started by the worker. */

@@ -191,6 +191,11 @@ mod tests {
                 assert!(contrast(t.edge(), back) >= 3., "edges in {skin:?}: {:.2}", contrast(t.edge(), back));
             }
             assert!(contrast(t.on_fill, t.fill) >= 4.5, "button in {skin:?}: {:.2}", contrast(t.on_fill, t.fill));
+            // Menus and lists over a page of plain text colour, which is the hardest ground they can get.
+            let page = mixed(t.text, t.panel_2, crate::widgets::LENS);
+            for (name, front) in [("text", t.text), ("muted", t.muted), ("accent", t.accent), ("danger", t.danger)] {
+                assert!(contrast(front, page) >= if name == "text" { 7. } else { 4. }, "{name} on a menu in {skin:?}: {:.2}", contrast(front, page));
+            }
             // The lit top of a card, and a see-through window over a white or a black desktop.
             let behind = [0x000000, 0xffffff].map(gpui::rgb);
             let grounds = [mixed(t.panel, t.text, 0.07)].into_iter().chain([t.bg, t.bg_soft].into_iter().flat_map(|ground| behind.map(|back| mixed(back, ground, GLASS))));

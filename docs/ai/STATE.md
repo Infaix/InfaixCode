@@ -39,7 +39,23 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
-### 2026-12-26 (3) — Claude: speech models, dictation everywhere, GitHub search, languages, Open Folder (UNCOMMITTED)
+### 2026-12-26 (5) — Claude: updates, shared models, CLI lists and activity, floating glass
+- **Updates:** installed copies could not update because they had no key and GitHub has no release. The key exists now: private half in `%USERPROFILE%\InfaixCode-release` (never in the repo), public half `apps/updater/update-key.pub`. App and CLI show installed and newest version, progress and errors. `infaix update` asks first; without a terminal it needs `--yes`.
+- **Shared choices:** favourites and recent models are engine settings (`/v1/models/mine`, event `models.mine`). OD-42.
+- **CLI:** `picker.rs` (lists for model, effort, mode, skills, chats, questions), `activity.rs` (fading dot, subagents, commands, tokens, time), `models.rs`, `secrets.rs` (also used by the desktop), `--skill`, `--stdin`. New event `subagent.updated` on the parent chat.
+- **References:** Cline (Apache-2.0), AnythingLLM, crewAI, browser-use (MIT), Firecrawl, Postiz (AGPL-3.0) and the design skills of jakubkrehel and emilkowalski (MIT) were read for ideas. Nothing was copied or installed.
+- **Review:** a separate agent. Its main finding: typing a letter in a question moved the "yes" answer to the front, so Enter could install an update. Fixed with a test, like the gaps in hiding secrets. The fixes themselves were not reviewed. Left as is: marking a favourite in the CLI waits for the engine, and times are off if the engine's clock is.
+- **Not tried:** a real update from GitHub, a real paid model, a Mac, terminals other than a simulated one on Windows.
+
+### 2026-12-26 (4) — Claude: live agent activity, Stats, achievements, pet
+- **Asked by Cedric**, with TokenTracker as the reference. Only its public README was read; no code was taken.
+- **Agent activity:** `working.rs` shows three dots, time, skills and tokens while a job runs. Guesses say "about"; the engine's count replaces them.
+- **Stats (Ctrl+6, `/stats`):** `stats.ts`, `stats-read.ts`, `stats-worker.ts`, `stats_view.rs`. Reads Claude Code, Codex, OpenCode and Gemini CLI only after a yes, keeps counts, model and skill names and times, and file names only as a hash. InfaixCode's own numbers come from the gate (`/admin/usage/buckets`, new column `usage.cached_tokens`). Prices: LiteLLM list or the user's own. See OD-41, D-43.
+- **Each request counts once:** Claude Code by message and request id, Codex by its running totals, OpenCode by its message ids. Codex and OpenCode were compared with their own totals and match.
+- **Review:** a separate agent; its findings are fixed with tests, except that a price can fall back to the same model name of another provider. The fixes themselves were not reviewed.
+- **Not tried:** a real Gemini CLI record, a real paid model, a Mac.
+
+### 2026-12-26 (3) — Claude: speech models, dictation everywhere, GitHub search, languages, Open Folder (`ccd90ea`)
 - Voice: `apps/engine/src/voice.ts` lists, downloads and removes the engine (transcribe.cpp 0.6.0) and four models, all pinned by SHA-256; models Handy already downloaded are used where they are. `speech.rs` runs them in a helper process (`--voice-helper`), `voice.rs` talks to it, `words.rs` corrects names and drops fillers, `voice_view.rs` is the settings page. On 6 real recordings (485 words) the Windows recognizer differed from Parakeet Ultra in 82% of the words.
 - Dictation (`dictation.rs`, `--dictation`, Windows only, off by default): shortcut, bar that never takes the focus, types into the window that was in front when it began, otherwise clipboard. The updater ends it (`endDictation`), the uninstaller removes its own start entry only. OD-40.
 - GitHub search: `searchPacks` with kind, language, activity, licence, sorting and pages. "Look at it" also shows repositories that cannot be installed, with the start of their README as text.

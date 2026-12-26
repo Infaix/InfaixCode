@@ -692,7 +692,7 @@ impl Shell {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_size(px(13.)).truncate().child(mate.name.clone()))
-                            .child(div().text_size(px(11.)).text_color(if busy { t.accent } else { t.muted }).truncate().child(if busy { "working".to_string() } else { mate.job.clone() })),
+                            .child(div().text_size(px(12.)).text_color(if busy { t.accent } else { t.muted }).truncate().child(if busy { "working".to_string() } else { mate.job.clone() })),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.crew.to = Some(id.clone());
@@ -710,8 +710,8 @@ impl Shell {
             flows = flows.child(
                 row(format!("flow-{id}"), format!("Flow {}", flow.name), self.crew.flow.as_ref() == Some(&id))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(flow.name.clone()))
-                    .when(flow.schedule.is_some(), |el| el.child(div().text_size(px(11.)).text_color(t.muted).child("timed")))
-                    .child(div().text_size(px(11.)).text_color(color).child(text))
+                    .when(flow.schedule.is_some(), |el| el.child(div().text_size(px(12.)).text_color(t.muted).child("timed")))
+                    .child(div().text_size(px(12.)).text_color(color).child(text))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.show_flow(id.clone(), cx);
                         cx.notify();
@@ -807,13 +807,13 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .text_color(t.muted)
                     .child(div().flex_1().child(kind))
                     .when_some(look, |el, (text, color)| el.child(div().flex().items_center().gap(px(5.)).text_color(color).child(div().size(px(6.)).rounded_full().bg(color)).child(text))),
             )
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).truncate().child(step.title.clone()))
-            .child(div().text_size(px(12.)).text_color(t.muted).truncate().when(step.kind == "check", |el| el.font_family(MONO).text_size(px(11.))).child(who))
+            .child(div().text_size(px(12.)).text_color(t.muted).truncate().when(step.kind == "check", |el| el.font_family(MONO).text_size(px(12.))).child(who))
             .child(port("pass", t.ok, if step.kind == "agent" { NODE_W / 2. } else { NODE_W * 0.35 }, cx))
             .when(step.kind != "agent", |el| el.child(port("fail", t.danger, NODE_W * 0.65, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -1186,7 +1186,7 @@ impl Shell {
                     .gap(px(8.))
                     .child(div().size(px(7.)).flex_none().rounded_full().bg(color))
                     .child(div().flex_1().truncate().text_size(px(13.)).child(run.title(&step.step_id)))
-                    .child(div().text_size(px(11.)).text_color(color).child(text))
+                    .child(div().text_size(px(12.)).text_color(color).child(text))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.open_tools.remove(&key) {
                             this.open_tools.insert(key);

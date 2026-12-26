@@ -31,6 +31,7 @@ The engine, spend gate, and worker stay in Node. Provider keys stay in the gate.
 | Ctrl+Space | Voice input on or off (on this computer, with the speech model you chose) |
 | Ctrl+Shift+Space, in any program | Dictation, once it is on in Settings, Voice input. Hold and speak, or press twice (Windows) |
 | Ctrl+O | Open a folder |
+| Ctrl+6 | Stats: tokens, prices, skills, achievements, pet |
 | Ctrl+/ | Skills sheet: pin up to four Infaix skills to your messages |
 | Ctrl+P | Open a file by name (searches the whole project) |
 | Ctrl+L | Jump to the agent box |

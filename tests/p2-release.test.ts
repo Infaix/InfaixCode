@@ -262,7 +262,9 @@ describe("an update from a release", { timeout: 60_000 }, () => {
   it("says so when there is no network, no release, or an update failed", async () => {
     assert.match((await check(source({ latest: "http://127.0.0.1:9" }))).reason!, /could not be reached/);
     files = {};
-    assert.match((await check(source())).reason!, /no release/);
+    const none = await check(source());
+    assert.match(none.reason!, /no release/);
+    assert.equal(none.state, "current", "nothing is wrong with this copy");
     publish("1.1.0");
     fs.writeFileSync(path.join(folder, "failed.txt"), "InfaixCode was still open.");
     const failed = await check(source());

@@ -93,6 +93,9 @@ export function openGateDb(file: string = gateDbPath()): DatabaseSync {
     for (const column of ["efforts", "effort_default", "effort"]) db.exec(`ALTER TABLE models ADD COLUMN ${column} TEXT`);
     db.exec("UPDATE models SET updated_at = NULL");
   }
+  const usageCols = db.prepare("PRAGMA table_info(usage)").all() as Array<{ name: string }>;
+  // How much of the input came from the provider's cache. Not known for older rows.
+  if (!usageCols.some((c) => c.name === "cached_tokens")) db.exec("ALTER TABLE usage ADD COLUMN cached_tokens INTEGER");
   const providerCols = db.prepare("PRAGMA table_info(providers)").all() as Array<{ name: string }>;
   if (!providerCols.some((c) => c.name === "plan")) db.exec("ALTER TABLE providers ADD COLUMN plan INTEGER NOT NULL DEFAULT 0");
   seedEcho(db);
@@ -354,6 +357,18 @@ export function reportUsage(db: DatabaseSync, now = new Date()): UsageReport {
     days: db.prepare(`SELECT substr(ts, 1, 10) AS day, ${sums} FROM usage WHERE ts >= ? GROUP BY day ORDER BY day DESC`).all(since) as unknown as UsageReport["days"],
     models: db.prepare(`SELECT COALESCE(provider, '') AS provider, COALESCE(model, '') AS model, ${sums} FROM usage WHERE ts >= ? GROUP BY provider, model ORDER BY costUsd DESC, tokens DESC LIMIT 25`).all(since) as unknown as UsageReport["models"],
   };
+}
+
+/** Everything that was ever used, added up per half hour and model. For the Stats page. */
+export function bucketUsage(db: DatabaseSync) {
+  return db
+    .prepare(
+      `SELECT CAST(strftime('%s', ts) AS INTEGER) / 1800 AS slot, COALESCE(provider, '') AS provider, COALESCE(model, '') AS model, COUNT(*) AS requests,
+       COALESCE(SUM(input_tokens), 0) AS input, COALESCE(SUM(cached_tokens), 0) AS cached, COALESCE(SUM(output_tokens), 0) AS output,
+       COALESCE(SUM(CASE WHEN estimated = 1 THEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) ELSE 0 END), 0) AS estimated
+       FROM usage GROUP BY slot, provider, model`,
+    )
+    .all();
 }
 
 export interface StoredGrant {

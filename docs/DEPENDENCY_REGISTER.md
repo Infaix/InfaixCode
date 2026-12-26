@@ -67,6 +67,7 @@ Pin policy (OD-13): runtime-critical packages are pinned **exactly**; dev toolin
 | D-40 | `libloading` | **0.8.9** | ISC | Desktop: loads the speech engine, only from its own folder and only in the helper process |
 | D-41 | transcribe.cpp | **0.6.0** | MIT | The speech engine (the one Handy uses). Not in the installer: downloaded on request (18 MB on Windows), pinned by SHA-256 in `apps/engine/src/voice.ts` |
 | D-42 | Speech models | pinned commits | Parakeet CC-BY-4.0, Whisper MIT / Apache-2.0, Moonshine MIT | Downloaded on request from Hugging Face (`handy-computer`), pinned by commit and SHA-256 |
+| D-43 | LiteLLM price list | not pinned, it is data | MIT | Fetched at most daily while Stats is used. Only model names and prices are kept, each checked to be a number |
 | D-38 | Node.js `node.exe` | **24.19.0** | MIT and others, see `packaging/licenses/node.txt` | Shipped in the Windows installer, pinned by SHA-256 in `packaging/node.json`. Raise it when Node publishes a security release |
 | DV-01 | `typescript` | pin at P1-01 | Apache-2.0 | strict ESM |
 | DV-02 | `turbo` | 2.11.14 | MIT | task runner |

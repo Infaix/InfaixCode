@@ -257,6 +257,23 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 
 ---
 
+### OD-42 — Shared model choices, and the mouse in the command line
+- **Issue:** Cedric asked on 2026-12-26 for the command line to share its models with the app and to have clickable lists.
+- **What was built:** favourites and recent models live in the engine's settings (`GET/POST /v1/models/mine`). Each app adds what it knew before, once. The command line takes the mouse while it is open, so marking text needs Shift or `/mouse off`. A click never answers a request for permission.
+- **Options:** (a) keep as built; (b) leave the mouse off until `/mouse on`.
+- **Recommendation:** (a). **Status:** open.
+
+---
+
+### OD-41 — Counting other tools, and prices from a public list
+- **Issue:** Cedric asked on 2026-12-26 to track the use of all coding tools, with TokenTracker (MIT) as the reference for ideas. No code was taken.
+- **What was built:** readers for Claude Code, Codex, OpenCode and Gemini CLI, off until the user agrees. They keep counts, model names, skill names and times in `stats/usage.db`, never text or file contents. Prices come from LiteLLM's public JSON on GitHub, at most once a day while Stats is used, and can be replaced per model.
+- **Known limits:** Cursor keeps its counts online; Antigravity's format is not read; Grok saves no split into input and output. Prices leave out discounts and the higher prices of very long requests. Gemini CLI was only tested with made-up files.
+- **Options:** (a) keep as built; (b) ship a price list with each release instead of fetching it.
+- **Recommendation:** (a). **Status:** open.
+
+---
+
 ### OD-40 — Speech engine and dictation in every program
 - **Issue:** Cedric asked on 2026-12-26 for better voice input with a choice of models, usable in the whole computer, with Handy as the example.
 - **What was built:** the engine Handy uses (transcribe.cpp, MIT), as a download of 18 MB on request, and four models to choose from. Everything runs on the computer. Dictation is a background process of the desktop app with a shortcut and a small bar; it types into the program in front. Windows only, off until turned on.

@@ -103,9 +103,9 @@ pub(crate) fn popup(t: &Theme, at: gpui::Point<gpui::Pixels>, rows: Vec<gpui::St
                 .min_w(px(200.))
                 .p(px(4.))
                 .rounded(px(widgets::R_CARD))
-                .bg(t.panel_2)
+                .bg(widgets::lens(&t))
                 .border_1()
-                .border_color(t.line)
+                .border_color(widgets::rim(&t))
                 .shadow_lg()
                 .flex()
                 .flex_col()
@@ -251,6 +251,7 @@ impl Shell {
                     item("Cowork", "Ctrl+3", ShowCowork),
                     item("Map", "Ctrl+4", ShowMap),
                     item("Marketplace", "Ctrl+5", ShowMarket),
+                    item("Stats", "Ctrl+6", ShowStats),
                 ],
             ),
             ("Run", run),
@@ -375,9 +376,9 @@ impl Shell {
                             .overflow_y_scroll()
                             .p(px(4.))
                             .rounded(px(widgets::R_CARD))
-                            .bg(t.panel_2)
+                            .bg(widgets::lens(&t))
                             .border_1()
-                            .border_color(t.line)
+                            .border_color(widgets::rim(&t))
                             .shadow_lg()
                             .flex()
                             .flex_col()

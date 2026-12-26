@@ -74,6 +74,7 @@ impl Shell {
             action("Go to Cowork", "Ctrl+3", Act::Show(Tab::Cowork)),
             action("Go to the map", "Ctrl+4", Act::Show(Tab::Map)),
             action("Go to the Marketplace", "Ctrl+5", Act::Show(Tab::Market)),
+            action("Go to Stats", "Ctrl+6", Act::Show(Tab::Stats)),
             action("Show activity", "Ctrl+Shift+A", Act::Activity),
             action("Open settings", "Ctrl+,", Act::Show(Tab::Settings)),
             action(self.skin.switch_label(), "Ctrl+T", Act::Theme),

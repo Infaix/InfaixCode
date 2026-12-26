@@ -19,6 +19,8 @@ cargo run --manifest-path apps/cli-rs/Cargo.toml -- -p "hello" --model echo/echo
 |---|---|
 | Enter / Shift+Enter | Send / new line |
 | Ctrl+P or `/` | Commands. Up and Down choose, Enter picks |
+| Ctrl+N | Models. Type to narrow the list, Ctrl+F marks a favourite. The app shows the same favourites |
+| Ctrl+E | Effort, if the model has levels |
 | Ctrl+R | Sessions |
 | Shift+Tab | Mode: ask first, auto edit, plan |
 | Esc | Stop the turn |
@@ -28,7 +30,20 @@ cargo run --manifest-path apps/cli-rs/Cargo.toml -- -p "hello" --model echo/echo
 
 `/trace` shows what ran, how long it took, who allowed it and what it cost. Closing the window leaves the engine running. `NO_COLOR=1` turns colours off, `INFAIX_REDUCED_MOTION=1` turns movement off.
 
-Also: `infaix update`, `infaix flows`, `infaix mcp`, `infaix trace <session>`. See `infaix --help`.
+The names under the message box open the same lists with a click. `INFAIX_MOUSE=0` or `/mouse off` gives the mouse back to the terminal, for example to mark text; most terminals also let you mark text with Shift held.
+
+While an agent works, the part above the message box shows the time, the tokens, its subagents and their commands: a fading white dot works, `?` waits for you, `✓` is done, `■` was stopped, `×` failed. Token counts come from the provider; `about` in front means an estimate. Passwords and keys in commands are hidden there. The question that asks for your OK shows the real command.
+
+| Command | What it does |
+|---|---|
+| `/model`, `/effort`, `/mode`, `/skills` | Lists to pick from |
+| `/use <skill> <task>` | The agent has to use this skill |
+| `/update` | A new InfaixCode, fresh models, newer extensions |
+| `infaix model`, `infaix effort`, `infaix skills` | The same without the full screen |
+| `infaix update [check]`, `infaix update models`, `infaix update skills` | Look, or install after a question. `--yes` answers it in a script |
+| `infaix -p "…" --skill NAME --stdin` | One task with a skill, and text from a pipe |
+
+Also: `infaix flows`, `infaix mcp`, `infaix trace <session>`. See `infaix --help`.
 
 Paste a provider key without printing it:
 

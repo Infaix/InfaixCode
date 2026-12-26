@@ -1,14 +1,19 @@
+use crate::activity::{self, Activity, State};
 use crate::args::CliArgs;
 use crate::banner;
 use crate::discovery::{infaix_home, Discovery};
 use crate::headless::open_session;
 use crate::http::{json_str, Client};
+use crate::models::{self, ModelRow};
+use crate::picker::{Entry, Kind, Picker, Row};
+use crate::secrets;
 use crate::sse::spawn_sse;
 use crate::text::{self, Resolved, Seg, Tone};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::update::{self, Found};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::ExecutableCommand;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::buffer::Buffer;
 use ratatui::text::{Line, Span};
@@ -143,6 +148,9 @@ const SIDE_WIDTH: u16 = 36;
 const MENU_ROWS: usize = 8;
 const REVEAL_MS: u64 = 520;
 const HOME_WIDTH: u16 = 78;
+/// The largest a list gets.
+const PICKER_ROWS: u16 = 18;
+const PICKER_WIDTH: u16 = 96;
 
 struct Toast {
     text: String,
@@ -192,7 +200,7 @@ impl Fx {
     }
 
     fn toast(&mut self, text: impl Into<String>, danger: bool) {
-        self.toasts.push(Toast { text: text.into(), danger, born: Instant::now(), closing: None });
+        self.toasts.push(Toast { text: clean(&text.into()), danger, born: Instant::now(), closing: None });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
@@ -270,19 +278,20 @@ fn decode(text: &str, start: Instant, reduced: bool) -> String {
 }
 
 const MODES: [&str; 3] = ["default", "accept-edits", "plan"];
-const SLASH: [(&str, &str); 31] = [
+const MODE_HELP: [(&str, &str); 3] = [("default", "edits and commands wait for your OK"), ("accept-edits", "edits files without asking, commands still ask"), ("plan", "reads and plans, changes nothing")];
+const SLASH: [(&str, &str); 33] = [
     ("/help", "this list"),
     ("/new", "start a new session"),
     ("/sessions", "pick another session"),
     ("/open", "switch session: /open <id>"),
     ("/resume", "same as /sessions"),
     ("/fork", "fork current session"),
-    ("/model", "choose the model that answers"),
-    ("/effort", "how long the model thinks before it answers"),
-    ("/mode", "default | accept-edits | plan"),
+    ("/model", "choose the model that answers (Ctrl+N)"),
+    ("/effort", "how long the model thinks before it answers (Ctrl+E)"),
+    ("/mode", "what the agent may do without asking (Shift+Tab)"),
     ("/cost", "usage for this session"),
     ("/todos", "list todos"),
-    ("/trust", "show or set trust: /trust on|off"),
+    ("/trust", "whether scripts and tools of this folder may run"),
     ("/compact", "compact history"),
     ("/rewind", "rewind: /rewind <n> [code|conversation|both]"),
     ("/abort", "stop the active run"),
@@ -291,24 +300,29 @@ const SLASH: [(&str, &str); 31] = [
     ("/doctor", "run diagnostics"),
     ("/clear", "clear the transcript"),
     ("/theme", "switch dark and light (Ctrl+T)"),
-    ("/skills", "list Infaix skills: /skills [search]"),
-    ("/skill", "pin or unpin a skill for your messages: /skill <name>"),
+    ("/skills", "pick skills that go with every message"),
+    ("/skill", "pin or unpin one skill by its name"),
+    ("/use", "require a skill for one task: /use <skill> <task>"),
     ("/loop", "mission loop until done: /loop [--check <cmd> ;] <goal>"),
     ("/missions", "list mission loops"),
     ("/stop", "stop a mission loop: /stop <id prefix>"),
     ("/build", "build this project and list the errors"),
     ("/test", "run this project's tests"),
     ("/run", "run one of this project's scripts: /run <script>, or /run stop"),
-    ("/update", "leave and get the newest InfaixCode"),
+    ("/update", "InfaixCode itself, your models, or your extensions"),
+    ("/mouse", "clicks on or off. Off lets the terminal select text"),
     ("/quit", "leave the TUI; engine keeps running"),
     ("/exit", "same as /quit"),
 ];
 
 /// Commands whose values are listed once they are chosen.
-const WITH_VALUES: [&str; 7] = ["/model", "/effort", "/mode", "/skill", "/open", "/trust", "/run"];
+const WITH_VALUES: [&str; 10] = ["/model", "/effort", "/mode", "/skill", "/use", "/open", "/trust", "/run", "/update", "/mouse"];
+
+/// These open a list when they stand alone, so Enter runs them at once.
+const OPENS_LIST: [&str; 8] = ["/model", "/effort", "/mode", "/skill", "/open", "/trust", "/update", "/mouse"];
 
 /// Take words. The others stand alone: "/build the login page" is a wish for the agent, not the command.
-const TAKES: [&str; 12] = ["/open", "/model", "/effort", "/mode", "/trust", "/compact", "/rewind", "/skills", "/skill", "/loop", "/stop", "/run"];
+const TAKES: [&str; 15] = ["/use", "/update", "/mouse", "/open", "/model", "/effort", "/mode", "/trust", "/compact", "/rewind", "/skills", "/skill", "/loop", "/stop", "/run"];
 
 /// A tool approval waiting for y or n.
 struct Approval {
@@ -339,6 +353,8 @@ enum Job {
     Lists { project: String },
     /// Runs a script of the project and waits for its end.
     Script { project: String, wanted: String },
+    /// Something slow that must not hold up the others. It gets a client that waits longer.
+    Aside(Box<dyn FnOnce(&Client) -> Outcome + Send>),
 }
 
 /// Names and explanations for the command menu.
@@ -350,10 +366,16 @@ struct Lists {
     tasks: Vec<(String, String)>,
 }
 
-struct ModelRow {
-    route: String,
-    about: String,
-    efforts: Vec<String>,
+/// What a click on a place does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    /// A row of the open list.
+    Pick(usize),
+    /// A row of the command menu.
+    Menu(usize),
+    Open(Kind),
+    /// Inside a list, but on none of its rows.
+    Nothing,
 }
 
 /// Result of a `Job`, read by the event loop.
@@ -365,6 +387,11 @@ enum Outcome {
     Steered { text: String, result: Result<Value, String> },
     Listed(Lists),
     Ran(Result<Value, String>),
+    Looked(Result<Found, String>),
+    /// Lines to show, and whether the lists have to be read again.
+    Said(Result<Vec<String>, String>, bool),
+    Extensions(Result<(Vec<(String, String)>, Vec<String>), String>),
+    Extension { id: String, result: Result<(String, Vec<String>), String> },
 }
 
 struct App {
@@ -400,8 +427,12 @@ struct App {
     /// Transcript lines that arrived while scrolled up.
     new_lines: usize,
     expand_tools: bool,
-    picker: Option<Vec<(String, String, String)>>,
-    picker_idx: usize,
+    picker: Option<Picker>,
+    /// What the job on screen does and uses.
+    activity: Activity,
+    /// Places of the last frame that take a click.
+    hits: std::cell::RefCell<Vec<(Rect, Hit)>>,
+    mouse: bool,
     first_prompt: Option<String>,
     fx: Fx,
     /// Skill ids pinned to every message (at most four).
@@ -427,6 +458,7 @@ struct TerminalGuard;
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = stdout().execute(DisableMouseCapture);
         let _ = disable_raw_mode();
         let _ = stdout().execute(LeaveAlternateScreen);
     }
@@ -480,10 +512,12 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
         new_lines: 0,
         expand_tools: false,
         picker: None,
-        picker_idx: 0,
+        activity: Activity::default(),
+        hits: Default::default(),
+        mouse: std::env::var("INFAIX_MOUSE").map_or(true, |value| value != "0"),
         first_prompt: args.prompt.as_ref().map(|text| text.trim().to_string()).filter(|text| !text.is_empty()),
         fx: Fx::default(),
-        skills: Vec::new(),
+        skills: args.skills.clone(),
         jobs,
         quit: false,
         menu_idx: 0,
@@ -510,8 +544,8 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
 
     let mut last_id = None;
     if args.resume_pick {
-        app.picker = Some(list_sessions(client)?);
-        app.lines.push("pick a session: arrows, Enter, or type the number".into());
+        app.picker = Some(session_picker(client, "")?);
+        app.lines.push("Pick a session, or press Esc and type /new.".into());
     } else {
         let session = open_session(client, args, &project)?;
         last_id = load_session(client, &mut app, &json_str(&session, "id"))?;
@@ -531,12 +565,16 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
     enable_raw_mode().map_err(|err| err.to_string())?;
     let _guard = TerminalGuard;
     stdout().execute(EnterAlternateScreen).map_err(|err| err.to_string())?;
+    if app.mouse {
+        // Without it everything still works from the keyboard.
+        let _ = stdout().execute(EnableMouseCapture);
+    }
     let mut terminal = Terminal::new(ratatui::backend::CrosstermBackend::new(stdout())).map_err(|err| err.to_string())?;
     event_loop(&mut terminal, client, &mut app, rx, results)?;
     if app.update {
         drop(terminal);
         drop(_guard);
-        return Ok(crate::update::run_update(&[]));
+        return Ok(update::run_update(&["--yes".to_string()]));
     }
     Ok(0)
 }
@@ -565,6 +603,11 @@ fn spawn_worker(discovery: Discovery) -> (Sender<Job>, Receiver<Outcome>) {
                     thread::spawn(move || done.send(Outcome::Ran(run_script(&client, &project, &wanted))));
                     continue;
                 }
+                Job::Aside(work) => {
+                    let (discovery, done) = (discovery.clone(), out_tx.clone());
+                    thread::spawn(move || done.send(work(&Client::patient(discovery))));
+                    continue;
+                }
                 Job::Changes { session } => Outcome::Changed { result: client.get(&format!("/v1/sessions/{session}/changes")), session },
             };
             if out_tx.send(outcome).is_err() {
@@ -584,15 +627,7 @@ fn read_lists(client: &Client, project: &str) -> Lists {
     };
     let words = |row: &Value, key: &str| clean(&json_str(row, key));
     Lists {
-        models: rows("/v1/models".into(), "")
-            .iter()
-            .map(|row| ModelRow {
-                route: words(row, "route"),
-                about: if row["free"].as_bool() == Some(true) { "free".into() } else { words(row, "classification") },
-                efforts: row["efforts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(clean).collect(),
-            })
-            .filter(|row| !row.route.is_empty())
-            .collect(),
+        models: models::read(client).unwrap_or_default(),
         skills: rows(format!("/v1/skills?root={root}"), "").iter().map(|row| (words(row, "id"), words(row, "description"))).collect(),
         sessions: list_sessions(client).unwrap_or_default().into_iter().map(|(id, _, title)| (id, clean(&title))).collect(),
         tasks: rows(format!("/v1/tasks?root={root}"), "tasks").iter().map(|row| (words(row, "name"), words(row, "command"))).collect(),
@@ -656,7 +691,7 @@ fn event_loop(
     rx: Receiver<Value>,
     results: Receiver<Outcome>,
 ) -> Result<(), String> {
-    loop {
+    'screen: loop {
         let size = terminal.size().map_err(|err| err.to_string())?;
         let area = Rect::new(0, 0, size.width, size.height);
         let geo = regions(area, app);
@@ -668,6 +703,7 @@ fn event_loop(
         while let Ok(event) = rx.try_recv() {
             if let Some(id) = event.get("sessionId").and_then(Value::as_str) {
                 if !app.session_id.is_empty() && id != app.session_id {
+                    app.activity.hear_agent(id, event["type"].as_str().unwrap_or(""), &event["payload"]);
                     continue;
                 }
             }
@@ -677,18 +713,31 @@ fn event_loop(
             apply_outcome(app, outcome);
         }
 
-        if event::poll(Duration::from_millis(50)).map_err(|err| err.to_string())? {
-            if let Event::Key(key) = event::read().map_err(|err| err.to_string())? {
-                if accept_key(key.kind) {
-                    match handle_key(client, app, key) {
-                        Ok(true) => break,
-                        Ok(false) => {}
-                        Err(err) => {
-                            app.lines.push(format!("  fail  {err}"));
-                            app.status = "error".into();
-                            app.fx.toast(err, true);
-                        }
+        // A moving mouse reports every step, so all that is waiting is taken before the next frame.
+        let mut wait = Duration::from_millis(50);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(80) && event::poll(wait).map_err(|err| err.to_string())? {
+            wait = Duration::ZERO;
+            let done = match event::read().map_err(|err| err.to_string())? {
+                Event::Key(key) if accept_key(key.kind) => handle_key(client, app, key),
+                Event::Mouse(mouse) => {
+                    // A second click in the same moment would land on what the first one changed.
+                    let pressed = matches!(mouse.kind, MouseEventKind::Down(_));
+                    let done = handle_mouse(client, app, mouse);
+                    if pressed && matches!(done, Ok(false)) {
+                        break;
                     }
+                    done
+                }
+                _ => Ok(false),
+            };
+            match done {
+                Ok(true) => break 'screen,
+                Ok(false) => {}
+                Err(err) => {
+                    app.lines.push(format!("  fail  {err}"));
+                    app.status = "error".into();
+                    app.fx.toast(err, true);
                 }
             }
         }
@@ -738,7 +787,7 @@ fn clean(text: &str) -> String {
 
 /// Nothing said yet: the start screen shows instead of an empty transcript.
 fn at_home(app: &App) -> bool {
-    app.picker.is_none() && app.pending_approval.is_none() && !app.running && app.lines.iter().all(|line| line == EMPTY_HINT)
+    app.pending_approval.is_none() && !app.running && app.lines.iter().all(|line| line == EMPTY_HINT)
 }
 
 fn trim_lines(app: &mut App) {
@@ -805,6 +854,30 @@ fn apply_outcome(app: &mut App, outcome: Outcome) {
         Outcome::Listed(lists) => app.lists = lists,
         Outcome::Ran(Ok(build)) => app.lines.extend(script_lines(&build)),
         Outcome::Ran(Err(err)) => app.lines.push(format!("  fail  {}", clean(&err))),
+        Outcome::Looked(Err(err)) => app.lines.push(format!("  fail  {}", clean(&err))),
+        Outcome::Looked(Ok(found)) => {
+            app.lines.extend(found.lines("/update install gets it."));
+            if found.available {
+                ask(app, &format!("Install InfaixCode {}?", found.latest), "update", "Install it", "Leaves this screen. Your chats, settings and keys stay");
+            }
+        }
+        Outcome::Said(Err(err), _) => app.lines.push(format!("  fail  {}", clean(&err))),
+        Outcome::Said(Ok(lines), read) => {
+            app.lines.extend(lines);
+            if read {
+                let _ = app.jobs.send(Job::Lists { project: app.project.clone() });
+            }
+        }
+        Outcome::Extensions(Err(err)) => app.lines.push(format!("  fail  {}", clean(&err))),
+        Outcome::Extensions(Ok((new, lines))) => {
+            app.lines.extend(new.iter().map(|(id, _)| format!("{id} has a newer version. /update skills {id}")));
+            app.lines.extend(lines);
+        }
+        Outcome::Extension { result: Err(err), .. } => app.lines.push(format!("  fail  {}", clean(&err))),
+        Outcome::Extension { id, result: Ok((commit, lines)) } => {
+            app.lines.extend(lines);
+            ask(app, &format!("Install this version of {id}?"), &format!("extension {id} {commit}"), "Install it", "It adds text only, and runs no programs of its own");
+        }
         // The list is a help, not the work: when it fails, the last one stays.
         Outcome::Changed { session, result } => {
             if let (true, Ok(value)) = (session == app.session_id, result) {
@@ -864,7 +937,8 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
             // Enter on a menu row that is not typed out yet takes the row. It runs at once unless it needs more words.
             if let Some((cmd, help)) = menu_choice(app).filter(|(cmd, _)| *cmd != app.input) {
                 let value = cmd.contains(' ');
-                let more = !value && (!SLASH.iter().any(|(own, _)| *own == cmd) || help.contains('<') || WITH_VALUES.contains(&cmd.as_str()));
+                // "/use ponytail" still needs the task.
+                let more = cmd.starts_with("/use ") || !value && !OPENS_LIST.contains(&cmd.as_str()) && (!SLASH.iter().any(|(own, _)| *own == cmd) || help.contains('<') || WITH_VALUES.contains(&cmd.as_str()));
                 app.input = if more { format!("{cmd} ") } else { cmd };
                 app.cursor = app.input.len();
                 app.menu_idx = 0;
@@ -941,7 +1015,9 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
             app.menu_idx = 0;
             app.history_idx = None;
         }
-        KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => open_picker(client, app)?,
+        KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => open_list(client, app, Kind::Sessions, "")?,
+        KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => open_list(client, app, Kind::Models, "")?,
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => open_list(client, app, Kind::Effort, "")?,
         KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.expand_tools = !app.expand_tools;
             app.lines.push(if app.expand_tools {
@@ -978,6 +1054,10 @@ fn handle_approval_key(app: &mut App, key: KeyEvent) {
             return;
         }
     }
+    // Ctrl+Y means something else in most programs.
+    if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return;
+    }
     let approved = match key.code {
         KeyCode::Char('y') | KeyCode::Char('Y') => true,
         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => false,
@@ -1009,48 +1089,150 @@ fn handle_approval_key(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_picker(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, String> {
-    let len = app.picker.as_ref().map(Vec::len).unwrap_or(0);
+    let Some(picker) = app.picker.as_mut() else { return Ok(false) };
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => {
+        KeyCode::Esc => {
             app.picker = None;
             if app.session_id.is_empty() {
-                app.lines.push("no session open. /sessions picks one, /new starts one".into());
+                app.lines.push("No session is open. /sessions picks one, /new starts one.".into());
             }
         }
-        KeyCode::Up => app.picker_idx = app.picker_idx.saturating_sub(1),
-        KeyCode::Down => {
-            if len > 0 {
-                app.picker_idx = (app.picker_idx + 1).min(len - 1);
-            }
-        }
-        KeyCode::Enter => {
-            let chosen = app
-                .picker
-                .as_ref()
-                .and_then(|rows| rows.get(app.picker_idx).cloned());
-            app.picker = None;
-            if let Some((id, _, _)) = chosen {
-                load_session(client, app, &id)?;
-                if let Some(prompt) = app.first_prompt.take() {
-                    send_prompt(app, &prompt);
-                }
-            } else {
-                let session = client.post(
-                    "/v1/sessions",
-                    json!({ "projectRoot": app.project, "title": "New session" }),
-                )?;
-                load_session(client, app, &json_str(&session, "id"))?;
-            }
-        }
-        KeyCode::Char(ch) if ch.is_ascii_digit() => {
-            let n = ch.to_digit(10).unwrap_or(0) as usize;
-            if n >= 1 && n <= len {
-                app.picker_idx = n - 1;
-            }
-        }
+        KeyCode::Up => picker.step(-1),
+        KeyCode::Down | KeyCode::Tab => picker.step(1),
+        KeyCode::BackTab => picker.step(-1),
+        KeyCode::PageUp => picker.step(-(PAGE_ROWS as isize)),
+        KeyCode::PageDown => picker.step(PAGE_ROWS as isize),
+        KeyCode::Home => picker.at = 0,
+        KeyCode::End => picker.step(isize::MAX),
+        KeyCode::Backspace => drop(picker.untyped()),
+        KeyCode::Char('f') if control && picker.kind == Kind::Models => mark_favourite(client, app)?,
+        KeyCode::Char(ch) if !control => picker.typed(ch),
+        KeyCode::Enter => return pick(client, app),
         _ => {}
     }
     Ok(false)
+}
+
+/// Marks or unmarks the chosen model. The desktop app shows the same favourites.
+fn mark_favourite(client: &Client, app: &mut App) -> Result<(), String> {
+    let Some(picker) = app.picker.as_ref() else { return Ok(()) };
+    let (filter, at) = (picker.filter.clone(), picker.at);
+    let Some(row) = picker.chosen().filter(|row| row.value != models::AUTO).cloned() else { return Ok(()) };
+    let mine = client.post("/v1/models/mine", if row.star { json!({ "remove": row.value }) } else { json!({ "add": row.value }) })?;
+    app.lists.models = models::arrange(&client.get("/v1/models")?, &mine);
+    let mut next = models::model_picker(&app.lists.models, &app.model);
+    filter.chars().for_each(|ch| next.typed(ch));
+    // Stay on the model, wherever it went.
+    next.at = next.shown().iter().position(|&index| next.rows[index].value == row.value).unwrap_or(at);
+    app.picker = Some(next);
+    Ok(())
+}
+
+/// Does what the chosen row says. True ends the screen.
+fn pick(client: &Client, app: &mut App) -> Result<bool, String> {
+    let Some(picker) = app.picker.as_mut() else { return Ok(false) };
+    let kind = picker.kind;
+    let Some(row) = picker.chosen().cloned() else { return Ok(false) };
+    if kind == Kind::Skills {
+        // Stays open: people pin more than one.
+        if let Some(at) = app.skills.iter().position(|skill| *skill == row.value) {
+            app.skills.remove(at);
+        } else if app.skills.len() >= 4 {
+            app.fx.toast("Four skills at most. Unpin one first", true);
+            return Ok(false);
+        } else {
+            app.skills.push(row.value.clone());
+        }
+        if let Some(shown) = picker.rows.iter_mut().find(|other| other.value == row.value) {
+            shown.on = !row.on;
+        }
+        return Ok(false);
+    }
+    app.picker = None;
+    match kind {
+        Kind::Sessions => {
+            load_session(client, app, &row.value)?;
+            if let Some(prompt) = app.first_prompt.take() {
+                send_prompt(app, &prompt);
+            }
+        }
+        Kind::Models => choose_model(client, app, &row.value)?,
+        Kind::Effort => choose_effort(client, app, &row.value)?,
+        Kind::Mode => set_mode(client, app, &row.value)?,
+        Kind::Command => {
+            handle_slash(client, app, &row.value)?;
+        }
+        Kind::Confirm => return confirmed(client, app, &row.value),
+        Kind::Skills => {}
+    }
+    Ok(app.quit)
+}
+
+/// The actions that `ask` asks about. Only a chosen row gets here, never something that was typed.
+fn confirmed(client: &Client, app: &mut App, action: &str) -> Result<bool, String> {
+    let words: Vec<&str> = action.split(' ').collect();
+    match words[..] {
+        ["update"] if app.running => app.lines.push("The agent is still working. Let it finish or press Esc, then update.".into()),
+        ["update"] => {
+            app.update = true;
+            app.quit = true;
+        }
+        ["rewind", at, scope] => rewind_cmd(client, app, &format!("{at} {scope} sure"))?,
+        ["extension", id, commit] => {
+            let (id, commit) = (id.to_string(), commit.to_string());
+            queue(app, Job::Aside(Box::new(move |client| Outcome::Said(models::install_extension(client, &id, &commit).map(|line| vec![line]), true))));
+        }
+        _ => app.lines.push("  fail  Nothing was changed: this version has a name InfaixCode cannot read.".into()),
+    }
+    Ok(app.quit)
+}
+
+fn handle_mouse(client: &Client, app: &mut App, mouse: MouseEvent) -> Result<bool, String> {
+    let rows: isize = match mouse.kind {
+        MouseEventKind::ScrollUp => -1,
+        MouseEventKind::ScrollDown => 1,
+        MouseEventKind::Down(MouseButton::Left) => {
+            let at = Position::new(mouse.column, mouse.row);
+            let hit = app.hits.borrow().iter().rev().find(|(place, _)| place.contains(at)).map(|(_, hit)| *hit);
+            return click(client, app, hit);
+        }
+        _ => return Ok(false),
+    };
+    if let Some(picker) = app.picker.as_mut() {
+        picker.step(rows);
+    } else if let Some(approval) = &app.pending_approval {
+        approval.scroll.set(approval.scroll.get().saturating_add_signed(rows));
+    } else {
+        let total = transcript_row_count(app, app.view_w);
+        app.scroll = text::scroll_clamp(app.scroll.saturating_add_signed(-3 * rows), total, app.view_h);
+    }
+    Ok(false)
+}
+
+/// A request for your OK is only ever answered with a key: a click can land there by accident.
+fn click(client: &Client, app: &mut App, hit: Option<Hit>) -> Result<bool, String> {
+    match hit {
+        Some(Hit::Pick(nth)) => {
+            if let Some(picker) = app.picker.as_mut() {
+                picker.at = nth;
+            }
+            pick(client, app)
+        }
+        Some(Hit::Nothing) => Ok(false),
+        // Beside the list: close it, and do nothing else.
+        _ if app.picker.is_some() => {
+            app.picker = None;
+            Ok(false)
+        }
+        _ if app.pending_approval.is_some() => Ok(false),
+        Some(Hit::Menu(nth)) => {
+            app.menu_idx = nth;
+            handle_key(client, app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        }
+        Some(Hit::Open(kind)) => open_list(client, app, kind, "").map(|()| false),
+        None => Ok(false),
+    }
 }
 
 /// Byte index of the char before `cursor`; never splits a UTF-8 character.
@@ -1134,21 +1316,7 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
         return Ok(false);
     }
     if let Some((skill, _)) = app.lists.skills.iter().find(|(id, _)| word[1..] == **id && !SLASH.iter().any(|(name, _)| *name == word) && !app.commands.iter().any(|(name, _)| name == word)).cloned() {
-        if app.running {
-            app.lines.push("a skill goes with a new message: wait until the agent has finished".into());
-            give_back(app, text);
-            return Ok(true);
-        }
-        // For this message only.
-        let rest = text.trim()[word.len()..].trim();
-        let say = if rest.is_empty() { format!("Use the skill {skill} on what we are working on.") } else { rest.to_string() };
-        let before = app.skills.clone();
-        if !app.skills.contains(&skill) {
-            app.skills.truncate(3);
-            app.skills.push(skill);
-        }
-        send_prompt(app, &say);
-        app.skills = before;
+        send_with_skill(app, skill, text.trim()[word.len()..].trim(), text);
         return Ok(true);
     }
     let engine_commands = app.commands.clone();
@@ -1191,10 +1359,23 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
             app.lines.push("abort requested".into());
         }
         "/theme" => app.fx.start_wipe(),
-        "/update" => {
-            app.update = true;
-            app.quit = true;
+        "/update" => update_cmd(client, app, rest)?,
+        "/mouse" => {
+            app.mouse = match rest {
+                "on" => true,
+                "off" => false,
+                _ => !app.mouse,
+            };
+            let _ = if app.mouse { stdout().execute(EnableMouseCapture).map(|_| ()) } else { stdout().execute(DisableMouseCapture).map(|_| ()) };
+            app.fx.toast(if app.mouse { "Clicks are on. Hold Shift to select text" } else { "Clicks are off. The keyboard does everything" }, false);
         }
+        "/use" => match rest.split_once(char::is_whitespace).unwrap_or((rest, "")) {
+            ("", _) => app.lines.push("usage: /use <skill> <task>. /skills lists them.".into()),
+            (skill, task) => {
+                client.get(&format!("/v1/skills/{}?root={}", urlencode(skill), urlencode(&app.project)))?;
+                send_with_skill(app, skill.to_string(), task.trim(), text);
+            }
+        },
         "/build" | "/test" => {
             app.lines.push(format!("{} started. You can go on working; the result shows here.", &name[1..]));
             queue(app, Job::Script { project: app.project.clone(), wanted: name[1..].to_string() });
@@ -1210,15 +1391,10 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
             }
         },
         "/effort" => {
-            let levels = app.lists.models.iter().find(|row| row.route == app.model).map(|row| row.efforts.join(", ")).unwrap_or_default();
-            if levels.is_empty() {
-                app.lines.push(format!("{} has no effort levels to choose from", app.model));
-            } else if rest.is_empty() {
-                app.lines.push(format!("levels: auto, {levels}"));
+            if rest.is_empty() {
+                open_list(client, app, Kind::Effort, "")?;
             } else {
-                let level = if rest == "auto" { Value::Null } else { json!(rest) };
-                client.put("/v1/models/effort", json!({ "model": app.model, "level": level }))?;
-                app.fx.toast(format!("effort: {rest}"), false);
+                choose_effort(client, app, rest)?;
             }
         }
         "/clear" => {
@@ -1233,14 +1409,14 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
             )?;
             load_session(client, app, &json_str(&session, "id"))?;
         }
-        "/sessions" | "/resume" => open_picker(client, app)?,
+        "/sessions" | "/resume" => open_list(client, app, Kind::Sessions, "")?,
         "/trace" => {
             let trace = client.get(&format!("/v1/sessions/{}/trace", app.session_id))?;
             app.lines.extend(trace_lines(&trace));
         }
         "/open" => {
             if rest.is_empty() {
-                app.lines.push("usage: /open <session-id>".into());
+                open_list(client, app, Kind::Sessions, "")?;
             } else {
                 load_session(client, app, rest)?;
             }
@@ -1252,25 +1428,14 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
         }
         "/model" => {
             if rest.is_empty() {
-                let models = client.get("/v1/models")?;
-                if let Some(rows) = models.as_array() {
-                    for row in rows.iter().take(40) {
-                        let route = row.get("route").and_then(Value::as_str).unwrap_or("");
-                        let class = row.get("classification").and_then(Value::as_str).unwrap_or("");
-                        app.lines.push(format!("{route}  {class}"));
-                    }
-                }
-                app.lines.push(format!("current: {}", app.model));
+                open_list(client, app, Kind::Models, "")?;
             } else {
-                let next = client.put("/v1/settings", json!({ "model": rest }))?;
-                app.model = json_str(&next, "model");
-                app.lines.push(format!("model {}", app.model));
-                let _ = app.jobs.send(Job::Lists { project: app.project.clone() });
+                choose_model(client, app, rest)?;
             }
         }
         "/mode" => {
             if rest.is_empty() {
-                app.lines.push(format!("current mode: {}", app.mode));
+                open_list(client, app, Kind::Mode, "")?;
             } else {
                 set_mode(client, app, rest)?;
             }
@@ -1311,7 +1476,8 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
             } else {
                 let trust = client.get(&format!("/v1/projects/{project_id}/trust"))?;
                 let trusted = trust.get("trusted").and_then(Value::as_bool).unwrap_or(false);
-                app.lines.push(format!("workspace trust: {}", if trusted { "on" } else { "off" }));
+                let row = |label: &str, about: &str, value: &str, on: bool| Row { value: value.into(), label: label.into(), about: about.into(), on, ..Default::default() };
+                app.picker = Some(Picker::new(Kind::Command, "Trust this folder", vec![row("Not trusted", "nothing of this folder runs by itself", "/trust off", !trusted), row("Trusted", "its scripts, hooks and tools may run", "/trust on", trusted)]));
             }
         }
         "/compact" => {
@@ -1321,32 +1487,11 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
         }
         "/rewind" => rewind_cmd(client, app, rest)?,
         "/skills" => {
-            let rows = client.get(&format!("/v1/skills?root={}", urlencode(&app.project)))?;
-            let needle = rest.to_lowercase();
-            let mut shown = 0;
-            for row in rows.as_array().into_iter().flatten() {
-                let id = row.get("id").and_then(Value::as_str).unwrap_or("");
-                let desc = row.get("description").and_then(Value::as_str).unwrap_or("");
-                if !needle.is_empty() && !id.to_lowercase().contains(&needle) && !desc.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                let pin = if app.skills.iter().any(|s| s == id) { "*" } else { " " };
-                let brief: String = desc.chars().take(90).collect();
-                app.lines.push(format!("{pin} {id:<28} {brief}"));
-                shown += 1;
-                if shown >= 40 {
-                    app.lines.push("  ... narrow it: /skills <search>".into());
-                    break;
-                }
-            }
-            if shown == 0 {
-                app.lines.push("no skills match".into());
-            }
+            open_list(client, app, Kind::Skills, rest)?;
         }
         "/skill" => {
             if rest.is_empty() {
-                let list = if app.skills.is_empty() { "none".to_string() } else { app.skills.join(", ") };
-                app.lines.push(format!("pinned skills: {list}"));
+                open_list(client, app, Kind::Skills, "")?;
             } else if let Some(i) = app.skills.iter().position(|s| s == rest) {
                 app.skills.remove(i);
                 app.fx.toast(format!("unpinned {rest}"), true);
@@ -1428,13 +1573,15 @@ fn rewind_cmd(client: &Client, app: &mut App, rest: &str) -> Result<(), String> 
         if rows.is_empty() {
             app.lines.push("no checkpoints".into());
         }
-        for (i, row) in rows.iter().enumerate() {
-            let id = row.get("id").and_then(Value::as_str).unwrap_or("");
-            app.lines.push(format!("{i}: {id}"));
+        let label = |i: usize, row: &Value| Some(clean(&json_str(row, "label"))).filter(|label| !label.trim().is_empty()).unwrap_or_else(|| format!("Point {i}"));
+        let row = |(i, row): (usize, &Value)| Row { value: format!("/rewind {i} both"), label: label(i, row), about: json_str(row, "createdAt").replace('T', " ").chars().take(16).collect(), ..Default::default() };
+        if !rows.is_empty() {
+            app.picker = Some(Picker::new(Kind::Command, "Go back to before", rows.iter().enumerate().map(row).collect()));
         }
-        app.lines.push("usage: /rewind <n> [code|conversation|both]".into());
         return Ok(());
     }
+    // Files go back too, so it asks first. "sure" is what the question adds.
+    let (rest, sure) = rest.strip_suffix(" sure").map_or((rest, false), |rest| (rest, true));
     let mut parts = rest.split_whitespace();
     let idx: usize = parts.next().unwrap_or("").parse().map_err(|_| "rewind index must be a number".to_string())?;
     let scope = parts.next().unwrap_or("both");
@@ -1442,6 +1589,19 @@ fn rewind_cmd(client: &Client, app: &mut App, rest: &str) -> Result<(), String> 
         app.lines.push("invalid checkpoint".into());
         return Ok(());
     };
+    if !["code", "conversation", "both"].contains(&scope) {
+        app.lines.push("usage: /rewind <n> [code|conversation|both]".into());
+        return Ok(());
+    }
+    if !sure {
+        let about = match scope {
+            "code" => "Files go back. What was changed since then is lost",
+            "conversation" => "The later messages are removed",
+            _ => "Files and messages go back. What came after is lost",
+        };
+        ask(app, &format!("Go back to {idx}?"), &format!("rewind {idx} {scope}"), "Go back", about);
+        return Ok(());
+    }
     let checkpoint_id = row.get("id").and_then(Value::as_str).unwrap_or("");
     let result = client.post(
         &format!("/v1/sessions/{}/rewind", app.session_id),
@@ -1508,14 +1668,144 @@ fn set_mode(client: &Client, app: &mut App, mode: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn open_picker(client: &Client, app: &mut App) -> Result<(), String> {
-    let rows = list_sessions(client)?;
-    if rows.is_empty() {
-        app.fx.toast("No sessions yet", false);
+fn session_picker(client: &Client, current: &str) -> Result<Picker, String> {
+    let rows = list_sessions(client)?.into_iter().map(|(id, status, title)| Row {
+        label: Some(clean(&title)).filter(|title| !title.trim().is_empty()).unwrap_or_else(|| "Untitled".into()),
+        about: format!("{status}  {}", tail6(&id)),
+        on: id == current,
+        value: id,
+        ..Default::default()
+    });
+    Ok(Picker::new(Kind::Sessions, "Session", rows.collect()))
+}
+
+/// Opens one of the lists. They are read again each time, so what changed in the desktop app shows.
+fn open_list(client: &Client, app: &mut App, kind: Kind, filter: &str) -> Result<(), String> {
+    let row = |value: &str, about: &str, on: bool| Row { value: value.into(), label: value.into(), about: about.into(), on, ..Default::default() };
+    let mut picker = match kind {
+        Kind::Sessions => session_picker(client, &app.session_id)?,
+        Kind::Models => {
+            app.lists.models = models::read(client)?;
+            models::model_picker(&app.lists.models, &app.model)
+        }
+        Kind::Effort => {
+            app.lists.models = models::read(client)?;
+            match models::effort_picker(&app.lists.models, &app.model) {
+                Ok(picker) => picker,
+                Err(why) => {
+                    app.fx.toast(why.clone(), false);
+                    app.lines.push(why);
+                    return Ok(());
+                }
+            }
+        }
+        Kind::Mode => Picker::new(kind, "Mode", MODE_HELP.iter().map(|(mode, help)| row(mode, help, *mode == app.mode)).collect()),
+        Kind::Skills => {
+            let rows = client.get(&format!("/v1/skills?root={}", urlencode(&app.project)))?;
+            app.lists.skills = rows.as_array().into_iter().flatten().map(|row| (clean(&json_str(row, "id")), clean(&json_str(row, "description")))).collect();
+            let mut rows: Vec<Row> = app.lists.skills.iter().map(|(id, about)| row(id, about, app.skills.contains(id))).collect();
+            rows.sort_by_key(|row| !row.on);
+            Picker::new(kind, "Skills for every message", rows)
+        }
+        Kind::Command | Kind::Confirm => return Ok(()),
+    };
+    if picker.rows.is_empty() {
+        app.fx.toast(if kind == Kind::Sessions { "No sessions yet" } else { "Nothing to choose from yet" }, false);
         return Ok(());
     }
-    app.picker_idx = rows.iter().position(|(id, _, _)| *id == app.session_id).unwrap_or(0);
-    app.picker = Some(rows);
+    filter.chars().for_each(|ch| picker.typed(ch));
+    app.picker = Some(picker);
+    Ok(())
+}
+
+/// Asks before something that cannot be taken back. It opens on "Not now", so a stray Enter does nothing.
+fn ask(app: &mut App, question: &str, action: &str, yes: &str, about: &str) {
+    // Never in the middle of a sentence, or over another question. The command is still there to be typed.
+    if !app.input.trim().is_empty() || app.picker.is_some() || app.pending_approval.is_some() {
+        return;
+    }
+    let row = |value: &str, label: &str, about: &str| Row { value: value.into(), label: label.into(), about: about.into(), ..Default::default() };
+    app.picker = Some(Picker::new(Kind::Confirm, question, vec![row("", "Not now", "Nothing changes"), row(action, yes, about)]));
+}
+
+fn choose_model(client: &Client, app: &mut App, route: &str) -> Result<(), String> {
+    if route != models::AUTO && !app.lists.models.is_empty() && !app.lists.models.iter().any(|row| row.route == route) {
+        app.lines.push(format!("{route} is not in your list. /model shows it, /update models refreshes it."));
+        return Ok(());
+    }
+    let next = client.put("/v1/settings", json!({ "model": route }))?;
+    app.model = json_str(&next, "model");
+    app.fx.toast(format!("model: {}", app.model), false);
+    Ok(())
+}
+
+fn choose_effort(client: &Client, app: &mut App, level: &str) -> Result<(), String> {
+    app.lists.models = models::read(client)?;
+    match models::effort_picker(&app.lists.models, &app.model) {
+        Err(why) => app.lines.push(why),
+        Ok(levels) if !levels.rows.iter().any(|row| row.value == level) => {
+            app.lines.push(format!("{} offers {}", app.model, levels.rows.iter().map(|row| row.value.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        Ok(_) => {
+            models::set_effort(client, &app.model, level)?;
+            if let Some(row) = app.lists.models.iter_mut().find(|row| row.route == app.model) {
+                row.effort = (level != models::AUTO).then(|| level.to_string());
+            }
+            app.fx.toast(format!("effort: {level}"), false);
+        }
+    }
+    Ok(())
+}
+
+/// Sends one message that has to use a skill. The pinned ones stay as they are.
+fn send_with_skill(app: &mut App, skill: String, task: &str, typed: &str) {
+    if app.running {
+        app.lines.push("a skill goes with a new message: wait until the agent has finished".into());
+        give_back(app, typed);
+        return;
+    }
+    let say = if task.is_empty() { format!("Use the skill {skill} on what we are working on.") } else { task.to_string() };
+    let before = app.skills.clone();
+    if !app.skills.contains(&skill) {
+        app.skills.truncate(3);
+        app.skills.push(skill);
+    }
+    send_prompt(app, &say);
+    app.skills = before;
+}
+
+fn update_cmd(client: &Client, app: &mut App, rest: &str) -> Result<(), String> {
+    let (what, more) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    match (what, more.trim()) {
+        ("", _) => {
+            let row = |label: &str, about: String, value: &str| Row { value: value.into(), label: label.into(), about, ..Default::default() };
+            app.picker = Some(Picker::new(Kind::Command, "Update", vec![
+                row("Look for a new InfaixCode", format!("you have {}", env!("CARGO_PKG_VERSION")), "/update check"),
+                row("Refresh the models", "asks your providers for their newest".into(), "/update models"),
+                row("Look for newer extensions", "skills and commands from GitHub".into(), "/update skills"),
+            ]));
+        }
+        ("check", _) => {
+            app.fx.toast("Looking for a new version", false);
+            queue(app, Job::Aside(Box::new(|_| Outcome::Looked(update::look()))));
+        }
+        ("install", _) if app.running => app.lines.push("The agent is still working. Let it finish or press Esc, then update.".into()),
+        ("install", _) => ask(app, "Install the newest InfaixCode?", "update", "Install it", "Leaves this screen. Your chats, settings and keys stay"),
+        ("models", _) => {
+            app.fx.toast("Asking your providers for their models", false);
+            queue(app, Job::Aside(Box::new(|client| Outcome::Said(models::sync(client), true))));
+        }
+        ("skills", "") => {
+            app.fx.toast("Looking for newer extensions", false);
+            queue(app, Job::Aside(Box::new(|client| Outcome::Extensions(models::newer_extensions(client)))));
+        }
+        ("skills", id) => {
+            let id = id.to_string();
+            queue(app, Job::Aside(Box::new(move |client| Outcome::Extension { result: models::about_extension(client, &id), id })));
+        }
+        _ => app.lines.push("usage: /update [check|install|models|skills [owner/repo]]".into()),
+    }
+    let _ = client;
     Ok(())
 }
 
@@ -1575,7 +1865,8 @@ fn list_sessions(client: &Client) -> Result<Vec<(String, String, String)>, Strin
     let sessions = client.get("/v1/sessions")?;
     let mut rows = Vec::new();
     if let Some(list) = sessions.as_array() {
-        for row in list {
+        // Subagents show inside the chat that started them.
+        for row in list.iter().filter(|row| !row["title"].as_str().unwrap_or("").starts_with("subagent: ")) {
             rows.push((
                 json_str(row, "id"),
                 json_str(row, "status"),
@@ -1594,6 +1885,7 @@ fn load_session(client: &Client, app: &mut App, session_id: &str) -> Result<Opti
     app.changed.clear();
     app.calls.clear();
     app.live = false;
+    app.activity = Activity::default();
     app.lines.clear();
     app.todos.clear();
     app.running = false;
@@ -1671,7 +1963,22 @@ fn urlencode(value: &str) -> String {
 fn apply_event(app: &mut App, event: &Value) {
     let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
     let payload = event.get("payload").cloned().unwrap_or(Value::Null);
+    app.activity.hear(kind, &payload, event.get("ts").and_then(Value::as_str).unwrap_or(""));
     match kind {
+        "models.mine" => {
+            // Marked or used in the desktop app, or in another terminal.
+            let stars: Vec<&str> = payload["favourites"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            for row in &mut app.lists.models {
+                row.star = stars.contains(&row.route.as_str());
+            }
+            app.lists.models.sort_by_key(|row| (stars.iter().position(|star| *star == row.route).unwrap_or(usize::MAX), !row.free));
+        }
+        "subagent.updated" => {
+            if let Some(agent) = app.activity.agents.iter().find(|agent| Some(agent.id.as_str()) == payload["id"].as_str() && !agent.state.open()) {
+                let line = agent_result(agent);
+                app.lines.push(line);
+            }
+        }
         "mission.updated" => {
             // Only status changes are worth a line; per-round updates show in the transcript itself.
             if let Some(m) = payload.get("mission") {
@@ -1736,10 +2043,9 @@ fn apply_event(app: &mut App, event: &Value) {
         }
         "tool.requested" => {
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
-            let args = &payload["arguments"];
-            let about = ["command", "path", "pattern", "query", "url", "description"].iter().find_map(|key| args[*key].as_str()).unwrap_or("");
-            let (about, cut) = text::clip_chars(about, OUTPUT_CLIP);
-            let line = format!("  ...  {name}  {}{}", clean(about), if cut > 0 { "…" } else { "" }).trim_end().to_string();
+            let step = activity::step_line(name, &payload["arguments"]);
+            let (step, cut) = text::clip_chars(&step, OUTPUT_CLIP);
+            let line = format!("  ...  {step}{}", if cut > 0 { "…" } else { "" });
             app.calls.push((json_str(&payload, "id"), line.clone()));
             app.lines.push(line);
         }
@@ -1747,7 +2053,7 @@ fn apply_event(app: &mut App, event: &Value) {
             // The raw output is kept whole; render clips it, so Ctrl+O also applies to older entries.
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("tool");
             let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            let output = payload.get("output").and_then(Value::as_str).unwrap_or("").replace(OUTPUT_SEP, "");
+            let output = secrets::hide(&payload.get("output").and_then(Value::as_str).unwrap_or("").replace(OUTPUT_SEP, ""));
             let tag = if ok { "ok" } else { "fail" };
             // The result takes the place of the line that announced the call.
             let id = json_str(&payload, "id");
@@ -1790,7 +2096,7 @@ fn apply_event(app: &mut App, event: &Value) {
             let target = [&approval.command, &approval.path, &approval.url].into_iter().find(|text| !text.is_empty()).cloned().unwrap_or_default();
             let mut line = format!("approval  {tool}");
             if !target.is_empty() {
-                line.push_str(&format!("  {target}"));
+                line.push_str(&format!("  {}", secrets::hide(&target)));
             }
             line.push_str("  y allow, n deny");
             app.lines.push(line);
@@ -1871,9 +2177,97 @@ fn apply_event(app: &mut App, event: &Value) {
             } else {
                 app.fx.toast("turn failed, see the transcript", true);
             }
+            app.lines.extend(app.activity.summary().map(|line| format!("  {line}")));
         }
         _ => {}
     }
+}
+
+/// What a subagent left behind, as one line of the transcript.
+fn agent_result(agent: &activity::Agent) -> String {
+    let mut parts = Vec::new();
+    if agent.steps > 0 {
+        parts.push(format!("{} {}", agent.steps, if agent.steps == 1 { "step" } else { "steps" }));
+    }
+    if agent.tokens.total() > 0 {
+        parts.push(agent.tokens.words());
+    }
+    let time = agent.took().map(|took| format!(" in {}", activity::time(took))).unwrap_or_default();
+    let tag = match agent.state {
+        State::Done => "  ok  ",
+        State::Failed => "  fail  ",
+        _ => "  ",
+    };
+    let more = if parts.is_empty() { String::new() } else { format!(": {}", parts.join(", ")) };
+    format!("{tag}subagent {} {}{time}{more}", agent.name, agent.state.word())
+}
+
+fn blend(from: Color, to: Color, part: f32) -> Color {
+    let (Color::Rgb(a, b, c), Color::Rgb(x, y, z)) = (from, to) else { return to };
+    let mix = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * part).round() as u8;
+    Color::Rgb(mix(a, x), mix(b, y), mix(c, z))
+}
+
+/// The sign before a job or a subagent. Each state has its own shape, so it reads without colours too.
+fn state_mark(app: &App, state: State, p: Palette) -> Span<'static> {
+    let strong = |color: Color| Style::default().fg(color);
+    match state {
+        State::Working => {
+            let strength = if app.fx.reduced { 1. } else { activity::pulse(app.opened.elapsed().as_secs_f32()) };
+            let white = if app.fx.light { p.paper } else { Color::Rgb(255, 255, 255) };
+            // Without colours it cannot fade, so it fills and empties.
+            let sign = if app.depth == Depth::Plain && strength < 0.6 { "○ " } else { "● " };
+            Span::styled(sign, strong(blend(p.ground, white, strength)))
+        }
+        State::Waiting => Span::styled("? ", strong(p.accent).add_modifier(Modifier::BOLD)),
+        State::Done => Span::styled("✓ ", strong(p.ok)),
+        State::Stopped => Span::styled("■ ", strong(p.muted)),
+        State::Failed => Span::styled("× ", strong(p.danger)),
+    }
+}
+
+/// What goes on right now: the job, its command, its skills and its subagents.
+fn activity_lines(app: &App, p: Palette, width: usize, most: usize) -> Vec<Line<'static>> {
+    if !app.running || most == 0 {
+        return Vec::new();
+    }
+    let job = &app.activity;
+    let faint = Style::default().fg(p.muted);
+    let line = |mut spans: Vec<Span<'static>>, rest: Vec<(String, Style)>| {
+        let mut room = width.saturating_sub(spans_width(&spans));
+        for (text, style) in rest {
+            let cut = text::take_width(&text, room);
+            room -= text::display_width(&cut);
+            spans.push(Span::styled(cut, style));
+        }
+        Line::from(spans)
+    };
+    let state = if app.pending_approval.is_some() || job.waiting() { State::Waiting } else { State::Working };
+    let word = if app.status == "stopping" { "Stopping" } else if state == State::Waiting { "Waiting for you" } else if app.live { "Writing" } else { "Working" };
+    let took = job.took().or_else(|| app.run_at.map(|at| at.elapsed().as_secs_f64())).map(|took| format!("  {}", activity::time(took))).unwrap_or_default();
+    let mut out = vec![line(vec![state_mark(app, state, p)], vec![(word.into(), Style::default().fg(p.paper)), (took, faint), (format!("  {}", job.tokens().words()), faint)])];
+    if let Some(step) = job.step() {
+        out.push(line(vec![Span::raw("  ")], vec![(step.to_string(), faint)]));
+    }
+    if !job.skills.is_empty() {
+        out.push(line(vec![Span::raw("  ")], vec![("Skills  ".into(), faint), (job.skills.join(", "), Style::default().fg(p.accent))]));
+    }
+    // Those that still work come first, and one line is kept to say how many are not shown.
+    let mut agents: Vec<&activity::Agent> = job.agents.iter().collect();
+    agents.sort_by_key(|agent| !agent.state.open());
+    let room = most.saturating_sub(out.len());
+    let fits = if agents.len() > room { room.saturating_sub(1) } else { agents.len() };
+    for agent in &agents[..fits] {
+        let about = if agent.step.is_empty() { agent.task.clone() } else { agent.step.clone() };
+        let took = agent.took().map(|took| format!("  {}", activity::time(took))).unwrap_or_default();
+        let tokens = if agent.tokens.total() > 0 { format!("  {}{} tokens", if agent.tokens.estimated { "about " } else { "" }, activity::thousands(agent.tokens.total())) } else { String::new() };
+        out.push(line(vec![Span::raw("  "), state_mark(app, agent.state, p)], vec![(agent.name.clone(), Style::default().fg(p.paper)), (format!("  {}{took}{tokens}  ", agent.state.word()), faint), (about, faint)]));
+    }
+    if fits < agents.len() && room > 0 {
+        out.push(line(vec![Span::raw("  ")], vec![(format!("and {} more subagents", agents.len() - fits), faint)]));
+    }
+    out.truncate(most);
+    out
 }
 
 fn panel(title: &str, focused: bool, p: Palette) -> Block<'_> {
@@ -1915,14 +2309,14 @@ fn entry_rows(line: &str, width: usize, expanded: bool, p: Palette) -> Vec<Line<
             let pad = " ".repeat(body_width.saturating_sub(text::display_width(&row)) + 2);
             Line::from(vec![Span::styled("▌ ", Style::default().fg(p.accent)), Span::styled(row, Style::default().fg(p.paper)), Span::raw(pad)]).style(Style::default().bg(p.panel))
         };
-        let mut rows: Vec<Line<'static>> = text::wrap_plain(body, body_width).into_iter().map(bar).collect();
+        let mut rows: Vec<Line<'static>> = text::wrap_text(body, body_width).into_iter().map(bar).collect();
         rows.push(Line::default());
         return rows;
     }
     if let Some(body) = line.strip_prefix("ai   ") {
         let mut rows = Vec::new();
         for row in text::markdown_rows(body) {
-            for wrapped in text::wrap_segments(&row, body_width) {
+            for wrapped in text::wrap_words(&row, body_width) {
                 let mut spans = vec![Span::raw("  ")];
                 spans.extend(wrapped.into_iter().map(|piece| seg_span(piece, p)));
                 rows.push(Line::from(spans));
@@ -1935,9 +2329,9 @@ fn entry_rows(line: &str, width: usize, expanded: bool, p: Palette) -> Vec<Line<
     let (head, body) = line.split_once(OUTPUT_SEP).unwrap_or((line, ""));
     let call = [("  ok  ", "  ✓ "), ("  fail  ", "  × "), ("  ...  ", "  ◌ ")].into_iter().find_map(|(tag, mark)| head.strip_prefix(tag).map(|rest| (mark, rest)));
     let Some((mark, rest)) = call else {
-        return text::wrap_plain(line, width).into_iter().map(|row| Line::from(Span::styled(row, Style::default().fg(color)))).collect();
+        return text::wrap_text(line, width).into_iter().map(|row| Line::from(Span::styled(row, Style::default().fg(color)))).collect();
     };
-    let mut rows: Vec<Line<'static>> = text::wrap_plain(rest, body_width)
+    let mut rows: Vec<Line<'static>> = text::wrap_text(rest, body_width)
         .into_iter()
         .enumerate()
         .map(|(index, row)| Line::from(vec![Span::styled(if index == 0 { mark } else { "    " }, Style::default().fg(color)), Span::styled(row, Style::default().fg(p.paper))]))
@@ -1947,7 +2341,7 @@ fn entry_rows(line: &str, width: usize, expanded: bool, p: Palette) -> Vec<Line<
         let kept = if expanded { kept.to_string() } else { kept.split_whitespace().collect::<Vec<_>>().join(" ") };
         let shown = if cut > 0 { format!("{kept} +{cut} chars") } else { kept };
         let faint = Style::default().fg(if mark == "  × " { p.danger } else { p.muted });
-        rows.extend(text::wrap_plain(&shown, body_width).into_iter().map(|row| Line::from(Span::styled(format!("    {row}"), faint))));
+        rows.extend(text::wrap_text(&shown, body_width).into_iter().map(|row| Line::from(Span::styled(format!("    {row}"), faint))));
     }
     rows
 }
@@ -1990,7 +2384,7 @@ struct Regions {
     rule: Rect,
     transcript: Rect,
     side: Rect,
-    picker: Rect,
+    activity: Rect,
     slash: Rect,
     todos: Rect,
     composer: Rect,
@@ -2028,9 +2422,11 @@ fn slash_menu(app: &App) -> Vec<(String, String)> {
             efforts = if levels.is_empty() { Vec::new() } else { std::iter::once(("auto", "what the model does by itself")).chain(levels.iter().map(|level| (level.as_str(), ""))).collect() };
             efforts
         }
-        "mode" => vec![("default", "edits and commands wait for your OK"), ("accept-edits", "edits files without asking, commands still ask"), ("plan", "reads and plans, changes nothing")],
+        "mode" => MODE_HELP.to_vec(),
+        "update" => vec![("check", "look for a new InfaixCode"), ("install", "leave and get it"), ("models", "ask your providers for their newest models"), ("skills", "look for newer extensions")],
+        "mouse" => vec![("on", "click models, effort, mode and rows"), ("off", "the terminal selects text as usual")],
         "trust" => vec![("on", "scripts, hooks and tools of this folder may run"), ("off", "nothing of this folder runs by itself")],
-        "skill" => pairs(&app.lists.skills),
+        "skill" | "use" => pairs(&app.lists.skills),
         "open" => pairs(&app.lists.sessions),
         "run" => pairs(&app.lists.tasks),
         _ => return Vec::new(),
@@ -2044,7 +2440,10 @@ fn menu_choice(app: &App) -> Option<(String, String)> {
     rows.into_iter().nth(at)
 }
 
-const TIPS: [(&str, &str); 4] = [("Ctrl+P", "commands"), ("Ctrl+R", "sessions"), ("Shift+Tab", "mode"), ("Ctrl+T", "theme")];
+const TIPS: [(&str, &str); 5] = [("Ctrl+P", "commands"), ("Ctrl+N", "model"), ("Ctrl+E", "effort"), ("Shift+Tab", "mode"), ("Ctrl+R", "sessions")];
+/// Rows the activity view may take, and the height a window needs before it takes more than one.
+const ACTIVITY_ROWS: usize = 8;
+const ACTIVITY_FROM: u16 = 20;
 
 fn regions(area: Rect, app: &App) -> Regions {
     let matches = if app.pending_approval.is_some() { 0 } else { slash_menu(app).len() };
@@ -2055,7 +2454,8 @@ fn regions(area: Rect, app: &App) -> Regions {
     let side_width = if area.width >= SIDE_FROM { SIDE_WIDTH } else { 0 };
     let main = area.width - side_width;
     let todo_height = if app.todos.is_empty() || side_width > 0 { 0 } else { (app.todos.len() as u16) + 2 };
-    let picker_height = if app.picker.is_some() { 12 } else { 0 };
+    let most = if area.height >= ACTIVITY_FROM { ACTIVITY_ROWS.min(area.height as usize / 4) } else { 1 };
+    let activity_height = activity_lines(app, palette(app.fx.light), main.saturating_sub(2) as usize, most).len() as u16;
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(6), Constraint::Length(1)])
@@ -2065,7 +2465,7 @@ fn regions(area: Rect, app: &App) -> Regions {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(3),
-            Constraint::Length(picker_height),
+            Constraint::Length(activity_height),
             Constraint::Length(slash_height),
             Constraint::Length(todo_height),
             Constraint::Length(composer_height(app, main)),
@@ -2076,7 +2476,7 @@ fn regions(area: Rect, app: &App) -> Regions {
         rule: rows[1],
         transcript: chunks[0],
         side: Rect { x: area.x + main, width: side_width, ..rows[2] },
-        picker: chunks[1],
+        activity: chunks[1],
         slash: chunks[2],
         todos: chunks[3],
         composer: chunks[4],
@@ -2180,18 +2580,11 @@ fn status_spans(app: &App, p: Palette) -> Vec<Span<'static>> {
             spans.push(Span::styled(check_frame(app.fx.progress(at, CHECK_MS)), Style::default().fg(p.ok)));
         }
     }
-    if let Some(at) = app.run_at.filter(|_| app.running) {
-        if !app.fx.reduced {
-            const FRAMES: [&str; 8] = ["⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽", "⣾"];
-            spans.push(Span::styled(FRAMES[(at.elapsed().as_millis() / 110) as usize % FRAMES.len()], Style::default().fg(p.accent)));
-            spans.push(Span::raw(" "));
-        }
+    if app.running {
+        spans.push(state_mark(app, if app.pending_approval.is_some() { State::Waiting } else { State::Working }, p));
     }
     let color = if app.status == "error" { p.danger } else { p.muted };
     spans.push(Span::styled(decode(&app.status, app.fx.status_at, app.fx.reduced), Style::default().fg(color)));
-    if let Some(at) = app.run_at.filter(|_| app.running) {
-        spans.push(Span::styled(format!("  {} s", at.elapsed().as_secs()), Style::default().fg(p.muted)));
-    }
     spans
 }
 
@@ -2205,12 +2598,16 @@ fn side_lines(app: &App, p: Palette, width: usize, height: usize) -> Vec<Line<'s
         None => out.push(faint("Shown after the first answer".into())),
     }
     out.push(faint(format!("${:.4} spent", app.fx.cost())));
+    let tokens = app.activity.tokens();
+    if tokens.total() > 0 {
+        out.push(faint(format!("{}{} tokens this task", if tokens.estimated || app.live { "About " } else { "" }, activity::thousands(tokens.total()))));
+    }
     if !app.todos.is_empty() {
         out.push(Line::default());
         out.push(head("Plan"));
         for todo in &app.todos {
             let (mark, color, text) = todo_parts(todo, p);
-            for (index, row) in text::wrap_plain(text, width.saturating_sub(2)).into_iter().take(2).enumerate() {
+            for (index, row) in text::wrap_text(text, width.saturating_sub(2)).into_iter().take(2).enumerate() {
                 out.push(Line::from(vec![Span::styled(if index == 0 { mark } else { "  " }, Style::default().fg(color)), Span::styled(row, Style::default().fg(p.paper))]));
             }
         }
@@ -2255,11 +2652,97 @@ fn spans_width(spans: &[Span]) -> usize {
     spans.iter().map(|span| text::display_width(&span.content)).sum()
 }
 
+/// Mode, model and effort under the message box. Each opens its list on a click, or with the key in the hints.
+fn choices(app: &App, p: Palette, at: Rect) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let effort = app.lists.models.iter().find(|row| row.route == app.model && !row.efforts.is_empty()).map(|row| format!("effort {}", row.effort.as_deref().unwrap_or("auto")));
+    let model = if app.model == models::AUTO { "Automatic".to_string() } else { app.model.clone() };
+    for (kind, text, style) in [
+        (Kind::Mode, Some(app.mode.clone()), Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
+        (Kind::Models, Some(model), Style::default().fg(p.paper)),
+        (Kind::Effort, effort, Style::default().fg(p.paper)),
+    ] {
+        let Some(text) = text else { continue };
+        let x = spans_width(&spans) as u16;
+        let label = format!("{} ▾", clean(&text));
+        let width = (text::display_width(&label) as u16).min(at.width.saturating_sub(x));
+        if width > 0 {
+            app.hits.borrow_mut().push((Rect { x: at.x + x, width, ..at }, Hit::Open(kind)));
+        }
+        spans.push(Span::styled(label, style));
+        spans.push(Span::raw("  "));
+    }
+    spans
+}
+
+/// The open list, right above the message box, or below it where there is more room.
+fn draw_picker(frame: &mut ratatui::Frame, app: &App, picker: &Picker, composer: Rect, p: Palette) {
+    let area = frame.area();
+    let shown = picker.shown();
+    let filtered = picker.rows.len() > 6 || !picker.filter.is_empty();
+    let extra = 2 + u16::from(filtered);
+    let lines = picker.window(usize::MAX).len().max(1) as u16;
+    let above = composer.y.saturating_sub(area.y);
+    let below = (area.y + area.height).saturating_sub(composer.y + composer.height + 1);
+    let up = above >= below || above >= lines + extra;
+    let height = (lines + extra).min(PICKER_ROWS).min(if up { above } else { below });
+    if height <= extra || area.width < 12 {
+        return;
+    }
+    let width = composer.width.min(PICKER_WIDTH);
+    let rect = Rect { x: composer.x, y: if up { composer.y - height } else { composer.y + composer.height }, width, height };
+    let inner = width.saturating_sub(2) as usize;
+    let keys = match picker.kind {
+        Kind::Models => "Enter picks, Ctrl+F marks a favourite, Esc closes",
+        Kind::Skills => "Enter pins or unpins, Esc closes",
+        _ => "Enter picks, Esc closes",
+    };
+    let title = format!(" {}  ", text::take_width(&clean(&picker.title), inner.saturating_sub(4)));
+    let foot = if text::display_width(keys) + 4 <= inner { format!(" {keys} ") } else { String::new() };
+    let mut rows = Vec::new();
+    if filtered {
+        let left = if picker.filter.is_empty() { Span::styled("Type to narrow the list", Style::default().fg(p.muted)) } else { Span::styled(clean(&picker.filter), Style::default().fg(p.paper)) };
+        rows.push(split_row(vec![Span::raw(" "), left], vec![Span::styled(format!("{} ", shown.len()), Style::default().fg(p.muted))], inner));
+    }
+    if shown.is_empty() {
+        rows.push(Line::from(Span::styled(" Nothing fits. Backspace takes letters back.", Style::default().fg(p.muted))));
+    }
+    app.hits.borrow_mut().push((rect, Hit::Nothing));
+    let wide = shown.iter().map(|&at| text::display_width(&picker.rows[at].label)).max().unwrap_or(0).min(inner * 3 / 5);
+    for (entry, nth) in picker.window((height - extra) as usize) {
+        let at = match entry {
+            Entry::Head(at) => {
+                rows.push(Line::from(Span::styled(format!(" {}", clean(&picker.rows[at].group)), Style::default().fg(p.muted).add_modifier(Modifier::BOLD))));
+                continue;
+            }
+            Entry::Row(at) => at,
+        };
+        let (row, chosen) = (&picker.rows[at], nth == picker.at);
+        app.hits.borrow_mut().push((Rect { x: rect.x, y: rect.y + 1 + rows.len() as u16, width, height: 1 }, Hit::Pick(nth)));
+        let label = text::take_width(&clean(&row.label), wide);
+        let gap = " ".repeat(wide.saturating_sub(text::display_width(&label)) + 2);
+        let spans = vec![
+            Span::styled(if chosen { "› " } else { "  " }, Style::default().fg(p.accent)),
+            Span::styled(if row.on { "● " } else if row.star { "+ " } else { "  " }, Style::default().fg(p.accent)),
+            Span::styled(label, Style::default().fg(if chosen { p.accent } else { p.paper }).add_modifier(if row.on { Modifier::BOLD } else { Modifier::empty() })),
+            Span::raw(gap),
+            Span::styled(clean(&row.about), Style::default().fg(p.muted)),
+        ];
+        rows.push(split_row(spans, Vec::new(), inner).style(Style::default().bg(if chosen { p.code } else { p.panel })));
+    }
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(rows).block(panel(&title, true, p).title_bottom(Span::styled(foot, Style::default().fg(p.muted)))), rect);
+    if filtered {
+        frame.set_cursor_position((rect.x + 2 + text::display_width(&picker.filter).min(inner.saturating_sub(2)) as u16, rect.y + 1));
+    }
+}
+
 fn draw(frame: &mut ratatui::Frame, app: &App) {
     let p = palette(app.fx.light);
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default().bg(p.ground).fg(p.paper)), area);
     let geo = regions(area, app);
+    app.hits.borrow_mut().clear();
 
     if geo.home {
         let reveal = ease_out(app.fx.progress(app.opened, REVEAL_MS));
@@ -2270,8 +2753,8 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             tips.push(Span::styled(key, Style::default().fg(p.paper)));
             tips.push(Span::styled(format!(" {what}   "), Style::default().fg(p.muted)));
         }
-        if spans_width(&tips) > geo.tips.width as usize {
-            tips.truncate(2);
+        while spans_width(&tips) > geo.tips.width as usize && tips.len() > 2 {
+            tips.truncate(tips.len() - 2);
         }
         frame.render_widget(Paragraph::new(Line::from(tips)).alignment(Alignment::Center), geo.tips);
     }
@@ -2323,22 +2806,9 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         );
     }
 
-    if let Some(rows) = &app.picker {
-        let items: Vec<ListItem> = rows
-            .iter()
-            .enumerate()
-            .skip(app.picker_idx.saturating_sub(geo.picker.height.saturating_sub(3) as usize))
-            .map(|(i, (id, status, title))| {
-                let chosen = i == app.picker_idx;
-                ListItem::new(Line::from(vec![
-                    Span::styled(if chosen { "› " } else { "  " }, Style::default().fg(p.accent)),
-                    Span::styled(format!("{}  ", i + 1), Style::default().fg(p.muted)),
-                    Span::styled(title.clone(), Style::default().fg(if chosen { p.accent } else { p.paper })),
-                    Span::styled(format!("  {status}  {}", tail6(id)), Style::default().fg(p.muted)),
-                ]))
-            })
-            .collect();
-        frame.render_widget(List::new(items).block(panel(" Sessions  Enter opens, Esc closes ", true, p)), geo.picker);
+    if geo.activity.height > 0 {
+        let inside = geo.activity.width.saturating_sub(2) as usize;
+        frame.render_widget(Paragraph::new(activity_lines(app, p, inside, geo.activity.height as usize)).block(Block::default().padding(Padding::horizontal(1))), geo.activity);
     }
 
     let matches = if app.pending_approval.is_some() {
@@ -2349,14 +2819,16 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     if !matches.is_empty() {
         let chosen = app.menu_idx.min(matches.len() - 1);
         let fits = geo.slash.height.saturating_sub(2) as usize;
+        let first = (chosen + 1).saturating_sub(fits);
         let name_width = matches.iter().map(|(cmd, _)| cmd.len()).max().unwrap_or(0).min(40) + 2;
         let items: Vec<ListItem> = matches
             .iter()
             .enumerate()
-            .skip((chosen + 1).saturating_sub(fits))
+            .skip(first)
             .take(fits)
             .map(|(index, (cmd, help))| {
                 let on = index == chosen;
+                app.hits.borrow_mut().push((Rect { x: geo.slash.x, y: geo.slash.y + 1 + (index - first) as u16, width: geo.slash.width, height: 1 }, Hit::Menu(index)));
                 ListItem::new(Line::from(vec![
                     Span::styled(if on { "› " } else { "  " }, Style::default().fg(p.accent)),
                     Span::styled(format!("{cmd:<name_width$}"), Style::default().fg(if on { p.accent } else { p.paper })),
@@ -2438,11 +2910,13 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             right.extend(app.ctx.map(|pct| gauge(pct, p)).unwrap_or_default());
             right.push(Span::styled(format!("  ${:.4}", app.fx.cost()), Style::default().fg(p.muted)));
         }
-        let left = vec![Span::styled(app.mode.clone(), Style::default().fg(p.accent).add_modifier(Modifier::BOLD)), Span::styled(format!("  {}", app.model), Style::default().fg(p.paper))];
+        let left = choices(app, p, Rect { x: area.x + 2, y: area.y + area.height.saturating_sub(2), width: inner as u16, height: 1 });
         if spans_width(&left) + spans_width(&right) + 2 > inner {
             right.clear();
         }
+        rows.truncate(area.height.saturating_sub(2) as usize);
         rows.push(split_row(left, right, inner));
+        rows.push(Line::default());
         let bar: Vec<Line> = (0..area.height).map(|_| Line::from(Span::styled("▌", Style::default().fg(if app.running { p.line } else { p.accent })))).collect();
         frame.render_widget(Clear, area);
         frame.render_widget(Block::default().style(Style::default().bg(p.panel)), area);
@@ -2458,7 +2932,7 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     let width = geo.status.width as usize;
     let hints: &[(&str, &str)] = if app.pending_approval.is_some() {
         &[("y", "allow"), ("n", "deny")]
-    } else if app.running { &[("Esc", "stop"), ("Ctrl+O", "full output")] } else { &[("Ctrl+P", "commands"), ("Ctrl+O", "full output")] };
+    } else if app.running { &[("Esc", "stop"), ("Ctrl+O", "full output")] } else { &[("Ctrl+P", "commands"), ("Ctrl+N", "model"), ("Ctrl+E", "effort")] };
     let mut right = Vec::new();
     if geo.home {
         right.push(Span::styled(concat!("infaix ", env!("CARGO_PKG_VERSION"), " "), Style::default().fg(p.muted)));
@@ -2477,6 +2951,10 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         right.clear();
     }
     frame.render_widget(Paragraph::new(split_row(left, right, width)).style(Style::default().bg(p.ground)), geo.status);
+
+    if let Some(picker) = &app.picker {
+        draw_picker(frame, app, picker, geo.composer, p);
+    }
 
     // Toast stack, top right: newest on top, slides in, collapses as it leaves.
     let width = 46.min(area.width.saturating_sub(2));
@@ -2556,7 +3034,9 @@ mod tests {
             new_lines: 0,
             expand_tools: false,
             picker: None,
-            picker_idx: 0,
+            activity: Activity::default(),
+            hits: Default::default(),
+            mouse: true,
             first_prompt: None,
             fx: Fx::default(),
             skills: Vec::new(),
@@ -2578,7 +3058,7 @@ mod tests {
     fn the_menu_lists_values_and_skills() {
         let mut app = test_app();
         app.lists = Lists {
-            models: vec![ModelRow { route: "p/big".into(), about: "free".into(), efforts: vec!["low".into(), "high".into()] }, ModelRow { route: "echo/echo".into(), about: "local".into(), efforts: Vec::new() }],
+            models: vec![ModelRow { route: "p/big".into(), about: "free".into(), efforts: vec!["low".into(), "high".into()], ..Default::default() }, ModelRow { route: "echo/echo".into(), about: "local".into(), ..Default::default() }],
             skills: vec![("tidy-up".into(), "Cleans code".into())],
             sessions: vec![("01AB".into(), "Fix login".into())],
             tasks: vec![("npm test".into(), "npm test".into())],
@@ -2596,6 +3076,109 @@ mod tests {
         app.model = "p/big".into();
         assert_eq!(rows(&mut app, "/effort "), ["/effort auto", "/effort low", "/effort high"]);
         assert!(rows(&mut app, "/usr/bin is missing").is_empty());
+    }
+
+    fn picker(kind: Kind, names: &[&str]) -> Picker {
+        Picker::new(kind, "A list", names.iter().map(|name| Row { value: name.to_string(), label: name.to_string(), about: "about it".into(), group: "Group".into(), on: *name == names[0], ..Default::default() }).collect())
+    }
+
+    fn working_app() -> App {
+        let mut app = test_app();
+        app.fx.reduced = true;
+        for event in [
+            json!({"type":"message.user","ts":"2026-12-26T10:00:00Z","payload":{"text":"go","skills":["ponytail"]}}),
+            json!({"type":"usage.recorded","payload":{"inputTokens":1200,"outputTokens":30}}),
+            json!({"type":"subagent.updated","ts":"2026-12-26T10:00:01Z","payload":{"id":"a","name":"scout","task":"look around","status":"working"}}),
+            json!({"type":"subagent.updated","ts":"2026-12-26T10:00:01Z","payload":{"id":"b","name":"tester","task":"run tests","status":"working"}}),
+            json!({"type":"tool.requested","payload":{"id":"1","name":"bash","arguments":{"command":"deploy --token abc123"}}}),
+        ] {
+            apply_event(&mut app, &event);
+        }
+        app.activity.hear_agent("a", "tool.requested", &json!({"name":"read","arguments":{"path":"src/a.ts"}}));
+        app
+    }
+
+    #[test]
+    fn the_activity_view_tells_states_apart_and_hides_secrets() {
+        let mut app = working_app();
+        let text = screen(&app, 100, 30).0.join("\n");
+        for part in ["● Working", "1,200 tokens in, 30 out", "bash  deploy --token [hidden]", "ponytail", "scout", "read  src/a.ts", "tester", "run tests"] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        assert!(!text.contains("abc123"));
+        apply_event(&mut app, &json!({"type":"subagent.updated","ts":"2026-12-26T10:00:05Z","payload":{"id":"b","name":"tester","status":"failed"}}));
+        apply_event(&mut app, &json!({"type":"approval.requested","payload":{"id":"q","sessionId":"a","request":{"tool":"bash","command":"curl -u me:abc123 x"}}}));
+        let text = screen(&app, 100, 30).0.join("\n");
+        assert!(text.contains("? Waiting for you") && text.contains("? scout  waiting for you") && text.contains("× tester  failed"), "{text}");
+        assert!(text.contains("curl -u me:abc123 x"), "you judge the real command\n{text}");
+        apply_event(&mut app, &json!({"type":"agent.settled","ts":"2026-12-26T10:00:09Z","payload":{"ok":true}}));
+        assert_eq!(app.lines.last().unwrap(), "  done in 9s: 1,200 tokens in, 30 out, 1 step, 2 subagents");
+        assert!(!screen(&app, 100, 30).0.join("\n").contains("● Working"));
+    }
+
+    #[test]
+    fn without_colours_the_dot_still_moves_and_with_them_it_fades() {
+        let mut app = working_app();
+        app.fx.reduced = false;
+        let marks = |app: &mut App| (0..16).map(|at| { app.opened = Instant::now() - Duration::from_millis(100 * at); state_mark(app, State::Working, DARK) }).collect::<Vec<_>>();
+        let faded = marks(&mut app);
+        assert!(faded.iter().all(|mark| mark.content == "● ") && faded.iter().any(|mark| mark.style != faded[0].style));
+        app.depth = Depth::Plain;
+        let plain = marks(&mut app);
+        assert!(plain.iter().any(|mark| mark.content == "● ") && plain.iter().any(|mark| mark.content == "○ "));
+    }
+
+    #[test]
+    fn lists_draw_in_every_window_and_a_click_finds_the_row_it_shows() {
+        let names: Vec<String> = (0..30).map(|n| format!("model-{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for home in [true, false] {
+            for (width, height) in [(12, 6), (20, 8), (40, 12), (80, 24), (112, 30), (200, 60)] {
+                let mut app = test_app();
+                (app.fx.reduced, app.running) = (true, false);
+                app.lines = if home { vec![EMPTY_HINT.into()] } else { vec!["you  hi".into()] };
+                app.picker = Some(picker(Kind::Models, &names));
+                app.picker.as_mut().unwrap().at = 29;
+                let (rows, _) = screen(&app, width, height);
+                for (place, hit) in app.hits.borrow().iter() {
+                    assert!(place.right() <= width && place.bottom() <= height, "{width}x{height} {place:?}");
+                    if let Hit::Pick(nth) = hit {
+                        assert!(rows[place.y as usize].contains(&names[*nth][..names[*nth].len().min(4)]), "{width}x{height}\n{}", rows.join("\n"));
+                    }
+                }
+                if height >= 24 {
+                    assert!(rows.iter().any(|row| row.contains("› ") && row.contains("model-29")), "{width}x{height}\n{}", rows.join("\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mode_model_and_effort_can_be_clicked() {
+        let mut app = test_app();
+        app.running = false;
+        app.lists.models = vec![ModelRow { route: "p/big".into(), efforts: vec!["high".into()], effort: Some("high".into()), ..Default::default() }];
+        app.model = "p/big".into();
+        let (rows, _) = screen(&app, 100, 30);
+        let hits = app.hits.borrow();
+        for (kind, text) in [(Kind::Mode, "default"), (Kind::Models, "p/big"), (Kind::Effort, "effort high")] {
+            let place = hits.iter().find(|(_, hit)| *hit == Hit::Open(kind)).unwrap().0;
+            let shown: String = rows[place.y as usize].chars().skip(place.x as usize).take(place.width as usize).collect();
+            assert_eq!(shown, format!("{text} ▾"));
+        }
+    }
+
+    #[test]
+    fn questions_open_on_the_safe_answer_and_never_over_a_draft() {
+        let mut app = test_app();
+        app.input = "half a sen".into();
+        ask(&mut app, "Install?", "update", "Install it", "");
+        assert!(app.picker.is_none());
+        app.input.clear();
+        ask(&mut app, "Install?", "update", "Install it", "");
+        // Typing must not move the other answer to the front.
+        app.picker.as_mut().unwrap().typed('i');
+        assert_eq!(app.picker.as_ref().unwrap().chosen().unwrap().value, "");
     }
 
     #[test]

@@ -21,7 +21,7 @@ export interface EventContext {
 }
 
 /** These repeat a whole state that has its own file, so storing each one would only grow the database. */
-const STATE_EVENTS = new Set(["flow.updated", "team.updated", "mcp.updated", "jobs.updated", "learn.updated", "skill.offer", "message.waiting", "message.unheard", "message.taken"]);
+const STATE_EVENTS = new Set(["flow.updated", "team.updated", "mcp.updated", "jobs.updated", "learn.updated", "skill.offer", "models.mine", "message.waiting", "message.unheard", "message.taken"]);
 
 /** Deltas and tool output are live-only (Doc 03 §3.2). */
 export function isLiveOnly(type: string): boolean {

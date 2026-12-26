@@ -13,6 +13,9 @@ use std::ops::Range;
 pub enum Tag {
     Status,
     Usage,
+    Stats,
+    /// A price or a tool was changed: the numbers are new.
+    StatsChanged,
     Copies,
     Log,
     Branches,
@@ -509,6 +512,8 @@ impl Shell {
                 }
             }
             Tag::Usage => self.usage_report = Some(body),
+            Tag::Stats => self.stats_answer(body),
+            Tag::StatsChanged => self.load_stats(),
             Tag::Copies => self.studio.copies = body["copies"].as_array().cloned().unwrap_or_default(),
             Tag::Log => {
                 self.studio.log_more = body["more"].as_bool().unwrap_or(false);
@@ -706,6 +711,7 @@ impl Shell {
                     self.load_errors.insert("map", err);
                 }
             }
+            Tag::Stats => self.stats_failed(err),
             Tag::Build => {
                 self.studio.build = None;
                 self.toast(format!("That did not run: {err}"), Tone::Danger);

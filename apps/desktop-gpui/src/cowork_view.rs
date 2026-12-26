@@ -53,12 +53,12 @@ impl Shell {
                     .gap(px(8.))
                     .child(tag(t, status_text(&m.status), color))
                     .child(div().flex_1().truncate().text_size(px(13.)).child(m.goal.clone()))
-                    .child(div().font_family(MONO).text_size(px(11.)).text_color(t.muted).child(format!("{}/{}", m.round, m.max_rounds))),
+                    .child(div().font_family(MONO).text_size(px(12.)).text_color(t.muted).child(format!("{}/{}", m.round, m.max_rounds))),
             )
             .child(progress_bar(t, fraction, color))
             .when(!m.reason.is_empty(), |el| el.child(div().text_size(px(12.)).text_color(t.muted).line_clamp(2).child(m.reason.clone())))
             .when(!m.check.is_empty(), |el| {
-                el.child(div().font_family(MONO).text_size(px(11.)).text_color(t.muted).truncate().child(format!("check: {}", m.check)))
+                el.child(div().font_family(MONO).text_size(px(12.)).text_color(t.muted).truncate().child(format!("check: {}", m.check)))
             })
             .child(
                 div()

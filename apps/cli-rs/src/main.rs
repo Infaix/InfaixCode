@@ -1,10 +1,14 @@
 mod acp;
+mod activity;
 mod args;
 mod banner;
 mod commands;
 mod discovery;
 mod headless;
 mod http;
+mod models;
+mod picker;
+mod secrets;
 mod sse;
 mod text;
 mod tui;
@@ -21,6 +25,9 @@ use http::Client;
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use tui::run_tui;
+
+/// More would not fit into a conversation.
+const MOST_PIPED: u64 = 2_000_000;
 
 fn main() {
     let argv: Vec<String> = env::args().skip(1).collect();
@@ -44,6 +51,18 @@ fn main() {
         return;
     }
 
+    if parsed.stdin && !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        if let Err(err) = io::stdin().take(MOST_PIPED + 1).read_to_string(&mut buf) {
+            eprintln!("infaix: what was piped in is not text: {err}");
+            std::process::exit(2);
+        }
+        if buf.len() as u64 > MOST_PIPED {
+            eprintln!("infaix: what was piped in is larger than 2 MB. Pass the path of a file instead");
+            std::process::exit(2);
+        }
+        parsed.prompt = Some(format!("{}\n\n{}", parsed.prompt.as_deref().unwrap_or("").trim(), buf.trim()).trim().to_string());
+    }
     if parsed.headless && parsed.prompt.as_deref().unwrap_or("").trim().is_empty() && !io::stdin().is_terminal() {
         let mut buf = String::new();
         let _ = io::stdin().read_to_string(&mut buf);
@@ -57,8 +76,8 @@ fn main() {
         std::process::exit(2);
     }
 
-    // Needs no engine: it stops the one that runs.
-    if parsed.command.as_deref() == Some("update") {
+    // Needs no engine: it stops the one that runs. Models and skills are the engine's.
+    if parsed.command.as_deref() == Some("update") && !matches!(parsed.command_args.first().map(String::as_str), Some("models" | "skills")) {
         std::process::exit(update::run_update(&parsed.command_args));
     }
 
@@ -69,7 +88,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let client = Client::new(discovery);
+    // "update models" asks every provider, which can take a while.
+    let client = if parsed.command.is_some() { Client::patient(discovery) } else { Client::new(discovery) };
 
     if parsed.doctor {
         match client.get("/v1/doctor") {
@@ -99,6 +119,11 @@ fn main() {
             std::process::exit(2);
         }
         std::process::exit(run_headless(&client, &parsed));
+    }
+
+    if env::var("TERM").is_ok_and(|term| term == "dumb") {
+        eprintln!("infaix: this terminal cannot show the full screen. Use infaix -p \"<task>\", infaix model, infaix effort and infaix skills instead");
+        std::process::exit(2);
     }
 
     if !io::stdout().is_terminal() {

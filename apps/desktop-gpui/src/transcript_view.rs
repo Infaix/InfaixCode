@@ -135,7 +135,7 @@ impl Shell {
                                 .py(px(3.))
                                 .border_b_1()
                                 .border_color(t.line)
-                                .child(div().font_family(MONO).text_size(px(11.)).text_color(t.muted).child(if lang.is_empty() { "text".to_string() } else { lang.clone() }))
+                                .child(div().font_family(MONO).text_size(px(12.)).text_color(t.muted).child(if lang.is_empty() { "text".to_string() } else { lang.clone() }))
                                 .child(div().flex().items_center().children(self.code_buttons(t, &format!("{id}-{i}"), text, cx)).child(copy_button(t, format!("copy-{id}-{i}"), "Copy this code", text.clone(), cx))),
                         )
                         .child(
@@ -244,7 +244,7 @@ impl Shell {
             .hover(move |style| style.bg(hover))
             .text_size(px(13.))
             .child(div().flex_none().text_color(t.muted).child(verb))
-            .child(div().flex_none().max_w(relative(0.6)).truncate().font_family(MONO).text_size(px(12.)).child(target))
+            .child(div().min_w_0().max_w(relative(0.6)).truncate().font_family(MONO).text_size(px(12.)).child(target))
             // What came back matters most when it went wrong.
             .child(div().flex_1().min_w_0().truncate().font_family(MONO).text_size(px(12.)).text_color(t.muted).child(if open || line.ok != Some(false) { String::new() } else { first }))
             .when(!mark.is_empty(), |el| el.child(div().flex_none().text_size(px(12.)).text_color(color).child(mark)))
@@ -509,14 +509,8 @@ impl Shell {
         }
         if self.refreshing {
             col = col.child(div().text_size(px(12.)).text_color(t.muted).child("Refreshing."));
-        } else if self.busy() && !self.live {
-            col = col.child(div().text_size(px(12.)).text_color(t.muted).child(if self.stopping {
-                "Stopping."
-            } else if self.approval.is_some() {
-                "Waiting for your answer."
-            } else {
-                "Working."
-            }));
+        } else {
+            col = col.children(self.working_view(t));
         }
         div()
             .flex_1()

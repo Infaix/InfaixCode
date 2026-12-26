@@ -189,6 +189,9 @@ describe("e2e harness", { timeout: 120_000 }, () => {
     const sessions = (await api("GET", `/v1/sessions?projectId=${projectId}`)).body;
     const child = sessions.find((s: any) => s.title === "subagent: scout");
     assert.ok(child);
+    // The chat that started it can show that it works, and how it ended.
+    const told = events.filter((e) => e.type === "subagent.updated").map((e) => e.payload);
+    assert.deepEqual(told, ["working", "done"].map((status) => ({ id: child.id, name: "scout", task: "read a.txt", status })));
     const gateDb = new DatabaseSync(path.join(home, "gate.db"), { readOnly: true });
     const link = gateDb.prepare("SELECT root_id FROM session_roots WHERE session_id = ?").get(child.id) as { root_id: string } | undefined;
     gateDb.close();
@@ -199,6 +202,23 @@ describe("e2e harness", { timeout: 120_000 }, () => {
     assert.ok(childRead, JSON.stringify(childEvents.map((e: any) => e.type)));
     assert.equal(childRead.payload.ok, false);
     assert.match(childRead.payload.output, /no reads today/);
+  });
+
+  it("shares favourite and recent models between everything that is open", async () => {
+    const mine = async (body?: unknown) => (await api(body ? "POST" : "GET", "/v1/models/mine", body)).body;
+    assert.equal((await mine()).favourites, null, "nobody chose any yet");
+    assert.deepEqual((await mine({ adopt: ["a/one", "a/one", "nonsense", 3], recent: ["b/old"] })).favourites, ["a/one"]);
+    for (const body of [null, 5, [], {}]) assert.equal((await api("POST", "/v1/models/mine", body)).status, 400, "nonsense is refused, not a crash");
+    assert.deepEqual((await mine({ adopt: ["x/other", "a/one"] })).favourites, ["a/one", "x/other"], "nothing that was marked is lost");
+    await mine({ remove: "x/other" });
+    await mine({ add: "b/two" });
+    await mine({ add: "b/two" });
+    assert.deepEqual((await mine({ first: "b/two" })).favourites, ["b/two", "a/one"]);
+    assert.deepEqual((await mine({ remove: "a/one" })).favourites, ["b/two"]);
+    assert.equal((await api("POST", "/v1/models/mine", { add: "no route" })).status, 400);
+    const now = await mine();
+    assert.equal(now.recent[0], "echo/echo", "a model that got a message counts as used");
+    assert.ok(now.recent.includes("b/old"));
   });
 
   it("stopping a run stops its subagent too, and the session can be used again", async () => {
@@ -221,6 +241,7 @@ describe("e2e harness", { timeout: 120_000 }, () => {
       assert.equal(settled.length, 1);
       assert.equal(settled[0].payload.aborted, true);
     }
+    assert.ok(await waitFor(async () => (await api("GET", `/v1/sessions/${own.id}/transcript`)).body.events.findLast((e: any) => e.type === "subagent.updated")?.payload.status === "stopped", 5_000, 100));
     // Nobody can answer it any more: it leaves the screen, and a late yes is refused.
     assert.equal((await inOwn("approval.decided"))?.payload.expired, true);
     assert.equal((await api("POST", `/v1/approvals/${asked.payload.id}/decide`, { approved: true })).status, 409);

@@ -1,7 +1,7 @@
 // The user's order of models: which of them can be asked now, and what each one said when it could not answer.
 // The engine decides, the gate never does (ADR-013). The gate still checks every request by itself.
 import { timeText, whyText } from "#contracts";
-import type { Why } from "#contracts";
+import type { Settings, Why } from "#contracts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -79,6 +79,35 @@ export class Selector {
 }
 
 /** What the user sent as an order, cleaned. Undefined when it is no list of model names. */
+export interface MyModels {
+  /** Null when nobody chose any yet. */
+  favourites: string[] | null;
+  recent: string[];
+}
+
+export const myModels = (now: Settings): MyModels => ({ favourites: now.favourites ?? null, recent: now.recentModels ?? [] });
+
+const KEEP_RECENT = 6;
+const MOST_FAVOURITES = 200;
+
+const route = (value: unknown): string | undefined => (typeof value === "string" && /^[^\s/]+\/\S+$/.test(value) && value.length <= 200 ? value : undefined);
+
+/** One change at a time, so the app and the command line cannot overwrite each other's list. */
+export function changeMyModels(now: Settings, body: Record<string, unknown> | null): Pick<Settings, "favourites" | "recentModels"> | undefined {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return undefined;
+  const { favourites = [], recentModels = [] } = now;
+  const list = (value: unknown, most: number) => (Array.isArray(value) ? [...new Set(value.map(route).filter((one) => one !== undefined))].slice(0, most) : []);
+  // What one app remembers from before they were shared goes behind what is shared already. Each app does this once.
+  const both = (shared: string[], own: unknown) => [...shared, ...(Array.isArray(own) ? own : [])];
+  if ("adopt" in body) return { favourites: list(both(favourites, body.adopt), MOST_FAVOURITES), recentModels: list(both(recentModels, body.recent), KEEP_RECENT) };
+  const [add, remove, first, used] = [body.add, body.remove, body.first, body.used].map(route);
+  if (add) return { favourites: favourites.includes(add) ? favourites : [...favourites, add].slice(0, MOST_FAVOURITES), recentModels };
+  if (remove) return { favourites: favourites.filter((one) => one !== remove), recentModels };
+  if (first) return { favourites: [first, ...favourites.filter((one) => one !== first)].slice(0, MOST_FAVOURITES), recentModels };
+  if (used) return { favourites: now.favourites, recentModels: [used, ...recentModels.filter((one) => one !== used)].slice(0, KEEP_RECENT) };
+  return undefined;
+}
+
 export function readOrder(value: unknown): string[] | undefined {
   if (!Array.isArray(value) || !value.every((model) => typeof model === "string" && model.includes("/") && !model.startsWith("agent/") && model.length <= 200)) return undefined;
   return [...new Set(value as string[])].slice(0, MAX_ORDER);

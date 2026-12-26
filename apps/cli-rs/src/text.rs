@@ -130,6 +130,59 @@ pub fn wrap_segments(row: &[Seg], width: usize) -> Vec<Vec<Seg>> {
     out
 }
 
+/// For plain output: a model or an error must not steer the terminal. Files and pipes get the text as it is.
+pub fn tame(text: &str, terminal: bool) -> String {
+    if terminal { text.chars().filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')).collect() } else { text.to_string() }
+}
+
+/// Wraps styled text between words. A word longer than a row is cut, as in `wrap_segments`. The space at a break is left
+/// out, so text that has to be shown exactly, such as a command to approve, uses the other one.
+pub fn wrap_words(row: &[Seg], width: usize) -> Vec<Vec<Seg>> {
+    let glyphs: Vec<(char, Tone)> = row.iter().flat_map(|piece| piece.text.chars().map(|ch| (ch, piece.tone))).collect();
+    let width = width.max(1);
+    let mut out = Vec::new();
+    let mut rest = &glyphs[..];
+    loop {
+        let (mut col, mut end, mut gap) = (0, 0, None);
+        for (at, (ch, _)) in rest.iter().enumerate() {
+            let w = if *ch == '\t' { 4 } else { char_width(*ch) };
+            if col > 0 && w > 0 && col + w > width {
+                // A space right at the edge ends the row by itself.
+                if *ch == ' ' {
+                    gap = Some(at);
+                }
+                break;
+            }
+            // Spaces before the first word are an indent.
+            if *ch == ' ' && rest[..at].iter().any(|(ch, _)| *ch != ' ') {
+                gap = Some(at);
+            }
+            col += w;
+            end = at + 1;
+        }
+        let (stop, next) = match gap {
+            _ if end == rest.len() => (end, end),
+            Some(gap) => (gap, gap + 1),
+            None => (end, end),
+        };
+        let line: Vec<Seg> = rest[..stop].iter().fold(Vec::new(), |mut line, (ch, tone)| {
+            push_glyph(&mut line, *tone, ch.encode_utf8(&mut [0; 4]));
+            line
+        });
+        // Leaves out control characters and widens tabs. It never needs a second row here.
+        out.extend(wrap_segments(&line, width));
+        rest = &rest[next..];
+        if rest.is_empty() {
+            return out;
+        }
+    }
+}
+
+/// Wraps plain text between words. Each newline starts a new row.
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    text.split('\n').flat_map(|line| wrap_words(&[seg(line, Tone::Plain)], width)).map(|row| row.into_iter().map(|piece| piece.text).collect()).collect()
+}
+
 /// Wraps plain text. Each newline starts a new row; an empty line is one empty row.
 pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     let mut rows = Vec::new();
@@ -442,6 +495,17 @@ mod tests {
         assert_eq!(wrap_plain("abcdef", 4), vec!["abcd", "ef"]);
         assert_eq!(wrap_plain("a\nb", 5), vec!["a", "b"]);
         assert_eq!(wrap_plain("", 5), vec![""]);
+        assert_eq!(wrap_text("one two three", 8), vec!["one two", "three"]);
+        assert_eq!(wrap_text("one two", 3), vec!["one", "two"]);
+        assert_eq!(wrap_text("a unbreakable b", 5), vec!["a", "unbre", "akabl", "e b"]);
+        assert_eq!(wrap_text("  indented words\n\nend", 10), vec!["  indented", "words", "", "end"]);
+        assert_eq!(wrap_text("漢字 漢字", 5), vec!["漢字", "漢字"]);
+        assert_eq!(wrap_text("trailing ", 8), vec!["trailing"]);
+        for text in ["", " ", "   ", "a\tb c", "x\u{301}y z", "🙂🙂 🙂"] {
+            for width in 0..9 {
+                assert!(wrap_text(text, width).iter().all(|row| display_width(row) <= width.max(4)), "{text:?} {width}");
+            }
+        }
     }
 
     #[test]

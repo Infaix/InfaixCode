@@ -24,10 +24,45 @@ pub(crate) enum Update {
     Failed(String),
 }
 
+/// What the updater said beside the state.
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Facts {
+    current: String,
+    latest: String,
+    /// Why there is nothing newer, when that needs saying.
+    reason: String,
+    /// How much of the download is there, 0 to 1.
+    part: Option<f32>,
+}
+
+impl Facts {
+    fn hear(&mut self, line: &str) {
+        let Ok(data) = serde_json::from_str::<Value>(line) else { return };
+        let detail = worker_text(&data, "detail");
+        self.part = detail.rsplit(' ').next().and_then(|word| word.strip_suffix('%')).and_then(|number| number.parse::<f32>().ok()).filter(|number| number.is_finite()).map(|number| (number / 100.).clamp(0., 1.));
+        if let Some(result) = data.get("result").filter(|result| result.get("current").is_some()) {
+            (self.current, self.reason) = (worker_text(result, "current"), worker_text(result, "reason"));
+            // After an install the source folder already says the new version is the current one.
+            self.latest = worker_text(result, "latest");
+        }
+    }
+
+    /// "Installed 1.0.0. Available 1.0.1."
+    fn versions(&self, state: &Update) -> String {
+        let current = if self.current.is_empty() { env!("CARGO_PKG_VERSION") } else { &self.current };
+        match state {
+            Update::Available(_) if !self.latest.is_empty() => format!("Installed {current}. Available {}.", self.latest),
+            Update::Working(_) | Update::Ready | Update::Restarting | Update::Installing if !self.latest.is_empty() => format!("Getting {}.", self.latest),
+            _ => format!("Installed {current}."),
+        }
+    }
+}
+
 pub(crate) struct Updates {
     pub state: Update,
+    facts: Facts,
     program: Option<PathBuf>,
-    lines: Option<Receiver<Update>>,
+    lines: Option<Receiver<(Update, Facts)>>,
     /// The engine started before its code was last changed.
     pub old_engine: bool,
     stopping: Option<Receiver<Result<String, String>>>,
@@ -36,7 +71,7 @@ pub(crate) struct Updates {
 impl Updates {
     pub fn new() -> Self {
         // Read now: once the new version is in place, this path is the new program.
-        Self { state: Update::Unknown, program: std::env::current_exe().ok(), lines: None, old_engine: false, stopping: None }
+        Self { state: Update::Unknown, facts: Facts::default(), program: std::env::current_exe().ok(), lines: None, old_engine: false, stopping: None }
     }
 }
 
@@ -105,23 +140,26 @@ fn read_stop(output: &str) -> Result<String, String> {
     }
 }
 
-fn run(command: &'static str) -> Receiver<Update> {
+fn run(command: &'static str, mut facts: Facts) -> Receiver<(Update, Facts)> {
     let (tx, rx) = channel();
+    let mut after = facts.clone();
     std::thread::spawn(move || {
-        let start = || -> Result<(), String> {
+        let mut start = || -> Result<(), String> {
             let mut child = updater(&[command])?.spawn().map_err(|err| format!("the updater did not start: {err}"))?;
             let mut last = Update::Unknown;
             for line in BufReader::new(child.stdout.take().ok_or("the updater gave no output")?).lines().map_while(Result::ok) {
+                facts.hear(&line);
                 if let Some(next) = read_line(&line, &last) {
                     last = next.clone();
-                    let _ = tx.send(next);
+                    let _ = tx.send((next, facts.clone()));
                 }
             }
             let _ = child.wait();
             if matches!(last, Update::Unknown | Update::Working(_)) { Err("the updater stopped before it was done".into()) } else { Ok(()) }
         };
         if let Err(err) = start() {
-            let _ = tx.send(Update::Failed(err));
+            after.part = None;
+            let _ = tx.send((Update::Failed(err), after));
         }
     });
     rx
@@ -131,14 +169,14 @@ impl Shell {
     pub(crate) fn check_update(&mut self) {
         if !matches!(self.updates.state, Update::Checking | Update::Working(_) | Update::Ready | Update::Restarting | Update::Installing) {
             self.updates.state = Update::Checking;
-            self.updates.lines = Some(run("check"));
+            self.updates.lines = Some(run("check", self.updates.facts.clone()));
         }
     }
 
     pub(crate) fn install_update(&mut self) {
         if matches!(self.updates.state, Update::Available(_)) {
             self.updates.state = Update::Working("Starting".into());
-            self.updates.lines = Some(run("apply"));
+            self.updates.lines = Some(run("apply", self.updates.facts.clone()));
         }
     }
 
@@ -153,7 +191,7 @@ impl Shell {
         }
         if self.may_quit(cx) {
             self.updates.state = Update::Working("Stopping the engine".into());
-            self.updates.lines = Some(run("finish"));
+            self.updates.lines = Some(run("finish", self.updates.facts.clone()));
         }
     }
 
@@ -218,8 +256,9 @@ impl Shell {
     }
 
     fn drain_update_lines(&mut self, cx: &mut Context<Self>) -> bool {
-        let news: Vec<Update> = self.updates.lines.iter().flat_map(|lines| lines.try_iter()).collect();
-        let Some(last) = news.into_iter().last() else { return false };
+        let news: Vec<(Update, Facts)> = self.updates.lines.iter().flat_map(|lines| lines.try_iter()).collect();
+        let Some((last, facts)) = news.into_iter().last() else { return false };
+        self.updates.facts = facts;
         if let Update::Failed(err) = &last {
             self.toast(format!("Update: {err}"), Tone::Danger);
         }
@@ -297,6 +336,7 @@ impl Shell {
             Update::Unknown if release => ("Looks for a new release on GitHub.".to_string(), t.muted),
             Update::Unknown => ("Compares this copy with the InfaixCode repository on GitHub.".to_string(), t.muted),
             Update::Checking => ("Looking for a new version.".into(), t.muted),
+            Update::Current if !self.updates.facts.reason.is_empty() => (self.updates.facts.reason.clone(), t.muted),
             Update::Current => ("You have the latest version.".into(), t.ok),
             Update::Available(_) if release => ("A new version is ready to download.".into(), t.text),
             Update::Available(titles) => (format!("{} new {} on GitHub.", titles.len(), if titles.len() == 1 { "change" } else { "changes" }), t.text),
@@ -346,11 +386,13 @@ impl Shell {
                             .flex_col()
                             .gap(px(2.))
                             .child("Updates")
+                            .child(div().text_size(px(12.)).text_color(t.text).child(self.updates.facts.versions(state)))
                             .child(div().id("update-state").role(gpui::Role::Status).text_size(px(12.)).text_color(color).child(text))
-                            .child(div().text_size(px(12.)).text_color(t.muted).child("Sessions, settings, keys and spend records are kept. A backup is made first.")),
+                            .child(div().text_size(px(12.)).text_color(t.muted).child("Chats, settings, keys, model choices and skills are kept. A backup is made first.")),
                     )
                     .child(button),
             )
+            .children(self.updates.facts.part.filter(|_| matches!(state, Update::Working(_))).map(|part| widgets::progress_bar(t, part, t.accent)))
             .children(titles.iter().take(8).map(|title| div().pl(px(12.)).text_size(px(12.)).text_color(t.muted).truncate().child(title.clone())))
             .into_any_element()
     }
@@ -358,7 +400,19 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Update, read_line, read_stop};
+    use super::{Facts, Update, read_line, read_stop};
+
+    #[test]
+    fn knows_both_versions_and_how_far_the_download_is() {
+        let mut facts = Facts::default();
+        assert_eq!(facts.versions(&Update::Unknown), concat!("Installed ", env!("CARGO_PKG_VERSION"), "."));
+        facts.hear(r#"{"result":{"state":"available","current":"1.0.0","latest":"1.0.1","commits":[]}}"#);
+        assert_eq!(facts.versions(&Update::Available(Vec::new())), "Installed 1.0.0. Available 1.0.1.");
+        facts.hear(r#"{"step":"download","detail":"version 1.0.1, 45%"}"#);
+        assert_eq!((facts.part, facts.versions(&Update::Working(String::new())).as_str()), (Some(0.45), "Getting 1.0.1."));
+        facts.hear(r#"{"step":"verify","detail":"Checking the download"}"#);
+        assert_eq!(facts.part, None);
+    }
 
     #[test]
     fn reads_how_stopping_the_engine_went() {

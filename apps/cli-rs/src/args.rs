@@ -19,6 +19,10 @@ pub struct CliArgs {
     pub continue_last: bool,
     pub resume: Option<String>,
     pub resume_pick: bool,
+    /// Skills this task has to use.
+    pub skills: Vec<String>,
+    /// Adds what is piped in to the task.
+    pub stdin: bool,
     pub command: Option<String>,
     pub command_args: Vec<String>,
 }
@@ -38,6 +42,8 @@ impl Default for CliArgs {
             continue_last: false,
             resume: None,
             resume_pick: false,
+            skills: Vec::new(),
+            stdin: false,
             command: None,
             command_args: Vec::new(),
         }
@@ -53,7 +59,7 @@ pub fn parse_args(argv: &[String]) -> Result<CliArgs, String> {
             "help" | "--help" | "-h" => args.help = true,
             "version" | "--version" | "-V" => args.version = true,
             "doctor" => args.doctor = true,
-            "sessions" | "models" | "providers" | "usage" | "approvals" | "engine" | "commands" | "hooks" | "agents" | "keys" | "acp" | "update" | "mcp" | "trace" | "flows" => {
+            "sessions" | "models" | "model" | "effort" | "skills" | "providers" | "usage" | "approvals" | "engine" | "commands" | "hooks" | "agents" | "keys" | "acp" | "update" | "mcp" | "trace" | "flows" => {
                 args.command = Some(token.to_string());
                 args.command_args = argv[i + 1..].to_vec();
                 break;
@@ -77,6 +83,15 @@ pub fn parse_args(argv: &[String]) -> Result<CliArgs, String> {
                 }
             }
             "--json" => args.output_format = OutputFormat::Json,
+            "--stdin" => args.stdin = true,
+            "--skill" => {
+                i += 1;
+                let name = argv.get(i).filter(|name| !name.starts_with('-')).cloned().ok_or("--skill needs a name. See infaix skills")?;
+                if args.skills.len() == 4 {
+                    return Err("four skills at most".into());
+                }
+                args.skills.push(name);
+            }
             "--output-format" => {
                 i += 1;
                 args.output_format = match argv.get(i).map(String::as_str) {
@@ -130,7 +145,21 @@ Usage:
   infaix attach <id>           Attach to an existing session
   infaix doctor                Diagnostics
   infaix acp                   Agent Client Protocol on stdio (editor bridge)
-  infaix update [--check|--finish]  Get the newest version. Your data stays
+
+Updates (your chats, settings, keys, model choices and skills stay):
+  infaix update                Look for a new version, ask, then install it
+  infaix update check          Only look
+  infaix update --yes          Install without asking
+  infaix update models         Ask your providers for their newest models
+  infaix update skills [owner/repo]  Look for newer extensions, or update one
+
+Models and skills (the desktop app shares them):
+  infaix models                List models: * in use, + favourite
+  infaix model [route]         Show or change the model
+  infaix effort [level|auto]   Show or change how long it thinks
+  infaix skills [search]       List skills
+
+More:
   infaix trace <session id>    What ran, how long it took, what it cost
   infaix flows                 List team flows
   infaix flows run <name> [task]
@@ -146,6 +175,8 @@ Headless options:
   --model ROUTE
   --project DIR
   --permission-mode MODE
+  --skill NAME                 The task has to use this skill (up to four)
+  --stdin                      Add what is piped in, as in: git diff | infaix -p \"Review this\" --stdin
 "
 }
 
@@ -168,6 +199,16 @@ mod tests {
         assert_eq!(args.prompt.as_deref(), Some("hello"));
         assert_eq!(args.output_format, OutputFormat::Json);
         assert_eq!(args.model.as_deref(), Some("echo/echo"));
+    }
+
+    #[test]
+    fn parses_required_skills() {
+        let words = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let args = parse_args(&words("-p go --skill ponytail --skill testing --stdin")).unwrap();
+        assert_eq!((args.skills, args.stdin), (words("ponytail testing"), true));
+        assert!(parse_args(&words("-p go --skill")).is_err());
+        assert!(parse_args(&words("-p go --skill a --skill b --skill c --skill d --skill e")).is_err());
+        assert_eq!(parse_args(&words("effort high")).unwrap().command_args, ["high"]);
     }
 
     #[test]

@@ -164,6 +164,20 @@ impl Shell {
                 self.compact_at = body["compactAt"].as_f64().unwrap_or(self.compact_at);
                 self.agents.checks = body["checks"].as_bool().unwrap_or(true);
             }
+            ("mine", Ok(_)) if !self.prefs.models_shared => {
+                // Once: bring the ones this app remembers from before they were shared.
+                let body = json!({ "adopt": self.prefs.favourites, "recent": self.prefs.recent_models });
+                self.send_cmd(Cmd::Side { method: "POST", path: "/v1/models/mine".into(), body, what: "mine-first".into() });
+            }
+            ("mine-first", Ok(body)) => {
+                self.prefs.models_shared = true;
+                self.take_mine(&body);
+                self.save_prefs();
+            }
+            ("mine" | "mine-kept", Ok(body)) => self.take_mine(&body),
+            // An engine from before they were shared. The app keeps its own list meanwhile.
+            ("mine" | "mine-first", Err(_)) => {}
+            ("mine-kept", Err(err)) => self.toast(format!("Favourites are not shared with the command line yet: {err}"), Tone::Danger),
             ("settings", Err(err)) => self.toast(format!("The setting was not saved: {err}"), Tone::Danger),
             ("compacted", Err(err)) => {
                 self.starting = false;

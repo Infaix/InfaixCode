@@ -91,7 +91,7 @@ impl Shell {
                 cx.notify();
             })))
             // Said in the row that is always there, so nothing below moves.
-            .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(t.muted).children(studio.busy.map(|op| format!("Working: {}", op.replace('-', " ")))))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).children(studio.busy.map(|op| format!("Working: {}", op.replace('-', " ")))))
             .child(small(t, "git-refresh", "Refresh").on_click(cx.listener(|this, _, _, _| this.load_git())));
 
         let sync = if !published {
@@ -198,8 +198,8 @@ impl Shell {
                     .text_size(px(13.))
                     .hover(move |style| style.bg(hover))
                     .tooltip(tip(t, path.clone()))
-                    .child(div().flex_1().min_w_0().flex().gap(px(6.)).child(div().flex_none().max_w_full().truncate().child(file.to_string())).child(div().truncate().text_size(px(11.)).text_color(t.muted).child(folder.to_string())))
-                    .child(div().w(px(38.)).flex_none().text_size(px(11.)).text_color(color).child(mark))
+                    .child(div().flex_1().min_w_0().flex().gap(px(6.)).child(div().flex_none().max_w_full().truncate().child(file.to_string())).child(div().truncate().text_size(px(12.)).text_color(t.muted).child(folder.to_string())))
+                    .child(div().w(px(38.)).flex_none().text_size(px(12.)).text_color(color).child(mark))
                     .child(div().absolute().right(px(48.)).top_0().bottom_0().flex().items_center().gap(px(4.)).child(act_button(format!("act-{key}-{path}"), if staged { "Unstage" } else { "Stage" }, format!("{} {path}", if staged { "Unstage" } else { "Stage" })).on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.git(if staged { "unstage" } else { "stage" }, json!({ "files": [act] }));
@@ -257,7 +257,7 @@ impl Shell {
                     .gap(px(6.))
                     .text_size(px(13.))
                     .child(div().flex_1().min_w_0().truncate().text_color(if here { t.accent } else { t.text }).child(name.clone()))
-                    .when(here, |el| el.child(div().text_size(px(11.)).text_color(t.muted).child("you are here")))
+                    .when(here, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child("you are here")))
                     .when(!here, |el| {
                         el.child(small(t, SharedString::from(format!("go-{name}")), "Switch").on_click(cx.listener(move |this, _, _, _| this.git("switch", json!({ "branch": go })))))
                             .child(small(t, SharedString::from(format!("merge-{name}")), "Merge").tooltip(tip(t, "Brings its commits into your branch")).on_click(cx.listener(move |this, _, _, _| this.git("merge", json!({ "branch": merge })))))
@@ -270,7 +270,7 @@ impl Shell {
         }
         let remote: Vec<String> = all["remote"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).take(60).collect();
         if !remote.is_empty() {
-            out = out.child(div().pt(px(4.)).text_size(px(11.)).text_color(t.muted).child("On the remote"));
+            out = out.child(div().pt(px(4.)).text_size(px(12.)).text_color(t.muted).child("On the remote"));
         }
         for name in remote {
             let go = name.clone();
@@ -278,7 +278,7 @@ impl Shell {
         }
         let stashes: Vec<Value> = all["stashes"].as_array().cloned().unwrap_or_default();
         out = out.child(
-            div().pt(px(4.)).flex().items_center().child(div().flex_1().text_size(px(11.)).text_color(t.muted).child("Put aside (stash)")).child(small(t, "stash", "Put changes aside").on_click(cx.listener(|this, _, _, _| this.git("stash", json!({}))))),
+            div().pt(px(4.)).flex().items_center().child(div().flex_1().text_size(px(12.)).text_color(t.muted).child("Put aside (stash)")).child(small(t, "stash", "Put changes aside").on_click(cx.listener(|this, _, _, _| this.git("stash", json!({}))))),
         );
         for row in stashes {
             let id = s(&row, "id").to_string();
@@ -760,7 +760,7 @@ impl Shell {
             .gap(px(3.))
             .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(s(row, "title").to_string()))
             .child(div().text_size(px(12.)).text_color(t.muted).child(s(row, "about").chars().take(220).collect::<String>()))
-            .child(div().font_family(MONO).text_size(px(11.)).text_color(t.muted).child(facts))
+            .child(div().font_family(MONO).text_size(px(12.)).text_color(t.muted).child(facts))
             .child(match blocked {
                 Some(why) => div().text_size(px(12.)).text_color(t.muted).child(why),
                 None => div().flex().pt(px(3.)).child(small(t, SharedString::from(format!("add-{id}")), if working { "Adding" } else if there { "Installed" } else if tool { "Add, switched off" } else { "Install" }).when(there || working, |el| el.text_color(t.muted).cursor_not_allowed()).on_click(cx.listener(move |this, _, _, cx| {
@@ -795,7 +795,7 @@ impl Shell {
                         cx.notify();
                     }))),
             )
-            .child(div().text_size(px(11.)).text_color(t.muted).child(format!("Version {}, licence {}{}", s(row, "version"), if s(row, "license").is_empty() { "not stated" } else { s(row, "license") }, if snippets > 0 { ", has snippets" } else { "" })))
+            .child(div().text_size(px(12.)).text_color(t.muted).child(format!("Version {}, licence {}{}", s(row, "version"), if s(row, "license").is_empty() { "not stated" } else { s(row, "license") }, if snippets > 0 { ", has snippets" } else { "" })))
             .children(themes.iter().filter(|_| on).map(|theme| {
                 let id = s(theme, "id").to_string();
                 let used = self.prefs.theme == id;
@@ -804,7 +804,7 @@ impl Shell {
                     cx.notify();
                 })))
             }))
-            .when(!unused.is_empty(), |el| el.child(div().text_size(px(11.)).text_color(t.muted).child(format!("Not used here: {}", unused.join(", ")))))
+            .when(!unused.is_empty(), |el| el.child(div().text_size(px(12.)).text_color(t.muted).child(format!("Not used here: {}", unused.join(", ")))))
             .child(div().flex().child(small(t, SharedString::from(format!("rm-{id}")), "Remove").text_color(t.danger).on_click(cx.listener(move |this, _, _, cx| {
                 this.extension("remove", &gone, false);
                 cx.notify();

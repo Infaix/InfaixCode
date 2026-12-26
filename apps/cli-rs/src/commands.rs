@@ -1,4 +1,7 @@
-use crate::http::Client;
+use crate::http::{json_str, Client};
+use crate::models::{self, encode, AUTO};
+use crate::text::tame;
+use crate::update::agree;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use serde_json::{json, Value};
@@ -24,14 +27,60 @@ fn run_command_inner(client: &Client, command: &str, args: &[String]) -> Result<
         }
         "models" => {
             if args.first().map(String::as_str) == Some("sync") {
-                let result = client.post("/v1/models/sync", json!({}))?;
-                println!("synced {}", result.get("synced").and_then(Value::as_u64).unwrap_or(0));
-                return Ok(());
+                return say(models::sync(client)?);
             }
-            let models = client.get("/v1/models")?;
-            print_rows(&models, &["route", "classification", "free"]);
+            let active = json_str(&client.get("/v1/settings")?, "model");
+            for row in models::read(client)? {
+                let line = format!("{}{} {}  {}", if row.route == active { "*" } else { " " }, if row.star { "+" } else { " " }, row.route, row.about);
+                println!("{}", tame(&line, true));
+            }
             Ok(())
         }
+        "model" => {
+            let Some(route) = args.first() else {
+                println!("{}", json_str(&client.get("/v1/settings")?, "model"));
+                return Ok(());
+            };
+            if route != AUTO && !models::read(client)?.iter().any(|row| row.route == *route) {
+                return Err(format!("{route} is not in your list. See infaix models, or infaix update models to refresh it"));
+            }
+            println!("{}", json_str(&client.put("/v1/settings", json!({ "model": route }))?, "model"));
+            Ok(())
+        }
+        "effort" => {
+            let active = json_str(&client.get("/v1/settings")?, "model");
+            let levels = models::effort_picker(&models::read(client)?, &active)?;
+            let Some(level) = args.first() else {
+                println!("{active}");
+                for row in &levels.rows {
+                    println!("{} {}  {}", if row.on { "*" } else { " " }, row.value, row.about);
+                }
+                return Ok(());
+            };
+            if !levels.rows.iter().any(|row| row.value == *level) {
+                return Err(format!("{active} offers {}", levels.rows.iter().map(|row| row.value.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            models::set_effort(client, &active, level)?;
+            println!("{active}: {level}");
+            Ok(())
+        }
+        "skills" => {
+            let wanted = args.join(" ").to_lowercase();
+            let rows = client.get(&format!("/v1/skills?root={}", encode(&project_root(&[]))))?;
+            let mut any = false;
+            for row in rows.as_array().into_iter().flatten() {
+                let line = format!("{}  {}", json_str(row, "id"), json_str(row, "description")).replace(|ch: char| ch.is_control(), " ");
+                if line.to_lowercase().contains(&wanted) {
+                    any = true;
+                    println!("{line}");
+                }
+            }
+            if !any {
+                println!("No skill matches. infaix skills lists all of them.");
+            }
+            Ok(())
+        }
+        "update" => update(client, args),
         "providers" => providers(client, args),
         "keys" => {
             if args.first().map(String::as_str) == Some("reload") {
@@ -95,6 +144,35 @@ fn run_command_inner(client: &Client, command: &str, args: &[String]) -> Result<
         }
         other => Err(format!("unknown command: {other}")),
     }
+}
+
+fn say(lines: Vec<String>) -> Result<(), String> {
+    lines.iter().for_each(|line| println!("{}", tame(line, true)));
+    if lines.iter().any(|line| line.starts_with("  fail")) { Err("not everything worked, see above".into()) } else { Ok(()) }
+}
+
+/// "update models" and "update skills". The program itself is updated without the engine, in update.rs.
+fn update(client: &Client, args: &[String]) -> Result<(), String> {
+    if args[0] == "models" {
+        println!("Asking your providers");
+        return say(models::sync(client)?);
+    }
+    let sure = args.iter().any(|arg| arg == "--yes" || arg == "-y");
+    let Some(id) = args[1..].iter().find(|arg| !arg.starts_with('-')) else {
+        let (new, lines) = models::newer_extensions(client)?;
+        for (id, _) in &new {
+            println!("{id} has a newer version. infaix update skills {id}");
+        }
+        return say(lines);
+    };
+    let (commit, lines) = models::about_extension(client, id)?;
+    lines.iter().for_each(|line| println!("{}", tame(line, true)));
+    if !sure && !agree("Install this version?") {
+        println!("Nothing was changed.");
+        return Ok(());
+    }
+    println!("{}", models::install_extension(client, id, &commit)?);
+    Ok(())
 }
 
 fn mcp(client: &Client, args: &[String]) -> Result<(), String> {
@@ -259,17 +337,6 @@ fn project_root(args: &[String]) -> String {
         .position(|arg| arg == "--project")
         .and_then(|idx| args.get(idx + 1).cloned())
         .unwrap_or_else(|| env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| ".".into()))
-}
-
-fn encode(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }
 
 fn print_rows(value: &Value, keys: &[&str]) {
