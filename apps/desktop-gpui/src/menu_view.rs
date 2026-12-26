@@ -79,7 +79,7 @@ impl Shell {
             action(self.skin.switch_label(), "Ctrl+T", Act::Theme),
             action(if self.reduced { "Turn motion on" } else { "Reduce motion" }, "Ctrl+M", Act::Motion),
         ];
-        if voice::HERE {
+        {
             all.push(action(if self.voice.listening() { "Stop voice input" } else { "Start voice input" }, "Ctrl+Space", Act::Voice));
         }
         if self.busy() {

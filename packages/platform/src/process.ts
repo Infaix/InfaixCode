@@ -12,6 +12,11 @@ export interface SpawnOptions {
   detached?: boolean;
 }
 
+/** Such as "win32-x64" or "darwin-arm64": what downloads for this computer are named after. */
+export function platformName(): string {
+  return `${process.platform}-${process.arch}`;
+}
+
 export function isWindows(): boolean {
   return process.platform === "win32";
 }

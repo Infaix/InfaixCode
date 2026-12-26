@@ -661,7 +661,7 @@ impl Shell {
     pub(crate) fn extensions_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let studio = &self.studio;
         let mut shelves = div().id("shelves").flex().flex_wrap().gap(px(2.)).role(gpui::Role::RadioGroup).aria_label("Kind of extension");
-        for (shelf, name) in [(Shelf::Skills, "Skills"), (Shelf::Themes, "Themes"), (Shelf::Snippets, "Snippets"), (Shelf::Tools, "Agent tools"), (Shelf::Installed, "Installed")] {
+        for (shelf, name) in [(Shelf::Skills, "GitHub"), (Shelf::Themes, "Themes"), (Shelf::Snippets, "Snippets"), (Shelf::Tools, "Agent tools"), (Shelf::Installed, "Installed")] {
             shelves = shelves.child(widgets::radio(t, name, name, studio.shelf == shelf).px(px(5.)).on_click(cx.listener(move |this, _, _, cx| {
                 this.studio.shelf = shelf;
                 this.load_shelf(cx);
@@ -670,7 +670,7 @@ impl Shell {
         }
         let wide = self.tab == Tab::Market;
         let about = match studio.shelf {
-            Shelf::Skills => "Skills and commands from GitHub. Search, or paste the address of a repository.",
+            Shelf::Skills => "Skills and coding tools on GitHub. Search, or paste the address of a repository. Nothing is downloaded or run until you say so.",
             Shelf::Themes => "Colour themes made for VS Code, from Open VSX.",
             Shelf::Snippets => "Short words that grow into code, from Open VSX.",
             Shelf::Tools => "Tool servers (MCP) your agents can use, from the public registry. Each one is a program from someone else and starts switched off.",
@@ -683,11 +683,13 @@ impl Shell {
             .flex_col()
             .gap(px(6.))
             .on_action(cx.listener(|this, _: &Submit, _, cx| {
+                this.studio.repos.page = 1;
                 this.load_shelf(cx);
                 cx.notify();
             }))
             .child(shelves)
             .when(studio.shelf != Shelf::Installed, |el| el.child(field(t, &studio.ext_query)))
+            .when(studio.shelf == Shelf::Skills, |el| el.child(self.repo_filters(t, cx)))
             .child(div().text_size(px(12.)).text_color(t.muted).child(about));
         let mut list = scroller("extensions").px(px(12.)).gap(px(10.)).pb(px(16.)).when(wide, |el| el.flex_row().flex_wrap().items_start().content_start());
         // Two beside each other where there is room.
@@ -725,10 +727,13 @@ impl Shell {
             };
             match studio.ext_found.as_ref().map(|found| found[key].as_array().cloned().unwrap_or_default()) {
                 None => list = list.child(widgets::skeleton(t, 6)),
-                Some(rows) if rows.is_empty() => list = list.child(note(t, "Nothing matches that search.")),
+                Some(rows) if rows.is_empty() => list = list.child(note(t, "Nothing matches that search. Try fewer words or filters.")).when(studio.shelf == Shelf::Skills, |el| el.child(self.repo_pages(t, cx))),
                 Some(rows) => {
                     for row in &rows {
                         list = list.child(sized(if studio.shelf == Shelf::Skills { self.repo_card(t, row, cx) } else { self.found_card(t, row, cx) }));
+                    }
+                    if studio.shelf == Shelf::Skills {
+                        list = list.child(self.repo_pages(t, cx));
                     }
                 }
             }

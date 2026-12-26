@@ -306,7 +306,7 @@ impl Shell {
         }
         let rows = self.tree_rows();
         if rows.is_empty() {
-            return div().px(px(14.)).text_size(px(12.)).text_color(t.muted).child("This folder is empty. Press New file to add one.").into_any_element();
+            return div().px(px(14.)).text_size(px(12.)).text_color(t.muted).child("This folder is empty. Press New file to add one, or open another folder with Ctrl+O.").into_any_element();
         }
         let current = if self.diff_of.is_none() { self.editor_path(cx) } else { String::new() };
         let mut list = div().flex().flex_col().pb(px(12.));
@@ -496,6 +496,7 @@ impl Shell {
             .border_b_1()
             .border_color(t.line)
             .child(strip)
+            .child(self.file_buttons(t, cx))
             .child(
                 ghost(t, "split", if self.studio.right.is_some() { "One editor" } else { "Split" }).flex_none().mx(px(8.)).px(px(8.)).py(px(3.)).text_size(px(12.)).tooltip(tip(t, "Two files side by side. Ctrl+\\")).on_click(cx.listener(|this, _, _, cx| {
                     this.split(cx);
@@ -531,14 +532,17 @@ impl Shell {
                 .text_size(px(13.))
                 .text_color(t.muted)
                 .child(img(self.logo(t, false)).h(px(80.)).w(px(37.)).mb(px(12.)))
+                .child(key("Ctrl+O", "Open a folder"))
                 .child(key("Ctrl+P", "Open a file by name"))
                 .child(key("Ctrl+L", "Ask the agent"))
                 .child(key("Ctrl+J", "Terminal"))
                 .child(key("Ctrl+K", "All actions"))
                 .child(key("Ctrl+Shift+F", "Search in all files"))
                 .child(key("Ctrl+Shift+G", "Git"))
+                .child(self.folder_buttons(t, cx))
                 .into_any_element();
         };
+        let page = Some(editor.read(cx)).filter(|state| self.studio.preview && run_view::look_of(&state.path) == Some(run_view::Look::Page)).map(|state| state.buffer.to_disk());
         let state = editor.read(cx);
         let id = state.id;
         let picked = state.buffer.selection().len();
@@ -574,7 +578,10 @@ impl Shell {
             )
         })
         .children(self.rewrite_bar(t, id, cx))
-        .child(div().flex_1().min_h_0().child(editor.clone()))
+        .child(match page {
+            Some(text) => self.page_view(t, &text, cx),
+            None => div().flex_1().min_h_0().child(editor.clone()).into_any_element(),
+        })
         .children(self.change_bar(t, &path, cx))
         .into_any_element()
     }

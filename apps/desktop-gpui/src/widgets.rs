@@ -148,7 +148,8 @@ pub fn checkbox(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedStri
         .aria_toggled(if checked { Toggled::True } else { Toggled::False })
         .size(px(16.))
         .flex_none()
-        .rounded(px(R_SMALL))
+        // Square enough not to be taken for a radio button.
+        .rounded(px(4.))
         .border_1()
         .border_color(if checked { t.fill } else { t.muted })
         .bg(if checked { t.fill } else { alpha(t.panel, 0.0) })

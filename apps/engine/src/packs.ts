@@ -158,20 +158,74 @@ function keepList(packs: Pack[]): void {
 /** Folders of the packs that are switched on. */
 export const packFolders = (): Array<{ id: string; slug: string; dir: string }> => listPacks().filter((pack) => pack.enabled).map((pack) => ({ id: pack.id, slug: slug(pack.id), dir: path.join(root(), slug(pack.id)) }));
 
-/** Repositories that people marked as holding agent skills, the most liked ones first. */
-export async function searchPacks(query: string): Promise<Array<{ id: string; about: string; stars: number; license: string; updated: string; installed: boolean }>> {
-  const words = query.trim().replace(/[^\w\s./-]/g, " ").slice(0, 120);
-  const answer = await api(`/search/repositories?q=${encodeURIComponent(`${words} topic:agent-skills`.trim())}&sort=stars&per_page=30`);
-  const there = new Set(listPacks().map((pack) => pack.id.toLowerCase()));
-  return (Array.isArray(answer.items) ? (answer.items as Array<Record<string, unknown>>) : []).map((row) => {
-    const id = str(row.full_name, 150);
-    return { id, about: str(row.description), stars: Number(row.stargazers_count) || 0, license: str((row.license as Record<string, unknown> | null)?.spdx_id, 40), updated: str(row.pushed_at, 10), installed: there.has(id.toLowerCase()) };
-  });
+export interface RepoSearch {
+  q: string;
+  /** "skills", "tools" (MCP servers), "extensions" (for editors) or "all". */
+  kind: string;
+  language: string;
+  /** "stars", "updated" or "best". */
+  sort: string;
+  /** Changed in the last twelve months. */
+  fresh: boolean;
+  /** Says under which licence it may be used. */
+  licensed: boolean;
+  page: number;
 }
 
-async function fetchPack(text: string, commit?: string): Promise<Found> {
+const TOPICS: Record<string, string> = { skills: "topic:agent-skills", tools: "topic:mcp-server", extensions: "topic:vscode-extension", all: "" };
+export const PER_PAGE = 30;
+
+/** The words for GitHub's search. What you type can only be words, never one of its commands. */
+export function searchWords(search: Omit<RepoSearch, "page" | "sort">, now = new Date()): string {
+  const words = search.q.trim().replace(/[^\p{L}\p{N}\s./+#_-]/gu, " ").replace(/\s+/g, " ").slice(0, 120).trim();
+  const language = /^[\w+# .-]{1,30}$/.test(search.language) ? `language:"${search.language}"` : "";
+  const year = new Date(now);
+  year.setFullYear(now.getFullYear() - 1);
+  const topic = Object.hasOwn(TOPICS, search.kind) ? TOPICS[search.kind] : "";
+  // Without words and topic, only what many people use: the search needs something.
+  return [words, topic, language, search.fresh ? `pushed:>=${year.toISOString().slice(0, 10)}` : "", "archived:false", words || topic ? "" : "stars:>5000"].filter(Boolean).join(" ");
+}
+
+export async function searchPacks(search: RepoSearch) {
+  const sort = search.sort === "best" ? "" : `&sort=${search.sort === "updated" ? "updated" : "stars"}`;
+  const page = Math.min(Math.max(1, Math.trunc(search.page) || 1), 30);
+  const answer = await api(`/search/repositories?q=${encodeURIComponent(searchWords(search))}${sort}&per_page=${PER_PAGE}&page=${page}`);
+  const there = new Set(listPacks().map((pack) => pack.id.toLowerCase()));
+  const rows = (Array.isArray(answer.items) ? (answer.items as Array<Record<string, unknown>>) : []).map((row) => {
+    const id = str(row.full_name, 150);
+    return { id, about: str(row.description), stars: Number(row.stargazers_count) || 0, language: str(row.language, 40), topics: (Array.isArray(row.topics) ? row.topics : []).filter((topic): topic is string => typeof topic === "string").slice(0, 6), issues: Number(row.open_issues_count) || 0, license: str((row.license as Record<string, unknown> | null)?.spdx_id, 40), updated: str(row.pushed_at, 10), installed: there.has(id.toLowerCase()) };
+  });
+  const total = Math.min(Number(answer.total_count) || 0, 1000);
+  return { total, page, more: page * PER_PAGE < total && rows.length > 0, packs: search.licensed ? rows.filter((row) => row.license && row.license !== "NOASSERTION") : rows };
+}
+
+/** The start of a README as plain Markdown: no pictures, badges or HTML. */
+export function tidyReadme(text: string): string {
+  // Shorter first: on a README made for it, the patterns below would take minutes.
+  return text
+    .slice(0, 20_000)
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, "")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/<\/?[a-z][^>]*>/gi, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, 5_000);
+}
+
+async function readme(id: string): Promise<string> {
+  try {
+    const answer = await api(`/repos/${id}/readme`);
+    return tidyReadme(Buffer.from(str(answer.content, 400_000), "base64").toString("utf8"));
+  } catch {
+    return ""; // many have none, and the rest is still worth seeing
+  }
+}
+
+async function fetchPack(text: string, commit?: string, known?: Record<string, unknown>): Promise<Found> {
   const wanted = readRepo(text);
-  const about = await api(`/repos/${wanted}`);
+  const about = known ?? (await api(`/repos/${wanted}`));
   const id = readRepo(str(about.full_name, 150) || wanted);
   if (commit !== undefined && !/^[0-9a-f]{40}$/.test(commit)) throw bad("that is not a commit");
   const exact = commit ?? str((await api(`/repos/${id}/commits/${encodeURIComponent(str(about.default_branch, 200) || "HEAD")}`)).sha, 40);
@@ -186,9 +240,20 @@ async function fetchPack(text: string, commit?: string): Promise<Found> {
 }
 
 /** What a repository would add, before anything is installed. */
-export async function lookAtPack(text: string): Promise<PackInfo & { works: boolean; installed: boolean }> {
-  const { info } = await fetchPack(text);
-  return { ...info, works: info.skills.length + info.commands.length > 0, installed: listPacks().some((pack) => pack.id.toLowerCase() === info.id.toLowerCase()) };
+export async function lookAtPack(text: string) {
+  const about = await api(`/repos/${readRepo(text)}`);
+  const id = readRepo(str(about.full_name, 150));
+  const facts = { language: str(about.language, 40), updated: str(about.pushed_at, 10), issues: Number(about.open_issues_count) || 0, archived: about.archived === true };
+  const page = readme(id);
+  let info: PackInfo;
+  try {
+    info = (await fetchPack(text, undefined, about)).info;
+  } catch (err) {
+    // Too large, for example. You can still read about it; there is only nothing to install.
+    if (!(err instanceof ApiError) || err.status === 404) throw err;
+    info = { id, title: id.split("/")[1], about: str(about.description), license: str((about.license as Record<string, unknown> | null)?.spdx_id, 40), stars: Number(about.stargazers_count) || 0, commit: "", skills: [], commands: [], unused: [err.message], permissions: [] };
+  }
+  return { ...info, ...facts, readme: await page, works: info.skills.length + info.commands.length > 0, installed: listPacks().some((pack) => pack.id.toLowerCase() === info.id.toLowerCase()) };
 }
 
 export function addPack(found: Found): Pack {

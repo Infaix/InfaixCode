@@ -39,6 +39,7 @@ pub enum Tag {
     PacksChecked,
     Always,
     Found,
+    Languages,
     ToolsFound,
     Extension,
     Theme(String),
@@ -97,6 +98,7 @@ pub(crate) struct Studio {
     // Extensions
     pub shelf: Shelf,
     pub ext_query: Entity<TextInput>,
+    pub repos: crate::market_view::Search,
     pub ext_found: Option<Value>,
     pub ext_error: Option<String>,
     pub ext_busy: Option<String>,
@@ -133,6 +135,12 @@ pub(crate) struct Studio {
     pub no_mentions: bool,
     // Window
     pub tasks: Vec<crate::build_view::Task>,
+    /// The file they were asked for.
+    pub tasks_for: String,
+    /// What running each kind of file needs.
+    pub tools: Option<Vec<Value>>,
+    /// A Markdown file is shown formatted.
+    pub preview: bool,
     pub build: Option<crate::build_view::Build>,
     pub build_open: bool,
     pub last_task: Option<String>,
@@ -155,7 +163,7 @@ impl Studio {
     pub fn new(root: String, cx: &mut Context<Shell>) -> Self {
         let mut field = |hint: &str| cx.new(|cx| TextInput::new(hint, cx));
         let (branch, query, swap, only) = (field("New branch name"), field("Search in all files"), field("Replace with"), field("Only in, such as src, *.ts"));
-        let (ext_query, ask, rename, setting_query) = (field("Search extensions"), field("What should change here?"), field("New name"), field("Search settings"));
+        let (ext_query, ask, rename, setting_query) = (field("Search, or paste a GitHub address"), field("What should change here?"), field("New name"), field("Search settings"));
         Self {
             status: None,
             git_error: None,
@@ -184,6 +192,7 @@ impl Studio {
             search_error: None,
             shelf: Shelf::Skills,
             ext_query,
+            repos: Default::default(),
             ext_found: None,
             ext_error: None,
             ext_busy: None,
@@ -211,6 +220,9 @@ impl Studio {
             mention_pick: 0,
             no_mentions: false,
             tasks: Vec::new(),
+            tasks_for: String::new(),
+            tools: None,
+            preview: false,
             build: None,
             build_open: false,
             last_task: None,
@@ -413,7 +425,12 @@ impl Shell {
         match self.studio.shelf {
             Shelf::Themes => self.ide_get("extensions/search", &[("q", &query), ("category", "Themes")], Tag::Found),
             Shelf::Snippets => self.ide_get("extensions/search", &[("q", &query), ("category", "Snippets")], Tag::Found),
-            Shelf::Skills => self.ide_get("packs/search", &[("q", &query)], Tag::Found),
+            Shelf::Skills => {
+                let repos = &self.studio.repos;
+                let (kind, language, sort, page) = (repos.kind, repos.language, repos.sort, repos.page.max(1).to_string());
+                let (fresh, licensed) = (if repos.fresh { "1" } else { "" }, if repos.licensed { "1" } else { "" });
+                self.ide_get("packs/search", &[("q", &query), ("kind", kind), ("language", language), ("sort", sort), ("fresh", fresh), ("licensed", licensed), ("page", &page)], Tag::Found)
+            }
             Shelf::Tools => self.ide_get("extensions/tools", &[("q", &query)], Tag::ToolsFound),
             Shelf::Installed => self.load_installed(),
         }
@@ -454,7 +471,17 @@ impl Shell {
     }
 
     pub(crate) fn load_tasks(&mut self) {
-        self.ide_get("tasks", &[], Tag::Tasks);
+        let file = self.studio.tasks_for.clone();
+        self.ide_get("tasks", &[("file", &file)], Tag::Tasks);
+    }
+
+    /// What can be run depends on the file in front.
+    pub(crate) fn follow_file(&mut self, cx: &App) {
+        let path = self.editor_path(cx);
+        if path != self.studio.tasks_for {
+            self.studio.tasks_for = path;
+            self.load_tasks();
+        }
     }
 
     pub(crate) fn load_theme(&mut self, id: String) {
@@ -588,6 +615,7 @@ impl Shell {
                 self.load_marks();
             }
             Tag::Found | Tag::ToolsFound => self.studio.ext_found = Some(body),
+            Tag::Languages => self.studio.tools = body["tools"].as_array().cloned(),
             Tag::Packs => self.studio.packs = body["packs"].as_array().cloned(),
             Tag::PackLook => {
                 if let Some((_, answer)) = &mut self.studio.look {

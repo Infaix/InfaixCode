@@ -47,7 +47,14 @@ export function listProjectFiles(root: string, relative = ""): { root: string; p
     throw new ApiError(ErrorCodes.BAD_REQUEST, "path is not a folder");
   }
   const entries: FileEntry[] = [];
-  for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
+  let inside: fs.Dirent[];
+  try {
+    inside = fs.readdirSync(target, { withFileTypes: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    throw new ApiError(ErrorCodes.BAD_REQUEST, code === "EPERM" || code === "EACCES" ? `you are not allowed to see what is in ${path.basename(target)}` : `${path.basename(target)} cannot be read (${code ?? "unknown"})`);
+  }
+  for (const entry of inside) {
     if (SKIP_DIRS.has(entry.name)) continue;
     const abs = path.join(target, entry.name);
     let type: "dir" | "file" = entry.isDirectory() ? "dir" : "file";

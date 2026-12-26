@@ -10,7 +10,8 @@ use widgets::control;
 #[derive(Clone, PartialEq, Debug)]
 pub enum What {
     NewFile,
-    OpenFolder,
+    /// In a new window beside this one, or in its place.
+    OpenFolder(bool),
     SaveAll,
     CloseAll,
     Show(View),
@@ -139,7 +140,8 @@ impl Shell {
                 vec![
                     item("New file", "", Do(What::NewFile)),
                     item("Open file by name", "Ctrl+P", QuickOpen),
-                    item("Open folder in a new window", "", Do(What::OpenFolder)),
+                    item("Open folder", "Ctrl+O", Do(What::OpenFolder(false))),
+                    item("Open folder in a new window", "", Do(What::OpenFolder(true))),
                     gap(),
                     item("Save", "Ctrl+S", SaveFile),
                     item("Save all", "Ctrl+Alt+S", Do(What::SaveAll)),
@@ -449,22 +451,7 @@ impl Shell {
                 self.studio.folder = false;
                 window.focus(&self.new_file_input.focus_handle(cx), cx);
             }
-            What::OpenFolder => {
-                let asked = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open".into()) });
-                cx.spawn_in(window, async move |this, cx| {
-                    let Ok(Ok(Some(paths))) = asked.await else { return };
-                    let Some(path) = paths.into_iter().next() else { return };
-                    // Each folder gets its own window and process, so two projects never share state.
-                    let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).current_dir(&path).spawn());
-                    if let Err(err) = started {
-                        let _ = this.update(cx, |this, cx| {
-                            this.toast(format!("The folder did not open: {err}"), Tone::Danger);
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
-            }
+            What::OpenFolder(new_window) => self.pick_folder(new_window, window, cx),
             What::SaveAll => {
                 for editor in self.space.tabs.clone() {
                     if editor.read(cx).dirty() {
@@ -636,7 +623,7 @@ impl Shell {
                     .flex()
                     .flex_none()
                     .child(cell("status-place", place, "Go to line. Ctrl+G").on_click(cx.listener(|this, _, window, cx| this.perform(&What::GoLine, window, cx))))
-                    .child(div().px(px(7.)).flex().items_center().child(lang))
+                    .child(cell("status-language", lang.to_string(), "What this kind of file can do. Opens Languages").on_click(cx.listener(|this, _, window, cx| this.perform(&What::Settings("languages"), window, cx))))
             }))
             .child(cell("status-suggest", ghost, &self.studio.quiet.clone().unwrap_or_else(|| "Turn code suggestions on or off".into())).on_click(cx.listener(|this, _, window, cx| this.perform(&What::Suggestions, window, cx))))
             .child(

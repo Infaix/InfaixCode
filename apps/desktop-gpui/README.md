@@ -28,7 +28,9 @@ The engine, spend gate, and worker stay in Node. Provider keys stay in the gate.
 | Ctrl+M | Reduce motion on or off |
 | Esc | Close the open sheet, the review, an open swipe |
 | Tab / Shift+Tab | Move between controls; Enter or Space presses the focused one |
-| Ctrl+Space | Voice input on or off (offline, Windows speech recognition) |
+| Ctrl+Space | Voice input on or off (on this computer, with the speech model you chose) |
+| Ctrl+Shift+Space, in any program | Dictation, once it is on in Settings, Voice input. Hold and speak, or press twice (Windows) |
+| Ctrl+O | Open a folder |
 | Ctrl+/ | Skills sheet: pin up to four Infaix skills to your messages |
 | Ctrl+P | Open a file by name (searches the whole project) |
 | Ctrl+L | Jump to the agent box |
@@ -54,6 +56,8 @@ The engine, spend gate, and worker stay in Node. Provider keys stay in the gate.
 - **In a copy:** starts an agent in a Git worktree of its own, with your uncommitted work included. Several can run at once. Nothing reaches your project until you press Bring into the project; Take out again undoes that.
 - **Git:** stage, commit, push, pull, sync, branches, stashes, history and publish to GitHub (through `gh`). Only in folders you trust. A push is never forced, and a discard can be undone.
 - **Suggestions while typing** are off until you turn them on in Settings, Suggestions. They use Ollama, llama.cpp or any model you have, and stop at $0.25 a day.
+- **Languages:** 14 with a full grammar and about 60 with a simple one (`src/languages.rs`). Add your own as a small JSON file: Settings, Languages shows how, and says which compilers and runtimes are missing.
+- **Run and Preview** beside the tabs: runs the open file with the tool on your computer, shows Markdown formatted, opens web pages in your browser. Only in folders you trust.
 - **Extensions:** colour themes and snippets from [Open VSX](https://open-vsx.org), and agent tools from the [MCP registry](https://registry.modelcontextprotocol.io). Programs inside VS Code extensions do not run here.
 - **Language servers** are used when installed (rust-analyzer, typescript-language-server, pyright, gopls, clangd), only in trusted folders.
 - **Layout:** drag a panel's name to another edge, drag the lines between panels, View, Reset the layout puts it back.

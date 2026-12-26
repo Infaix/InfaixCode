@@ -53,7 +53,14 @@ mod transcript_view;
 mod updates;
 mod icons;
 mod market_view;
+mod dictation;
+mod folder_view;
+mod run_view;
+mod languages;
+mod speech;
 mod voice;
+mod voice_view;
+mod words;
 mod widgets;
 mod worker;
 mod workspace;
@@ -80,7 +87,7 @@ use docks::{Dock, View};
 use image_view::Picture;
 use menubar::{Do, What};
 use icons::{Icon, icon};
-use voice::{Heard, Voice, VoiceMsg, append_phrase};
+use voice::{Heard, LANGS, Voice, VoiceMsg, append_phrase};
 use title_bar::BAR_H;
 use widgets::{bind, DISPLAY, MONO, UI, avatar, ghost, primary, tag, tip};
 use worker::{ChangeRow, Cmd, MissionRow, ModelRow, Msg, SkillRow};
@@ -386,6 +393,7 @@ struct Shell {
     prefs: Prefs,
     voice: Voice,
     voice_state: VoiceState,
+    voice_page: voice_view::VoicePage,
     voice_last: String,
     heard: Heard,
     /// Files that go along with the next message, and those of the last one until it has arrived.
@@ -417,6 +425,7 @@ enum VoiceState {
     Off,
     Starting,
     Listening,
+    Finishing,
 }
 
 impl Focusable for Shell {
@@ -597,9 +606,11 @@ impl Shell {
 
     fn drain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.tick_local();
+        self.tick_voice();
         self.tick_agents();
         self.tick_learn();
         self.tick_build();
+        self.follow_file(cx);
         let mut changed = self.drain_workspace(cx) | self.drain_updates(cx) | self.drain_team() | self.drain_studio(window, cx);
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
@@ -623,6 +634,7 @@ impl Shell {
                     self.set_status(format!("engine ready on port {port}"));
                     self.check_update();
                     self.load_installed();
+                    self.load_languages();
                     self.load_tasks();
                     if !matches!(self.prefs.theme.as_str(), "dark" | "light" | "system") {
                         self.load_theme(self.prefs.theme.clone());
@@ -841,16 +853,22 @@ impl Shell {
                     self.set_status("listening");
                 }
                 VoiceMsg::Level(level) => self.heard.level(level),
-                VoiceMsg::Part(text) => self.heard.part = text,
+                VoiceMsg::Part(text) => self.heard.part = self.corrected(&text),
                 VoiceMsg::Text(phrase) => {
+                    let phrase = self.corrected(&phrase);
                     self.heard.phrase(&phrase);
-                    self.voice_last = phrase;
                 }
+                VoiceMsg::Finishing => self.voice_state = VoiceState::Finishing,
+                VoiceMsg::Place(place) => self.voice_page.place = place,
+                VoiceMsg::Microphones(names) => self.voice_page.microphones = Some(names),
                 VoiceMsg::Error(err) => {
-                    self.voice_done(cx);
+                    self.voice_done(None, cx);
                     self.toast(format!("Voice input stopped: {err}"), Tone::Danger);
                 }
-                VoiceMsg::Stopped => self.voice_done(cx),
+                VoiceMsg::Done(text) => {
+                    self.voice_done(text, cx);
+                    self.set_status("voice off");
+                }
             }
         }
         changed
@@ -1281,6 +1299,16 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self.voice_page.word.focus_handle(cx).is_focused(window) {
+            self.add_voice_word(cx);
+            cx.notify();
+            return;
+        }
+        if [&self.voice_page.heard, &self.voice_page.write].iter().any(|input| input.focus_handle(cx).is_focused(window)) {
+            self.add_voice_swap(cx);
+            cx.notify();
+            return;
+        }
         if self.chats.title.focus_handle(cx).is_focused(window) {
             self.save_title(cx);
             cx.notify();
@@ -1467,26 +1495,30 @@ impl Shell {
     }
 
     /// The recording is over: what was heard goes into the message box, where you can change it before you send it.
-    fn voice_done(&mut self, cx: &mut Context<Self>) {
+    fn voice_done(&mut self, whole: Option<String>, cx: &mut Context<Self>) {
         self.voice_state = VoiceState::Off;
-        let said = std::mem::take(&mut self.heard).whole();
+        let pieces = std::mem::take(&mut self.heard).whole();
+        let said = whole.map_or(pieces, |text| self.corrected(&text));
         if !said.is_empty() {
+            self.voice_last = said.clone();
             let next = append_phrase(&self.composer.read(cx).text(), &said);
             self.composer.update(cx, |input, cx| input.set_text(&next, cx));
             self.refocus = true;
         }
     }
 
-    fn toggle_voice(&mut self, cx: &mut Context<Self>) {
-        if self.voice.listening() {
+    fn toggle_voice(&mut self, _: &mut Context<Self>) {
+        if self.voice.busy() {
+            // The text comes when the last words are worked out.
             self.voice.stop();
-            self.voice_done(cx);
-            self.set_status("voice off");
         } else {
+            let Some(source) = voice::Source::from(&self.prefs) else {
+                return self.toast("Voice input needs a speech model. Get one in Settings, Voice input.", Tone::Info);
+            };
             self.heard = Heard::default();
             self.voice_state = VoiceState::Starting;
             self.set_status("starting voice input");
-            self.voice.start(&self.prefs.voice_lang);
+            self.voice.start(&source);
         }
     }
 
@@ -2631,11 +2663,20 @@ fn start_folder(given: Option<std::path::PathBuf>, last: &str, installed: Option
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--voice-helper") => return speech::helper(),
+        #[cfg(windows)]
+        Some("--dictation") => return dictation::run(),
+        _ => {}
+    }
     let reduced = std::env::var("INFAIX_REDUCED_MOTION").is_ok_and(|value| value == "1");
 
     let (mut prefs, prefs_warning) = Prefs::load();
-    let project_root = start_folder(std::env::current_dir().ok(), &prefs.last_folder, discovery::installed().as_deref());
-    if prefs.last_folder != project_root {
+    // A folder that was picked is opened as it is. One that only happens to be the current one may be a shortcut's.
+    let picked = std::env::args().nth(1).filter(|word| word == "--folder").and_then(|_| std::env::args_os().nth(2)).map(std::path::PathBuf::from).filter(|path| folder_view::trouble(path).is_none());
+    let project_root = picked.map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|| start_folder(std::env::current_dir().ok(), &prefs.last_folder, discovery::installed().as_deref()));
+    if prefs.last_folder != project_root || prefs.recent_folders.first() != Some(&project_root) {
+        folder_view::remember(&mut prefs.recent_folders, &project_root);
         prefs.last_folder = project_root.clone();
         let _ = prefs.save();
     }
@@ -2682,6 +2723,7 @@ fn main() {
             bind("mod-shift-o", Do(What::Show(View::Outline)), None),
             bind("mod-shift-j", Do(What::NewTerminal), None),
             bind("mod-alt-s", Do(What::SaveAll), None),
+            bind("mod-o", Do(What::OpenFolder(false)), None),
             bind("mod-\\", Do(What::Split), None),
             bind("mod-g", Do(What::GoLine), None),
             bind("mod-=", Do(What::TextSize(1)), None),
@@ -2912,6 +2954,7 @@ fn main() {
                         prefs: prefs.clone(),
                         voice: Voice::new(),
                         voice_state: VoiceState::Off,
+                        voice_page: voice_view::VoicePage::new(cx),
                         voice_last: String::new(),
             heard: Heard::default(),
             attached: Vec::new(),
@@ -3110,6 +3153,7 @@ mod tests {
             prefs: Prefs::default(),
             voice: Voice::new(),
             voice_state: VoiceState::Off,
+                        voice_page: voice_view::VoicePage::new(cx),
             voice_last: String::new(),
             heard: Heard::default(),
             attached: Vec::new(),

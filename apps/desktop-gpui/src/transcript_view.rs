@@ -87,55 +87,12 @@ fn icon_button(t: &Theme, id: &'static str, name: &'static str, picture: Icon, c
 }
 
 impl Shell {
-    /// While the microphone is on: how loud it is, and the words so far. Older words step back.
-    fn recording(&self, t: &Theme, pulse: f32) -> AnyElement {
-        let ready = self.voice_state == VoiceState::Listening;
-        let missing = voice::BARS.saturating_sub(self.heard.levels.len());
-        let bars = std::iter::repeat_n(0., missing).chain(self.heard.levels.iter().copied()).map(|level: f32| {
-            // Speech is quiet on this scale, so the lower half gets most of the height.
-            div().w(px(3.)).h(px(3. + 25. * level.sqrt())).rounded_full().bg(if level > 0.02 { t.accent } else { t.edge() })
-        });
-        let words: Vec<(String, bool)> = self.heard.text.split_whitespace().map(|word| (word.to_string(), false)).chain(self.heard.part.split_whitespace().map(|word| (word.to_string(), true))).collect();
-        let count = words.len();
-        let shown = words.into_iter().enumerate().skip(count.saturating_sub(40)).map(|(at, (word, open))| {
-            let age = (count - at) as f32 / 40.;
-            div().text_color(mixed(t.text, t.muted, (age * 1.4).min(1.))).when(open, |el| el.italic()).child(word)
-        });
-        div()
-            .id("recording")
-            .role(gpui::Role::Status)
-            .aria_label(if self.heard.text.is_empty() { "Recording".to_string() } else { self.heard.text.clone() })
-            .mx(px(8.))
-            .mt(px(8.))
-            .p(px(10.))
-            .rounded(px(widgets::R_SMALL))
-            .bg(alpha(t.accent, 0.08))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(div().size(px(8.)).flex_none().rounded_full().bg(alpha(t.danger, pulse)))
-                    .child(div().h(px(28.)).flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(2.)).children(bars))
-                    .child(div().flex_none().text_size(px(12.)).text_color(t.muted).child(if ready { "Recording" } else { "Starting" })),
-            )
-            .child(if count == 0 {
-                div().text_size(px(13.)).text_color(t.muted).child(if ready { "Speak now. Your words show up here." } else { "Getting the microphone ready." })
-            } else {
-                div().max_h(px(88.)).overflow_hidden().flex().flex_wrap().gap_x(px(4.)).text_size(px(13.)).children(shown)
-            })
-            .into_any_element()
-    }
-
     pub(crate) fn at_end(&self) -> bool {
         let handle = &self.transcript_scroll;
         handle.max_offset().y + handle.offset().y <= px(NEAR_END)
     }
 
-    fn blocks(&self, t: &Theme, id: u64, blocks: &[Block], cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn blocks(&self, t: &Theme, id: u64, blocks: &[Block], cx: &mut Context<Self>) -> AnyElement {
         let base = self.prefs.text_size as f32;
         let mut col = div().flex().flex_col().gap(px(8.)).line_height(relative(1.55));
         for (i, block) in blocks.iter().enumerate() {
@@ -771,7 +728,7 @@ impl Shell {
                     })
                     .when(!self.pinned.is_empty(), |el| el.child(div().px(px(8.)).pt(px(8.)).child(chips)))
                     .children(self.attached_row(t, cx))
-                    .when(listening, |el| el.child(self.recording(t, pulse)))
+                    .when(listening, |el| el.child(voice_view::recording(t, &self.heard, self.voice_state, &self.voice_title(), pulse)))
                     .when(self.tab == Tab::Cowork, |el| {
                         el.child(div().px(px(12.)).pt(px(8.)).text_size(px(12.)).text_color(t.muted).child("Goal for the loop, or one message to the Lead"))
                     })
@@ -853,17 +810,15 @@ impl Shell {
                                     cx.notify();
                                 })),
                             ))
-                            .when(voice::HERE, |el| {
-                                el.child(
+                            .child(
                                     icon_button(t, "mic", if listening { "Stop recording" } else { "Record your voice" }, if listening { Icon::Square } else { Icon::Mic }, if listening { t.danger } else { t.text })
                                         .when(listening, |el| el.border_color(t.danger))
-                                        .tooltip(tip(t, if listening { "Stop. The text goes into the box, so you can check it first. Ctrl+Space" } else { "Dictate. Windows turns it into text on this computer. Ctrl+Space" }))
+                                        .tooltip(tip(t, if listening { "Stop. The text goes into the box, so you can check it first. Ctrl+Space" } else { "Dictate. Your voice stays on this computer. Ctrl+Space" }))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_voice(cx);
                                             cx.notify();
                                         })),
-                                )
-                            })
+                            )
                             .child(div().flex_1())
                             .when(!compact, |el| el.children(self.context_meter(t, cx)))
                             .when(self.tab == Tab::Chat, |el| el.child(div().text_size(px(12.)).text_color(t.muted).child(widgets::shortcut(if busy { "Ctrl+Enter sends it to the working agent" } else { "Ctrl+Enter sends" }))))

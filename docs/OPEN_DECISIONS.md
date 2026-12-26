@@ -257,6 +257,15 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 
 ---
 
+### OD-40 — Speech engine and dictation in every program
+- **Issue:** Cedric asked on 2026-12-26 for better voice input with a choice of models, usable in the whole computer, with Handy as the example.
+- **What was built:** the engine Handy uses (transcribe.cpp, MIT), as a download of 18 MB on request, and four models to choose from. Everything runs on the computer. Dictation is a background process of the desktop app with a shortcut and a small bar; it types into the program in front. Windows only, off until turned on.
+- **Known limits:** Windows does not let it type into programs that run as administrator; the text is then on the clipboard. macOS and Linux need another way to type and a permission, and have voice input only inside InfaixCode.
+- **Options:** (a) keep as built; (b) put the engine into the installer (18 MB more, no download); (c) leave dictation to Handy.
+- **Recommendation:** (a). **Status:** open.
+
+---
+
 ### OD-39 — The repository has no licence
 - **Issue:** the repository is public and v1.0.0 can be installed by anybody, but there is no `LICENSE` file, so nobody is told what they may do with InfaixCode. The Rust packages, Node, the fonts, ECC and the skills inside the installer all allow shipping it; their texts are in `licenses\` of the program folder.
 - **Options:** (a) an open licence such as MIT or Apache-2.0; (b) a licence that lets people use it but not sell or change it; (c) no licence, and keep releases to people Cedric knows.

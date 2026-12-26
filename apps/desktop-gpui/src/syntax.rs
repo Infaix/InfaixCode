@@ -79,11 +79,12 @@ pub fn lang_of(path: &str) -> Lang {
         (_, "yml" | "yaml") => lang("YAML", "#"),
         (_, "md" | "markdown") => lang("Markdown", ""),
         (_, "c" | "h") => lang("C", "//"),
-        (_, "ps1" | "rb") => lang("Plain text", "#"),
-        (_, "java" | "kt" | "swift" | "cs" | "cpp" | "hpp" | "cc" | "php" | "scala" | "dart") => lang("Plain text", "//"),
-        _ => lang("Plain text", ""),
+        _ => crate::languages::of(&file, end).unwrap_or(lang("Plain text", "")),
     }
 }
+
+/// Languages with a full grammar, and how their files end.
+pub const FULL: [(&str, &str); 14] = [("Rust", "rs"), ("TypeScript", "ts"), ("TSX", "tsx"), ("JavaScript", "js"), ("Python", "py"), ("JSON", "json"), ("HTML", "html"), ("CSS", "css"), ("Shell", "sh"), ("Go", "go"), ("TOML", "toml"), ("YAML", "yaml"), ("Markdown", "md"), ("C", "c")];
 
 fn config(name: &str) -> Option<HighlightConfiguration> {
     let ts = format!("{}\n{}", tree_sitter_javascript::HIGHLIGHT_QUERY, tree_sitter_typescript::HIGHLIGHTS_QUERY);
@@ -183,7 +184,11 @@ pub fn start() -> (Sender<Job>, Receiver<Coloured>) {
                     configs.push((job.lang, config(job.lang)));
                 }
                 let found = configs.iter().find(|(name, _)| *name == job.lang).and_then(|(_, config)| config.as_ref());
-                if let Some(lines) = found.and_then(|config| colour(&mut highlighter, config, &job.text))
+                let lines = match found {
+                    Some(config) => colour(&mut highlighter, config, &job.text),
+                    None => crate::languages::named(job.lang).map(|language| crate::languages::colour(language, &job.text)),
+                };
+                if let Some(lines) = lines
                     && done_tx.send(Coloured { editor: job.editor, version: job.version, lines }).is_err()
                 {
                     return;

@@ -27,6 +27,7 @@ Unicode true
 !define MARK "infaixcode-setup.txt"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
 !define APP_KEY "Software\${APP_ID}"
+!define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define RUN_ONCE "Software\Microsoft\Windows\CurrentVersion\RunOnce"
 ; By its whole address: Windows would first take a powershell.exe that lies beside this file, in Downloads for instance.
 !define POWERSHELL "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
@@ -573,5 +574,12 @@ Section "Uninstall"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "${APP_KEY}"
   DeleteRegValue HKCU "${RUN_ONCE}" "${APP_ID}Repair"
+  ; Dictation that starts with Windows, when the entry starts the copy that was just removed. Not another copy's.
+  ReadRegStr $0 HKCU "${RUN_KEY}" "InfaixCodeDictation"
+  StrCpy $1 '"$INSTDIR\'
+  StrLen $2 $1
+  StrCpy $0 $0 $2
+  StrCmp $0 $1 0 +2
+    DeleteRegValue HKCU "${RUN_KEY}" "InfaixCodeDictation"
   !insertmacro UNLOG "removed"
 SectionEnd

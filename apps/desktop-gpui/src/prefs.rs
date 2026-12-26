@@ -11,7 +11,28 @@ pub struct Prefs {
     pub reduced: bool,
     /// Base text size in px; the stepper keeps it between 12 and 18.
     pub text_size: u8,
+    /// For the recognizer that comes with Windows.
     pub voice_lang: String,
+    /// The chosen speech model: an id from the engine's list, "windows", or empty for the first one there is.
+    pub voice_model: String,
+    // Where it is and what it is called, so that dictation works while the engine does not run.
+    pub voice_engine: String,
+    pub voice_path: String,
+    pub voice_title: String,
+    /// The spoken language for models that want to know, or "auto".
+    pub voice_speech: String,
+    pub microphone: String,
+    pub voice_words: Vec<String>,
+    pub voice_swaps: Vec<crate::words::Swap>,
+    /// Leaves out "um" and "uh".
+    pub voice_fillers: bool,
+    /// Works on the processor alone, for graphics drivers that make trouble.
+    pub voice_processor: bool,
+    /// Dictation in every program.
+    pub dictation: bool,
+    pub dictation_keys: String,
+    /// Starts when you sign in to Windows.
+    pub dictation_start: bool,
     pub mission_rounds: u8,
     /// Skills pinned to every new message until removed.
     pub skills: Vec<String>,
@@ -55,6 +76,7 @@ pub struct Prefs {
     pub last_break: bool,
     /// Where the app opens when it was started from a shortcut.
     pub last_folder: String,
+    pub recent_folders: Vec<String>,
     // Code suggestions
     pub suggest: bool,
     pub suggest_model: String,
@@ -68,6 +90,19 @@ impl Default for Prefs {
             reduced: false,
             text_size: 14,
             voice_lang: "en-US".into(),
+            voice_model: String::new(),
+            voice_engine: String::new(),
+            voice_path: String::new(),
+            voice_title: String::new(),
+            voice_speech: "auto".into(),
+            microphone: String::new(),
+            voice_words: vec!["Infaix".into(), "Cowork".into()],
+            voice_swaps: Vec::new(),
+            voice_fillers: true,
+            voice_processor: false,
+            dictation: false,
+            dictation_keys: crate::dictation::KEYS[0].0.into(),
+            dictation_start: false,
             mission_rounds: 8,
             skills: Vec::new(),
             default_model: String::new(),
@@ -102,6 +137,7 @@ impl Default for Prefs {
             trim_on_save: false,
             last_break: false,
             last_folder: String::new(),
+            recent_folders: Vec::new(),
             suggest: false,
             suggest_model: String::new(),
         }

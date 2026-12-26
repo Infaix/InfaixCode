@@ -11,10 +11,11 @@ import { Extensions } from "./extensions.ts";
 import { requireProjectDir } from "./files.ts";
 import { gitAction, gitBranches, gitCommitFiles, gitDiffText, gitHub, gitLines, gitLog, gitSides, gitStatus, restoreCopies } from "./git.ts";
 import type { McpHub } from "./mcp.ts";
-import { findProblems, pickTask, projectTasks } from "./build.ts";
+import { findProblems, pickTask, languageTools, projectTasks } from "./build.ts";
 import type { Jobs } from "./jobs.ts";
 import { checkPacks, enablePack, installPack, listPacks, lookAtPack, removePack, searchPacks } from "./packs.ts";
 import { deleteFile, editFiles, makeFolder, moveFile, replaceInProject, searchProject } from "./search.ts";
+import { installVoice, listVoice, removeVoice, stopVoice } from "./voice.ts";
 
 export interface IdeDeps extends CompleteDeps {
   mcp: McpHub;
@@ -120,6 +121,8 @@ export class Ide {
         const body = await readBody();
         return deleteFile(body.root, body.path);
       }
+      case "GET languages":
+        return { tools: languageTools() };
       case "GET tasks":
         return { tasks: projectTasks(root, get("file")) };
       case "POST build": {
@@ -162,7 +165,7 @@ export class Ide {
       case "GET packs":
         return { packs: listPacks() };
       case "GET packs/search":
-        return { packs: await searchPacks(get("q")) };
+        return searchPacks({ q: get("q"), kind: get("kind") || "skills", language: get("language"), sort: get("sort") || "stars", fresh: get("fresh") === "1", licensed: get("licensed") === "1", page: Number(get("page")) || 1 });
       case "GET packs/look":
         return lookAtPack(get("repo"));
       case "POST packs/install": {
@@ -178,6 +181,14 @@ export class Ide {
         return { ok: true };
       case "POST packs/check":
         return checkPacks();
+      case "GET voice":
+        return listVoice();
+      case "POST voice/install":
+        return installVoice((await readBody()).id);
+      case "POST voice/stop":
+        return stopVoice((await readBody()).id);
+      case "POST voice/remove":
+        return removeVoice((await readBody()).id);
       case "GET extensions/tools":
         return this.extensions.tools(get("q"), get("cursor"));
       case "POST extensions/tools":

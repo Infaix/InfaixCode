@@ -43,6 +43,45 @@ const GET: Record<string, string> = {
   clang: isWindows() ? "Install LLVM from llvm.org, or Visual Studio with C++." : "Install it with: xcode-select --install (Mac), or your package manager.",
 };
 
+Object.assign(GET, {
+  ruby: "Install Ruby from ruby-lang.org.",
+  php: "Install PHP from php.net.",
+  lua: "Install Lua from lua.org.",
+  luau: "Install Luau from luau.org.",
+  perl: isWindows() ? "Install Strawberry Perl from strawberryperl.com." : "Install Perl from perl.org.",
+  Rscript: "Install R from r-project.org.",
+  julia: "Install Julia from julialang.org.",
+  kotlinc: "Install the Kotlin compiler from kotlinlang.org.",
+  swift: "Install Swift from swift.org.",
+  dart: "Install Dart from dart.dev.",
+  elixir: "Install Elixir from elixir-lang.org.",
+  runghc: "Install Haskell with GHCup from haskell.org/ghcup.",
+  zig: "Install Zig from ziglang.org.",
+  nim: "Install Nim from nim-lang.org.",
+  scala: "Install Scala from scala-lang.org.",
+  groovy: "Install Groovy from groovy-lang.org.",
+  ocaml: "Install OCaml from ocaml.org.",
+  crystal: "Install Crystal from crystal-lang.org.",
+  v: "Install V from vlang.io.",
+  rdmd: "Install D from dlang.org.",
+  tclsh: "Install Tcl from tcl-lang.org.",
+  gfortran: "Install GCC with Fortran from gcc.gnu.org.",
+  fpc: "Install Free Pascal from freepascal.org.",
+  erlc: "Install Erlang from erlang.org.",
+  clojure: "Install Clojure from clojure.org.",
+  godot: "Install Godot from godotengine.org.",
+  pdflatex: isWindows() ? "Install MiKTeX from miktex.org." : "Install TeX Live from tug.org/texlive.",
+  typst: "Install Typst from typst.app.",
+  sh: "Windows has no sh. Git for Windows (git-scm.com) brings one.",
+  powershell: "Only Windows has Windows PowerShell.",
+});
+
+/** One file with an interpreter: how it ends, and the words before its name. */
+const SCRIPTS: Record<string, string> = {
+  ".rb": "ruby", ".php": "php", ".lua": "lua", ".luau": "luau", ".pl": "perl", ".r": "Rscript", ".jl": "julia", ".swift": "swift", ".dart": "dart run", ".exs": "elixir", ".ex": "elixir", ".hs": "runghc", ".zig": "zig run", ".nim": "nim r",
+  ".scala": "scala run", ".sc": "scala run", ".groovy": "groovy", ".ml": "ocaml", ".cr": "crystal run", ".v": "v run", ".d": "rdmd", ".tcl": "tclsh", ".fsx": "dotnet fsi", ".clj": "clojure -M", ".kts": "kotlinc -script",
+};
+
 let known: { at: number; found: Map<string, boolean> } = { at: 0, found: new Map() };
 
 /** Is this program on the PATH? Remembered for a minute. */
@@ -62,11 +101,12 @@ export function installed(name: string): boolean {
 }
 
 /** Double quotes keep a name whole in cmd, PowerShell and sh, as long as these signs are not in it. */
-const plainName = (name: string) => !/["`$%!^&|<>;\r\n]/.test(name) && !name.startsWith("-");
+/** PowerShell also reads curly quotes as quotes. */
+const plainName = (name: string) => !/["\u2018-\u201f\uff02`$%!^&|<>;\u0000-\u001f]/.test(name) && !name.startsWith("-");
 
 function task(kind: TaskKind, from: string, command: string, extra: Partial<Task> = {}): Task {
   const needs = extra.needs ?? command.split(" ")[0];
-  return { name: command, command, kind, from, needs, ...(GET[needs] && !installed(needs) ? { missing: GET[needs] } : {}), ...extra };
+  return { name: command, command, kind, from, ...(GET[needs] && !installed(needs) ? { missing: GET[needs] } : {}), ...extra, needs };
 }
 
 const python = () => (isWindows() || !installed("python3") ? "python" : "python3");
@@ -85,11 +125,11 @@ export function fileTasks(root: string, file: string): Task[] {
   const own = `"./${shown}"`;
   const out = path.join(dataPath("build"), `${path.parse(name).name.replace(/[^\w-]/g, "_")}${isWindows() ? ".exe" : ""}`);
   const run = (command: string, needs?: string) => [task("run", name, command, { name: `Run ${name}`, needs })];
-  const compiled = (compile: string, needs: string): Task[] => {
+  const compiled = (compile: string, needs: string, start?: string): Task[] => {
     if (!plainName(out)) return [];
     // PowerShell 5 has no "&&".
-    const both = isWindows() ? `${compile}; if ($?) { & "${out}" }` : `${compile} && "${out}"`;
-    return [task("run", name, `${compile} && "${out}"`, { name: `Run ${name}`, terminal: both, needs }), task("build", name, compile, { name: `Build ${name}`, needs })];
+    const both = isWindows() ? `${compile}; if ($?) { ${start ?? `& "${out}"`} }` : `${compile} && ${start ?? `"${out}"`}`;
+    return [task("run", name, `${compile} && ${start ?? `"${out}"`}`, { name: `Run ${name}`, terminal: both, needs }), task("build", name, compile, { name: `Build ${name}`, needs })];
   };
   switch (path.extname(name).toLowerCase()) {
     case ".js": case ".mjs": case ".cjs": case ".ts": case ".mts": return run(`node ${own}`);
@@ -103,10 +143,28 @@ export function fileTasks(root: string, file: string): Task[] {
       const tool = [cpp ? "clang++" : "clang", cpp ? "g++" : "gcc"].find(installed) ?? (cpp ? "clang++" : "clang");
       return compiled(`${tool} -g ${cpp ? "-std=c++20 " : ""}${own} -o "${out}"`, installed(tool) ? tool : "clang");
     }
-    case ".sh": return isWindows() ? [] : run(`sh ${own}`);
-    case ".ps1": return isWindows() ? run(`powershell -ExecutionPolicy Bypass -File ${own}`) : [];
-    default: return [];
+    case ".sh": return run(`sh ${own}`);
+    case ".ps1": return run(`powershell -ExecutionPolicy Bypass -File ${own}`);
+    case ".bat": case ".cmd": return isWindows() ? [task("run", name, `"${shown.replaceAll("/", "\\")}"`, { name: `Run ${name}`, terminal: `& ${own}`, needs: "cmd" })] : [];
+    case ".kt": return compiled(`kotlinc ${own} -include-runtime -d "${out}.jar"`, "kotlinc", `java -jar "${out}.jar"`);
+    case ".f90": case ".f95": case ".f03": case ".f08": return compiled(`gfortran ${own} -o "${out}"`, "gfortran");
+    case ".pas": return compiled(`fpc ${own} -o"${out}"`, "fpc");
+    case ".tex": return [task("build", name, `pdflatex -interaction=nonstopmode ${own}`, { name: `Make a PDF of ${name}` })];
+    case ".typ": return [task("build", name, `typst compile ${own}`, { name: `Make a PDF of ${name}` })];
+    default: {
+      const script = SCRIPTS[path.extname(name).toLowerCase()];
+      return script ? run(`${script} ${own}`) : [];
+    }
   }
+}
+
+/** Every kind of file this can run or build by itself, and whether this computer has what it takes. */
+export function languageTools(): Array<{ file: string; needs: string; installed: boolean; get: string }> {
+  const ends = [".js", ".ts", ".py", ".go", ".java", ".cs", ".rs", ".c", ".cpp", ".sh", ".ps1", ".kt", ".f90", ".pas", ".tex", ".typ", ...(isWindows() ? [".bat"] : []), ...Object.keys(SCRIPTS)];
+  return ends.map((end) => {
+    const needs = fileTasks("", `file${end}`)[0]?.needs ?? "";
+    return { file: end.slice(1), needs, installed: installed(needs), get: GET[needs] ?? "" };
+  });
 }
 
 /** What can be run here: scripts, and the commands this kind of project usually has. */

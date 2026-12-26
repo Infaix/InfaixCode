@@ -35,10 +35,17 @@ tree-sitter-toml-ng = "=0.7.0"
 tree-sitter-typescript = "=0.23.2"
 tree-sitter-yaml = "=0.7.2"
 vt100 = "=0.18.1"
+# The microphone, and the speech engine that is loaded when you use it. Both were built by others already or are small.
+cpal = "=0.18.2"
+libloading = "=0.8.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # font-kit draws text on a Mac. runtime_shaders builds the graphics code at start, so Xcode's command line tools are enough.
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+
+[target.'cfg(windows)'.dependencies]
+# Dictation for the whole computer: the shortcut, and typing into the program you are in. GPUI already builds with it.
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 # Puts the app icon into the program. GPUI already builds with this version.

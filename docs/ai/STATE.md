@@ -39,7 +39,16 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
-### 2026-12-26 (2) — Claude: marketplace, protected keys, attachments, live voice, glass (UNCOMMITTED)
+### 2026-12-26 (3) — Claude: speech models, dictation everywhere, GitHub search, languages, Open Folder (UNCOMMITTED)
+- Voice: `apps/engine/src/voice.ts` lists, downloads and removes the engine (transcribe.cpp 0.6.0) and four models, all pinned by SHA-256; models Handy already downloaded are used where they are. `speech.rs` runs them in a helper process (`--voice-helper`), `voice.rs` talks to it, `words.rs` corrects names and drops fillers, `voice_view.rs` is the settings page. On 6 real recordings (485 words) the Windows recognizer differed from Parakeet Ultra in 82% of the words.
+- Dictation (`dictation.rs`, `--dictation`, Windows only, off by default): shortcut, bar that never takes the focus, types into the window that was in front when it began, otherwise clipboard. The updater ends it (`endDictation`), the uninstaller removes its own start entry only. OD-40.
+- GitHub search: `searchPacks` with kind, language, activity, licence, sorting and pages. "Look at it" also shows repositories that cannot be installed, with the start of their README as text.
+- Languages: `languages.rs` colours 61 languages without a grammar, plus your own from `languages/*.json` in the data folder. `run_view.rs`: Run, Preview and Settings, Languages. The app now tells the engine which file is open (`follow_file`); before, running one file was never offered.
+- Open Folder (`folder_view.rs`): Ctrl+O, recent folders, `--folder`, reasons when it fails. The old window closes unless it has unsaved files, a working agent or an open terminal.
+- An independent review found no high finding. Fixed: curly quotes in file names reached PowerShell as arguments, a crafted README could block the engine, two downloads of the engine at once, another copy's start entry, words typed into a window you switched to, keys in the helper's environment. Not changed: a model another program downloaded is recognised by name and size, not by checksum.
+- Not tried: a real microphone, typing into a real program, the downloads from inside the app, macOS.
+
+### 2026-12-26 (2) — Claude: marketplace, protected keys, attachments, live voice, glass (`9eb0f03`)
 - Keys: `packages/platform/src/secrets.ts` encrypts with DPAPI on Windows (OD-22, OD-25 updated). A damaged file is set aside, a value Windows will not open is not asked for again for five minutes.
 - Extensions from GitHub: `apps/engine/src/packs.ts` (search, look, install at the commit you looked at, update, remove). Text only: skills and commands. A pack's command runs no shell line, reads no `@file` and picks no model, and never replaces your own command.
 - Always-on skills (`alwaysSkills`): infaix-router, using-superpowers, ponytail; left out for models with less than 32k. Superpowers 7.0.2 is vendored under `apps/engine/skills/third-party`.

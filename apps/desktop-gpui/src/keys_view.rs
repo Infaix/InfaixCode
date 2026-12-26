@@ -157,6 +157,7 @@ impl Shell {
             }
             ("waiting", _) => {}
             ("order" | "order-tried" | "order-woken", answer) => self.order_answer(&what, answer, cx),
+            (voice, answer) if voice == "voice" || voice == "voice-done" => self.voice_answer(voice, answer),
             (local, answer) if local == "local" || local.starts_with("local-") => self.local_answer(local, answer),
             (learn, answer) if learn == "learn" || learn.starts_with("learn-") => self.learn_answer(learn, &kind, answer),
             ("settings", Ok(body)) => {

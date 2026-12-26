@@ -327,6 +327,15 @@ export async function finish(report: Report, openApp: boolean, from: Source = so
   });
 }
 
+/** Dictation runs beside the app and holds its program file. It ends when asked, after a recording that still runs. */
+export async function endDictation(app: string): Promise<boolean> {
+  const { pid, exe } = recorded("dictation.json") as { pid?: number; exe?: string };
+  const inside = typeof exe === "string" && path.resolve(exe).toLowerCase().startsWith(path.resolve(app).toLowerCase() + path.sep);
+  if (!inside || typeof pid !== "number" || !isAlive(pid)) return true;
+  fs.writeFileSync(dataPath("run", "dictation.stop"), "");
+  return waitFor(() => !isAlive(pid), 8_000, 200);
+}
+
 /**
  * The installer asks for this before it replaces or removes a program folder: stops the engine that runs from there. The
  * engine of a checkout, or of another copy, holds no files there and goes on.
@@ -345,6 +354,7 @@ export async function release(app: string, report: Report, withBackup: boolean):
     const gate = recorded("gate.json");
     if (await answers(gate.port, "infaix-gate")) await stopProcess(gate.pid);
   }
+  if (answer === "stopped" || answer === "old") await endDictation(app);
   if (answer === "stopped" && withBackup) backup("install");
   return answer;
 }

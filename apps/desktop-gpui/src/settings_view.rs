@@ -1,13 +1,12 @@
 //! Profile and settings page. Sections fold like an accordion; every control saves at once.
 use super::*;
 use prefs::{TEXT_MAX, TEXT_MIN};
-use voice::LANGS;
 use widgets::{control, radio, step_button, toggle};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Key, name, what it is for, and more words the search finds it by.
-pub(crate) const SECTIONS: [(&str, &str, &str, &str); 21] = [
+pub(crate) const SECTIONS: [(&str, &str, &str, &str); 22] = [
     ("profile", "Profile", "How you appear in the app", "name avatar initials"),
     ("apikeys", "API keys", "Connect the services your models come from", "provider nvidia openrouter openai deepseek opencode token paste account"),
     ("local", "Local models", "Free models that run on this computer", "ollama lm studio lmstudio gguf hugging face download offline iteracoder"),
@@ -15,12 +14,13 @@ pub(crate) const SECTIONS: [(&str, &str, &str, &str); 21] = [
     ("models", "Models", "Your default and your favourites", "provider default star automatic order compact summarise context"),
     ("appearance", "Appearance", "Theme, motion and text size", "dark light system colour color font"),
     ("editor", "Editor", "How code looks and behaves", "font tab indent spaces line numbers minimap brackets guides language server"),
+    ("languages", "Languages", "Which kinds of files have colours, and what runs them", "syntax highlight compiler runtime toolchain python java install grammar"),
     ("files", "Files", "Saving and tidying", "auto save trim whitespace newline"),
     ("suggest", "Suggestions", "Grey code ahead of your cursor", "inline completion autocomplete ghost ai model tab ollama"),
     ("layout", "Layout", "Where the panels sit", "dock panel left right bottom move"),
     ("extensions", "Extensions", "Themes and snippets you added", "plugin vscode open vsx"),
     ("keys", "Keyboard shortcuts", "Every shortcut in one list", "keybinding hotkey"),
-    ("voice", "Voice input", "Offline dictation into the message box", "speech microphone language"),
+    ("voice", "Voice input", "Speak instead of typing, here and in every program", "speech microphone language dictation model parakeet whisper words corrections shortcut"),
     ("missions", "Cowork missions", "Defaults for the mission loop", "rounds goal"),
     ("skills", "Skills", "Infaix skills pinned to your messages", "ecc"),
     ("memory", "Memory", "What agents remember about this project, and skills they wrote", "notes learn remember skill"),
@@ -348,43 +348,8 @@ impl Shell {
                     ))
                     .into_any_element()
             }
-            "voice" if !voice::HERE => self
-                .setting_row(t, "Dictation", "Click the message box, then press the dictation key on your keyboard. You set it up in System Settings, under Keyboard.", div())
-                .into_any_element(),
-            "voice" => {
-                let hearing = self.heard.whole();
-                let mut langs = div().flex().gap(px(4.));
-                for (code, name) in LANGS {
-                    let selected = self.prefs.voice_lang == code;
-                    langs = langs.child(radio(t, SharedString::from(format!("lang-{code}")), name, selected).on_click(cx.listener(move |this, _, _, cx| {
-                        this.prefs.voice_lang = code.to_string();
-                        this.save_prefs();
-                        if this.voice.listening() {
-                            this.voice.stop();
-                            this.voice.start(code);
-                        }
-                        cx.notify();
-                    })));
-                }
-                let listening = self.voice.listening();
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(self.setting_row(t, "Language", "Uses the speech recognizers installed with Windows. Nothing is uploaded.", langs))
-                    .child(self.setting_row(
-                        t,
-                        "Try it",
-                        if !hearing.is_empty() { "Hearing this. It goes into the message box when you stop:" } else if self.voice_last.is_empty() { "What you say goes into the message box when you stop." } else { "Last phrase heard:" },
-                        ghost(t, "voice-test", if listening { "Stop listening" } else { "Start listening" }).on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_voice(cx);
-                            cx.notify();
-                        })),
-                    ))
-                    .when(!self.voice_last.is_empty() || !hearing.is_empty(), |el| {
-                        el.child(div().py(px(8.)).font_family(MONO).text_size(px(12.)).text_color(t.text).child(if hearing.is_empty() { self.voice_last.clone() } else { hearing.clone() }))
-                    })
-                    .into_any_element()
-            }
+            "voice" => self.voice_section(t, cx),
+            "languages" => self.languages_section(t, cx),
             "missions" => {
                 let rounds = self.prefs.mission_rounds;
                 div()
