@@ -9,11 +9,12 @@ import type { Server } from "node:http";
 import { runAgent } from "../packages/runtime/src/index.ts";
 import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
+import { spawnNode, waitFor } from "../packages/platform/src/process.ts";
 import { completeCommand } from "../apps/cli/src/ui.ts";
 import { ADDED } from "#contracts";
 import { replaceExact } from "../packages/runtime/src/edit-text.ts";
 import { brokenBy } from "../packages/runtime/src/syntax-check.ts";
+import { freePort, stopChild } from "./helpers.ts";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "ix-steer-"));
 let gate: Server;
@@ -126,7 +127,7 @@ describe("in a real engine", { timeout: 60_000 }, () => {
   const settled = async () => (await events()).filter((event) => event.type === "agent.settled").length;
   before(async () => {
     engine = spawnNode(fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url)), {
-      env: { ...process.env, INFAIX_HOME: own, INFAIX_GATE_PORT: String(43000 + Math.floor(Math.random() * 2000)) },
+      env: { ...process.env, INFAIX_HOME: own, INFAIX_GATE_PORT: await freePort() },
       stdio: "ignore",
     });
     const discovery = path.join(own, "run", "engine.json");
@@ -136,9 +137,7 @@ describe("in a real engine", { timeout: 60_000 }, () => {
     chat = (await api("POST", "/v1/sessions", { projectRoot: home })).body.id;
   });
   after(async () => {
-    const gone = new Promise((resolve) => engine!.once("exit", resolve));
-    killTree(engine);
-    await gone;
+    await stopChild(engine);
     fs.rmSync(own, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 

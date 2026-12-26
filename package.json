@@ -16,7 +16,7 @@
     "#gate": "./apps/gate/src/index.ts"
   },
   "scripts": {
-    "test": "node --test \"tests/**/*.test.ts\"",
+    "test": "node --test --test-timeout=300000 \"tests/**/*.test.ts\"",
     "engine": "node apps/engine/src/main.ts",
     "gate": "node apps/gate/src/main.ts",
     "cli": "node apps/cli/src/main.ts",

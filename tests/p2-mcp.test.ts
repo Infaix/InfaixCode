@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpHub } from "../apps/engine/src/mcp.ts";
 import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
+import { freePort } from "./helpers.ts";
 
 const server = fileURLToPath(new URL("./fixtures/mcp-server.mjs", import.meta.url));
 let dir = "";
@@ -86,7 +87,7 @@ describe("tool servers", () => {
     await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
     const project = path.join(dir, "project");
     fs.mkdirSync(project);
-    const child: ChildProcess = spawnNode(fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url)), { env: { ...process.env, INFAIX_GATE_PORT: String(44600 + Math.floor(Math.random() * 1500)) }, stdio: "ignore" });
+    const child: ChildProcess = spawnNode(fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url)), { env: { ...process.env, INFAIX_GATE_PORT: await freePort() }, stdio: "ignore" });
     try {
       const file = path.join(process.env.INFAIX_HOME!, "run", "engine.json");
       assert.ok(await waitFor(() => fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).pid === child.pid, 30_000, 100));

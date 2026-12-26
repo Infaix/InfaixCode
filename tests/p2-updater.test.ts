@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { apply, backup, check, finish, stopEngine } from "../apps/updater/src/update.ts";
 import type { Build } from "../apps/updater/src/update.ts";
 import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
+import { freePort } from "./helpers.ts";
 
 let dir = "";
 let mine = "";
@@ -294,7 +295,7 @@ describe("updater", () => {
 
   it("stops a running engine and gate, and the data is still there after the next start", async () => {
     const home = process.env.INFAIX_HOME!;
-    const port = String(46600 + Math.floor(Math.random() * 1500));
+    const port = await freePort();
     const children: ChildProcess[] = [];
     const start = async (): Promise<{ child: ChildProcess; api: (method: string, url: string, body?: unknown) => Promise<any> }> => {
       const child = spawnNode(fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url)), { env: { ...process.env, INFAIX_GATE_PORT: port }, stdio: "ignore" });

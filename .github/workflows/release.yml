@@ -53,18 +53,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           cargo test --locked --manifest-path apps/cli-rs/Cargo.toml
       - name: Test the engine, the updater and the packaging
+        id: tests
+        # Took 9 minutes the first time. A test file that never ends would otherwise use up the whole 90.
+        timeout-minutes: 25
         shell: pwsh
-        # The names of failed tests are shown on the page of the run, also to people who cannot open the log.
         run: |
-          npm test 2>&1 | Tee-Object -Variable lines
-          if ($LASTEXITCODE -eq 0) { exit 0 }
-          $text = $lines -join "`n"
-          $from = [Math]::Max(0, $text.LastIndexOf("failing tests:"))
-          $text.Substring($from) -split "(?m)^test at " | Select-Object -Skip 1 -First 9 | ForEach-Object {
+          npm test 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\tests.log"
+          exit $LASTEXITCODE
+      # Shown on the page of the run, also to people who cannot open the log. Without a list of failed tests, the run was
+      # stopped: then the last lines say which file came last, and the next one in the alphabet is the one that hung.
+      - name: Say which tests failed
+        if: failure() && steps.tests.outcome != 'success' && steps.tests.outcome != 'skipped'
+        shell: pwsh
+        run: |
+          $text = (Get-Content "$env:RUNNER_TEMP\tests.log") -join "`n"
+          $from = $text.LastIndexOf("failing tests:")
+          $parts = if ($from -ge 0) { $text.Substring($from) -split "(?m)^test at " | Select-Object -Skip 1 -First 9 } else { "It was stopped after:`n" + $text.Substring([Math]::Max(0, $text.Length - 800)) }
+          $parts | ForEach-Object {
             $short = $_.Substring(0, [Math]::Min(900, $_.Length)) -replace "%", "%25" -replace "`r", "" -replace "`n", "%0A"
             Write-Output "::error title=Failed test::$short"
           }
-          exit 1
       - name: Install NSIS
         run: choco install nsis --version=3.11.0 --yes --no-progress --allow-downgrade
       - name: Build the programs

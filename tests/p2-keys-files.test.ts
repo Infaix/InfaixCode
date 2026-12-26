@@ -21,6 +21,7 @@ import { loadInstructionSet, loadSubdirInstructions } from "../apps/engine/src/i
 import { listSkills } from "../apps/engine/src/skills.ts";
 import { loadSubagents, loadSubagentsWithErrors } from "../apps/engine/src/subagents.ts";
 import { createToolHost } from "../packages/runtime/src/tools.ts";
+import { freePort } from "./helpers.ts";
 
 const ENGINE = fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url));
 const FAKE_KEY = "nvapi-test-not-a-real-key";
@@ -41,7 +42,7 @@ describe("keys folder and project files", { timeout: 60_000 }, () => {
     fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const n = 1;\n");
     process.env.INFAIX_HOME = home;
     engine = spawnNode(ENGINE, {
-      env: { ...process.env, INFAIX_HOME: home, INFAIX_GATE_PORT: String(45000 + Math.floor(Math.random() * 1500)) },
+      env: { ...process.env, INFAIX_HOME: home, INFAIX_GATE_PORT: await freePort() },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const discovery = path.join(home, "run", "engine.json");

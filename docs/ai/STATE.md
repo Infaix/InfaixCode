@@ -43,6 +43,7 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 - **Cedric chose** GitHub builds (docs/RELEASING.md) over uploading by hand. The `release` environment exists; the tag `v1.0.1` waits until "Required reviewers" is on.
 - **Rehearsal:** every step of `release.yml` ran on a fresh clone without a Git identity and passed. It found one test that needed a Git name (fixed), and the CLI is now built before `npm test`, which would run out of time on a cold computer.
 - **First run on GitHub failed** in `npm test`: tests compared `%TEMP%` in its short form (`RUNNER~1`), and the first DPAPI call through PowerShell took over 20 s. The workflow now sets a long temp folder, starts PowerShell once, runs the tests before the slow build, and shows failed tests as annotations. Known: a key that cannot be sealed in time is kept as plain text until "Encrypt them".
+- **Second run hung for 90 minutes**, most likely in `p2-ide.test.ts`: the gate got a made-up port (49000-49999, where Windows reserves ranges), stopped at once, and the clean-up waited for an "exit" event that had already passed. Reproduced here with a taken port. Tests now ask the system for a port and stop programs through `tests/helpers.ts`; the test step has its own limit of 25 minutes and a separate step reports failures, also after a stop.
 - **Not tried:** an update from GitHub.
 
 ### 2026-12-26 (5) — Claude: updates, shared models, CLI lists and activity, floating glass

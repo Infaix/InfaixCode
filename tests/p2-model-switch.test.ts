@@ -8,7 +8,8 @@ import type { Server, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
+import { spawnNode, waitFor } from "../packages/platform/src/process.ts";
+import { freePort, stopChild } from "./helpers.ts";
 
 const sse = (value: unknown) => `data: ${typeof value === "string" ? value : JSON.stringify(value)}\n\n`;
 const say = (res: ServerResponse, content: string) => {
@@ -50,7 +51,7 @@ before(async () => {
   const at = `http://127.0.0.1:${(provider.address() as { port: number }).port}`;
   const home = path.join(dir, "home");
   engine = spawnNode(fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url)), {
-    env: { ...process.env, INFAIX_HOME: home, INFAIX_KEYS_DIR: path.join(home, "keys"), INFAIX_GATE_PORT: String(46200 + Math.floor(Math.random() * 1500)) },
+    env: { ...process.env, INFAIX_HOME: home, INFAIX_KEYS_DIR: path.join(home, "keys"), INFAIX_GATE_PORT: await freePort() },
     stdio: "ignore",
   });
   const file = path.join(home, "run", "engine.json");
@@ -67,9 +68,7 @@ before(async () => {
 after(async () => {
   provider.closeAllConnections();
   provider.close();
-  const gone = new Promise((resolve) => engine.once("exit", resolve));
-  killTree(engine);
-  await gone;
+  await stopChild(engine);
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 beforeEach(async () => {

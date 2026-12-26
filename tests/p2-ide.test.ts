@@ -17,8 +17,9 @@ import { setTrusted } from "../apps/engine/src/harness.ts";
 import { deleteFile, editFiles, globs, makeFolder, moveFile, pattern, replaceInProject, searchProject } from "../apps/engine/src/search.ts";
 import { projectTasks } from "../apps/engine/src/build.ts";
 import { fillStyle } from "../apps/gate/src/providers.ts";
-import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
+import { spawnNode, waitFor } from "../packages/platform/src/process.ts";
 import { Zip } from "../packages/platform/src/unzip.ts";
+import { freePort, stopChild } from "./helpers.ts";
 
 /** A small zip archive in memory. */
 function zip(files: Record<string, string>): Buffer {
@@ -282,7 +283,7 @@ describe("suggestions ahead of the cursor", () => {
     await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
     const { PATH, Path, SystemRoot, TEMP, TMP } = process.env;
     gate = spawnNode(fileURLToPath(new URL("../apps/gate/src/main.ts", import.meta.url)), {
-      env: { PATH, Path, SystemRoot, TEMP, TMP, HOME: gateHome, USERPROFILE: gateHome, INFAIX_HOME: gateHome, INFAIX_GATE_PORT: String(49000 + Math.floor(Math.random() * 1000)) },
+      env: { PATH, Path, SystemRoot, TEMP, TMP, HOME: gateHome, USERPROFILE: gateHome, INFAIX_HOME: gateHome, INFAIX_GATE_PORT: await freePort() },
       stdio: ["ignore", "ignore", "inherit"],
     });
     const file = path.join(gateHome, "run", "gate.json");
@@ -293,9 +294,7 @@ describe("suggestions ahead of the cursor", () => {
     await call("POST", "/providers", { kind: "ollama", baseUrl: `http://127.0.0.1:${(provider.address() as { port: number }).port}/v1` });
   });
   after(async () => {
-    const gone = new Promise((resolve) => gate.once("exit", resolve));
-    killTree(gate);
-    await gone;
+    await stopChild(gate);
     provider.closeAllConnections();
     provider.close();
   });

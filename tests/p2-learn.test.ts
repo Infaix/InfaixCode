@@ -12,6 +12,7 @@ import { NOTES_MAX, decideDraft, decideNote, forgetNote, notesText, notesView, p
 import { outputDir, readOutput, sweepOutputs } from "../apps/engine/src/outputs.ts";
 import { findSkills, listSkills, loadSkill } from "../apps/engine/src/skills.ts";
 import type { SkillInfo } from "../apps/engine/src/skills.ts";
+import { freePort } from "./helpers.ts";
 
 const node = `"${process.execPath}"`;
 let home = "";
@@ -206,7 +207,7 @@ describe("in a real engine", { timeout: 120_000 }, () => {
     const own = temp("learn-home");
     repo = temp("learn-repo");
     engine = spawnNode(fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url)), {
-      env: { ...process.env, INFAIX_HOME: own, INFAIX_GATE_PORT: String(45000 + Math.floor(Math.random() * 2000)) },
+      env: { ...process.env, INFAIX_HOME: own, INFAIX_GATE_PORT: await freePort() },
       stdio: "ignore",
     });
     const discovery = path.join(own, "run", "engine.json");

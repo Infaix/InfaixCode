@@ -12,8 +12,9 @@ import { createToolHost, runAgent } from "../packages/runtime/src/index.ts";
 import type { AgentRunOptions, ExtraTool } from "../packages/runtime/src/index.ts";
 import { isProtectedPath } from "../packages/security/src/index.ts";
 import { webFetch } from "../packages/runtime/src/tools/web.ts";
-import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
+import { spawnNode, waitFor } from "../packages/platform/src/process.ts";
 import { parseCompletion } from "../apps/gate/src/providers.ts";
+import { freePort, stopChild } from "./helpers.ts";
 
 type Reply = Record<string, unknown> | { status: number; text: string };
 let root = "";
@@ -322,7 +323,7 @@ describe("gate replies", () => {
     await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
     const { PATH, Path, SystemRoot, TEMP, TMP, HOME, USERPROFILE } = process.env;
     const gate: ChildProcess = spawnNode(fileURLToPath(new URL("../apps/gate/src/main.ts", import.meta.url)), {
-      env: { PATH, Path, SystemRoot, TEMP, TMP, HOME, USERPROFILE, INFAIX_HOME: home, INFAIX_GATE_PORT: String(46000 + Math.floor(Math.random() * 2000)) },
+      env: { PATH, Path, SystemRoot, TEMP, TMP, HOME, USERPROFILE, INFAIX_HOME: home, INFAIX_GATE_PORT: await freePort() },
       stdio: ["ignore", "ignore", "inherit"],
     });
     try {
@@ -349,10 +350,9 @@ describe("gate replies", () => {
       const usage = async () => (await (await fetch(`http://127.0.0.1:${port}/admin/usage?sessionId=s1`, { headers: { authorization: `Bearer ${admin}` } })).json()) as any[];
       assert.ok(await waitFor(async () => (await usage()).length === 2, 5_000, 50), "a stopped request must still be counted");
     } finally {
-      killTree(gate);
       provider.closeAllConnections();
       provider.close();
-      await new Promise((resolve) => gate.once("exit", resolve));
+      await stopChild(gate);
       fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
     }
   });

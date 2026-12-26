@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildFolder, manifest, pack, programs, runtime, stage } from "./package.mjs";
 import { ROOT, agreed } from "./version.mjs";
+import { freePort } from "../../tests/helpers.ts";
 
 const APP_ID = "InfaixCodeTest";
 const first = agreed();
@@ -41,7 +42,7 @@ const updater = (...args) => {
 
 /** Starts the engine that was installed, the way the app does. */
 async function engine() {
-  const child = spawn(path.join(app, "runtime/node.exe"), ["apps/engine/src/main.ts"], { cwd: app, env: { ...env, INFAIX_GATE_PORT: String(46000 + Math.floor(Math.random() * 2000)) }, stdio: "ignore", detached: true });
+  const child = spawn(path.join(app, "runtime/node.exe"), ["apps/engine/src/main.ts"], { cwd: app, env: { ...env, INFAIX_GATE_PORT: await freePort() }, stdio: "ignore", detached: true });
   child.unref();
   const file = path.join(home, "run/engine.json");
   await until("the engine starts", () => fs.existsSync(file));

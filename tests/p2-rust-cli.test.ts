@@ -9,6 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
 import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
+import { freePort } from "./helpers.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ENGINE = path.join(ROOT, "apps/engine/src/main.ts");
@@ -54,7 +55,7 @@ describe("rust cli", { timeout: 180_000 }, () => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), "ix-rs-cli-home-"));
     repo = fs.mkdtempSync(path.join(os.tmpdir(), "ix-rs-cli-repo-"));
     engine = spawnNode(ENGINE, {
-      env: { ...process.env, INFAIX_HOME: home, INFAIX_GATE_PORT: String(45000 + Math.floor(Math.random() * 1500)) },
+      env: { ...process.env, INFAIX_HOME: home, INFAIX_GATE_PORT: await freePort() },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const discovery = path.join(home, "run", "engine.json");

@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
 import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
+import { freePort } from "./helpers.ts";
 
 const ENGINE = fileURLToPath(new URL("../apps/engine/src/main.ts", import.meta.url));
 
@@ -57,7 +58,7 @@ describe("e2e harness", { timeout: 120_000 }, () => {
     fs.writeFileSync(path.join(repo, "INFAIX.md"), "Project rule: be terse.\n");
     fs.writeFileSync(path.join(repo, "a.txt"), "original\n");
     engine = spawnNode(ENGINE, {
-      env: { ...process.env, INFAIX_HOME: home, INFAIX_GATE_PORT: String(43000 + Math.floor(Math.random() * 2000)) },
+      env: { ...process.env, INFAIX_HOME: home, INFAIX_GATE_PORT: await freePort() },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const discovery = path.join(home, "run", "engine.json");

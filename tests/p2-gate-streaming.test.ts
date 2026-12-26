@@ -9,10 +9,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ChildProcess } from "node:child_process";
 import { runAgent } from "../packages/runtime/src/index.ts";
-import { killTree, spawnNode, waitFor } from "../packages/platform/src/process.ts";
+import { spawnNode, waitFor } from "../packages/platform/src/process.ts";
 import { CompletionAssembler } from "../apps/gate/src/stream.ts";
 import { chat, contextTokens } from "../apps/gate/src/providers.ts";
 import { contextTokensFor, openGateDb, addProvider, upsertModels } from "../apps/gate/src/registry.ts";
+import { freePort, stopChild } from "./helpers.ts";
 
 const text = (content: string) => ({ choices: [{ delta: { content } }] });
 const done = (reason = "stop") => ({ choices: [{ delta: {}, finish_reason: reason }] });
@@ -57,7 +58,7 @@ before(async () => {
   await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
   const { PATH, Path, SystemRoot, TEMP, TMP, HOME, USERPROFILE } = process.env;
   gate = spawnNode(fileURLToPath(new URL("../apps/gate/src/main.ts", import.meta.url)), {
-    env: { PATH, Path, SystemRoot, TEMP, TMP, HOME, USERPROFILE, INFAIX_HOME: home, INFAIX_GATE_SILENCE_MS: "1200", INFAIX_GATE_PORT: String(48000 + Math.floor(Math.random() * 1000)) },
+    env: { PATH, Path, SystemRoot, TEMP, TMP, HOME, USERPROFILE, INFAIX_HOME: home, INFAIX_GATE_SILENCE_MS: "1200", INFAIX_GATE_PORT: await freePort() },
     stdio: ["ignore", "ignore", "inherit"],
   });
   assert.ok(await waitFor(() => fs.existsSync(path.join(home, "run", "gate.json")), 15_000, 50));
@@ -70,9 +71,7 @@ before(async () => {
 after(async () => {
   provider.closeAllConnections();
   provider.close();
-  const gone = new Promise((resolve) => gate.once("exit", resolve));
-  killTree(gate);
-  await gone;
+  await stopChild(gate);
   fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
 });
 
