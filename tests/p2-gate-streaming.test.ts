@@ -180,7 +180,8 @@ describe("live replies", { timeout: 30_000 }, () => {
   });
 });
 
-describe("a provider that goes silent", { timeout: 30_000 }, () => {
+// Saves a key first, and Windows can take a while to encrypt it.
+describe("a provider that goes silent", { timeout: 90_000 }, () => {
   it("is given up on, with the reason a model switch needs, and a model on this computer is not", async () => {
     const own = `http://127.0.0.1:${(provider.address() as { port: number }).port}/v1`;
     const added = (await (await post("/admin/providers", admin, { kind: "nvidia", baseUrl: own, apiKey: "made-up-key-for-a-test" })).json()) as any;

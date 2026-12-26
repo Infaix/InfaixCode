@@ -24,6 +24,18 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+      # The usual temp folder has a shortened name here (RUNNER~1), which is another text for the same folder. And the first
+      # start of Windows PowerShell can take longer than InfaixCode waits when it encrypts a key.
+      - name: Get the computer ready
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\ix" | Out-Null
+          "TEMP=$env:RUNNER_TEMP\ix", "TMP=$env:RUNNER_TEMP\ix" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          foreach ($try in 1, 2) {
+            $took = Measure-Command { & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect([byte[]](1,2,3), `$null, 'CurrentUser')).Length" | Out-Host }
+            Write-Output "::notice::Encrypting with Windows PowerShell, try ${try}: $([int]$took.TotalSeconds) s"
+          }
       - name: Build the command line app
         run: cargo build --locked --manifest-path apps/cli-rs/Cargo.toml
       - name: Test the engine and command line app
