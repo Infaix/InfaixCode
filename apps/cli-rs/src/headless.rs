@@ -83,10 +83,10 @@ fn run_headless_inner(client: &Client, args: &CliArgs) -> Result<i32, String> {
                 activity.hear(kind, &payload, event.get("ts").and_then(Value::as_str).unwrap_or(""));
                 if watched {
                     match kind {
-                        "tool.requested" => eprintln!("  {}", activity.step().unwrap_or("")),
+                        "tool.requested" => eprintln!("  {}", tame(activity.step().unwrap_or(""), told)),
                         "subagent.updated" => {
                             if let Some(agent) = activity.agents.iter().find(|agent| Some(agent.id.as_str()) == payload["id"].as_str()) {
-                                eprintln!("  subagent {}: {}", agent.name, agent.state.word());
+                                eprintln!("  subagent {}: {}", tame(&agent.name, told), agent.state.word());
                             }
                         }
                         _ => {}

@@ -163,6 +163,8 @@ pub fn step_line(name: &str, arguments: &Value) -> String {
     let plain: String = about.chars().take(4000).map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
     let hidden = secrets::hide(&plain);
     let (about, cut) = text::clip_chars(&hidden, 400);
+    // The model chooses the name, so it must not steer the terminal either.
+    let name = clean(name);
     format!("{name}  {about}{}", if cut > 0 { "…" } else { "" }).trim_end().to_string()
 }
 
@@ -338,6 +340,12 @@ mod tests {
         let mut job = Activity::default();
         job.hear("message.user", &json!({ "text": "go", "skills": ["ponytail"], "always": ["ponytail", "infaix-router"] }), "2026-12-26T23:59:50.000Z");
         job
+    }
+
+    #[test]
+    fn a_tool_name_cannot_steer_the_terminal() {
+        let line = step_line("ls\u{1b}[2J\u{9b}31m", &json!({ "path": "a\u{1b}]0;x\u{7}" }));
+        assert!(!line.chars().any(char::is_control), "{line:?}");
     }
 
     #[test]
