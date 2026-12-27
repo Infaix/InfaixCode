@@ -83,8 +83,8 @@ export function parseFrontmatter(text: string): { data: Record<string, string | 
       // Inline list: [a, b, c]
       const content = valueStr.slice(1, -1);
       data[key] = content.split(",").map((v) => v.trim());
-    } else if (valueStr.includes(",") && !valueStr.startsWith('"') && !valueStr.startsWith("'")) {
-      // Comma-separated list (but not if it's a quoted string)
+    } else if (/tools$/i.test(key) && valueStr.includes(",") && !valueStr.startsWith('"') && !valueStr.startsWith("'")) {
+      // Comma-separated list. Only tools are written like that: in a description a comma is just a comma.
       data[key] = valueStr.split(",").map((v) => v.trim());
     } else {
       // Single value, possibly quoted

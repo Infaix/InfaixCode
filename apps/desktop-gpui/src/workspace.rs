@@ -151,9 +151,9 @@ impl Shell {
             Some(at) => at,
             None => {
                 if self.space.tabs.len() >= MAX_TABS
-                    && let Some(idle) = self.space.tabs.iter().position(|tab| !tab.read(cx).dirty())
+                    && let Some(idle) = self.space.tabs.iter().map(|tab| tab.read(cx)).find(|tab| !tab.dirty()).map(|tab| tab.id)
                 {
-                    self.space.tabs.remove(idle);
+                    self.drop_tab(idle, cx);
                 }
                 let (id, t, colors, jobs) = (self.id(), self.t(), self.input_colors(), self.space.jobs.clone());
                 let editor = cx.new(|cx| Editor::new(id, file, t, colors, jobs, cx));
@@ -237,8 +237,11 @@ impl Shell {
             editor.close_after = false;
             editor.path.clone()
         });
-        self.space.ask = None;
-        self.quitting = false;
+        // A question about other files stays.
+        if self.quitting || self.space.ask.as_ref().is_some_and(|ask| ask.ids.contains(&id)) {
+            self.space.ask = None;
+            self.quitting = false;
+        }
         self.toast(format!("{path} was not saved: {err}"), Tone::Danger);
         self.check_files(cx);
     }

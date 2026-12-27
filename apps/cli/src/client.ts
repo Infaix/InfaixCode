@@ -124,12 +124,12 @@ export class EngineClient {
   }
 
   async lastSessionForProject(projectRoot: string): Promise<{ id: string } | null> {
-    const projectId = this.encodeId(projectRoot);
+    const projectId = await this.projectId(projectRoot);
     return this.api<{ id: string } | null>(`/v1/projects/${projectId}/sessions?last=1`);
   }
 
   async listSessionsForProject(projectRoot: string, limit = 20): Promise<Array<{ id: string; status: string; title: string }>> {
-    const projectId = this.encodeId(projectRoot);
+    const projectId = await this.projectId(projectRoot);
     return this.api<Array<{ id: string; status: string; title: string }>>(`/v1/projects/${projectId}/sessions?limit=${limit}`);
   }
 
@@ -149,17 +149,17 @@ export class EngineClient {
     return this.api<{ sessionId: string; accepted: boolean }>(`/v1/sessions/${sessionId}/compact`, { method: "POST", body: { focus } });
   }
 
-  async listTodos(sessionId: string): Promise<Array<{ id: string; text: string; done: boolean }>> {
-    return this.api<Array<{ id: string; text: string; done: boolean }>>(`/v1/sessions/${sessionId}/todos`);
+  async listTodos(sessionId: string): Promise<Array<{ content: string; status: string }>> {
+    return this.api<Array<{ content: string; status: string }>>(`/v1/sessions/${sessionId}/todos`);
   }
 
   async getTrust(projectRoot: string): Promise<{ trusted: boolean }> {
-    const projectId = this.encodeId(projectRoot);
+    const projectId = await this.projectId(projectRoot);
     return this.api<{ trusted: boolean }>(`/v1/projects/${projectId}/trust`);
   }
 
   async setTrust(projectRoot: string, trusted: boolean): Promise<{ trusted: boolean }> {
-    const projectId = this.encodeId(projectRoot);
+    const projectId = await this.projectId(projectRoot);
     return this.api<{ trusted: boolean }>(`/v1/projects/${projectId}/trust`, { method: "PUT", body: { trusted } });
   }
 
@@ -184,7 +184,7 @@ export class EngineClient {
   }
 
   async getAgents(projectRoot: string): Promise<Array<{ name: string; description?: string; model?: string; tools?: string[]; scope: "project" | "user"; source: string }>> {
-    return this.api<Array<{ name: string; description?: string; model?: string; tools?: string[]; scope: "project" | "user"; source: string }>>(`/v1/agents?projectRoot=${encodeURIComponent(projectRoot)}`);
+    return (await this.api<{ agents: Array<{ name: string; description?: string; model?: string; tools?: string[]; scope: "project" | "user"; source: string }> }>(`/v1/agents?projectRoot=${encodeURIComponent(projectRoot)}`)).agents;
   }
 
   async createAgent(projectRoot: string, scope: "project" | "user", name: string, description: string, tools?: string[], model?: string, prompt?: string): Promise<{ path: string }> {
@@ -211,7 +211,8 @@ export class EngineClient {
     return this.api<Record<string, unknown>>("/v1/doctor");
   }
 
-  private encodeId(id: string): string {
-    return encodeURIComponent(id);
+  /** The engine knows a folder by an id. One it has not seen yet is added. */
+  private async projectId(rootPath: string): Promise<string> {
+    return encodeURIComponent((await this.api<{ id: string }>("/v1/projects", { method: "POST", body: { rootPath } })).id);
   }
 }

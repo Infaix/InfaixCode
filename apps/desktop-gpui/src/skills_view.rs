@@ -33,6 +33,42 @@ impl Shell {
         }
     }
 
+    pub(crate) fn ask_skill_sync(&mut self) {
+        self.send_cmd(Cmd::Side { method: "GET", path: "/v1/skills/sync".into(), body: Value::Null, what: "skill-sync".into() });
+    }
+
+    /// Settings: whether newer Infaix skills are fetched, which version is in use, and a way to ask now.
+    pub(crate) fn skill_sync_row(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = &self.skill_sync else { return div().into_any_element() };
+        let on = state["on"].as_bool().unwrap_or(true);
+        let version: String = state["commit"].as_str().unwrap_or("").chars().take(7).collect();
+        let from = if state["synced"].as_bool() == Some(true) { "from GitHub" } else { "came with the app" };
+        let trouble = state["error"].as_str().map(|err| format!(" Last try: {err}")).unwrap_or_default();
+        let about = format!("Asks GitHub for a newer Infaix/Skills when the app starts. Only text is taken, and nothing in it is run. In use: {version}, {from}.{trouble}");
+        self.setting_row(
+            t,
+            "Keep the Infaix skills up to date",
+            &about,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(ghost(t, "sync-skills-now", "Check now").on_click(cx.listener(|this, _, _, cx| {
+                    this.set_status("asking GitHub for newer skills");
+                    this.send_cmd(Cmd::Side { method: "POST", path: "/v1/skills/sync".into(), body: json!({}), what: "skill-sync now".into() });
+                    cx.notify();
+                })))
+                .child(widgets::toggle(t, "sync-skills", "Keep the Infaix skills up to date", on).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(state) = &mut this.skill_sync {
+                        state["on"] = json!(!on);
+                    }
+                    this.send_cmd(Cmd::Side { method: "PUT", path: "/v1/settings".into(), body: json!({ "syncSkills": !on }), what: "skill-switch".into() });
+                    cx.notify();
+                }))),
+        )
+        .into_any_element()
+    }
+
     fn filtered_skills(&self, query: &str) -> Vec<&SkillRow> {
         let q = query.trim().to_lowercase();
         self.skills

@@ -293,7 +293,9 @@ export async function listModels(kind: string, account: AccountContext): Promise
           classification: "unclassified",
           local,
         }));
-    } catch {
+    } catch (err) {
+      // Some servers have no list and still answer questions. One that is not there at all is an error.
+      if ((err as Error).name === "TimeoutError" || (err instanceof TypeError && err.cause !== undefined)) throw new ApiError(ErrorCodes.PROVIDER_ERROR, `${trimBase(account.baseUrl)} could not be reached`, 502);
       return [];
     }
   }
@@ -518,6 +520,16 @@ export function deepseekBody(body: Record<string, unknown>): Record<string, unkn
   return { ...body, messages };
 }
 
+/** OpenAI's own service: the models that think refuse the old name of the limit, and any temperature. */
+export function openaiBody(body: Record<string, unknown>): Record<string, unknown> {
+  const { max_tokens: limit, temperature, ...rest } = body;
+  const thinks = /^(o\d|gpt-5)/i.test(String(body.model ?? "")) && !/-chat/i.test(String(body.model));
+  return { ...rest, ...(limit === undefined ? {} : { max_completion_tokens: limit }), ...(thinks || temperature === undefined ? {} : { temperature }) };
+}
+
+/** The question had left when these happen, so the provider may still bill it. */
+const AFTER_SENDING = new Set(["UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "ECONNRESET", "EPIPE"]);
+
 export function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new ApiError(ErrorCodes.PROVIDER_ERROR, "request aborted", 499));
@@ -627,7 +639,7 @@ export async function chat(
     headers["user-agent"] = INFAIX_UA;
     if (sessionId && !/[\r\n]/.test(sessionId)) headers["x-opencode-session"] = sessionId;
   }
-  const base = kind === "deepseek" ? deepseekBody(body) : body;
+  const base = kind === "deepseek" ? deepseekBody(body) : kind === "openai" ? openaiBody(body) : body;
   let askForUsage = Boolean(hooks);
   let think = level;
   const payload = () => {
@@ -647,7 +659,7 @@ export async function chat(
       const code = String((err as { cause?: { code?: unknown } })?.cause?.code ?? "");
       const wait = signal.aborted || !RETRY_NET.has(code) ? undefined : retryDelayMs(attempt, null);
       if (signal.aborted) throw err;
-      if (wait === undefined) throw new ApiError(ErrorCodes.PROVIDER_ERROR, `could not reach the provider${code ? ` (${code})` : ""}`, 502, { why: "down" });
+      if (wait === undefined) throw new ApiError(ErrorCodes.PROVIDER_ERROR, `could not reach the provider${code ? ` (${code})` : ""}`, 502, { why: "down", ...(AFTER_SENDING.has(code) ? { answered: true } : {}) });
       await sleep(wait, signal);
       continue;
     }

@@ -1,0 +1,639 @@
+{
+ "accessibility-audit": [
+  "a11y",
+  "accessibility",
+  "accessibility audit",
+  "aria",
+  "contrast",
+  "keyboard",
+  "wcag"
+ ],
+ "accessibility-engineering": [
+  "a11y",
+  "accessibility",
+  "accessibility engineering",
+  "axe",
+  "pa11y",
+  "wcag"
+ ],
+ "api-design": [
+  "api",
+  "api design",
+  "graphql",
+  "openapi",
+  "rest",
+  "webhooks"
+ ],
+ "blender-pipeline": [
+  "3d",
+  "blender",
+  "blender pipeline",
+  "bpy",
+  "fbx",
+  "gltf"
+ ],
+ "brainstorming": [
+  "brainstorm",
+  "design",
+  "project-planning",
+  "superpowers"
+ ],
+ "ci-cd-pipelines": [
+  "ci",
+  "ci cd pipelines",
+  "ci-cd",
+  "deploy",
+  "github-actions",
+  "release"
+ ],
+ "cloud-infrastructure": [
+  "aws",
+  "azure",
+  "cloud infrastructure",
+  "gcp",
+  "iac",
+  "terraform"
+ ],
+ "code-review": [
+  "code review",
+  "diff",
+  "pull-request",
+  "quality",
+  "review"
+ ],
+ "containerization": [
+  "compose",
+  "docker",
+  "helm",
+  "k8s",
+  "kubernetes"
+ ],
+ "creative-media-production": [
+  "animation",
+  "creative media production",
+  "creative-media",
+  "ffmpeg",
+  "remotion",
+  "sprites",
+  "video"
+ ],
+ "database-development": [
+  "database",
+  "database development",
+  "indexes",
+  "migrations",
+  "orm",
+  "sql"
+ ],
+ "design-systems": [
+  "component-library",
+  "design systems",
+  "design-system",
+  "design-tokens",
+  "theming"
+ ],
+ "diagram-design": [
+  "architecture-design",
+  "architecture-diagram",
+  "charts",
+  "diagram design",
+  "diagrams",
+  "svg",
+  "technical-documentation"
+ ],
+ "documentation-research": [
+  "api-reference",
+  "changelog",
+  "docs",
+  "documentation research",
+  "versions"
+ ],
+ "e2e-testing": [
+  "browser",
+  "cypress",
+  "e2e",
+  "e2e testing",
+  "end-to-end",
+  "playwright"
+ ],
+ "frontend-components": [
+  "components",
+  "css",
+  "forms",
+  "frontend components",
+  "frontend-development",
+  "react",
+  "svelte",
+  "vue"
+ ],
+ "gameplay-systems": [
+  "combat",
+  "gameplay",
+  "gameplay systems",
+  "inventory",
+  "save",
+  "state-machine"
+ ],
+ "github-discovery": [
+  "dependencies",
+  "github",
+  "github discovery",
+  "libraries",
+  "open-source"
+ ],
+ "godot-csharp": [
+  "c#",
+  "csharp",
+  "dotnet",
+  "gdscript",
+  "godot",
+  "godot c#",
+  "godot csharp"
+ ],
+ "godot-development": [
+  "game-engine",
+  "gameplay-systems",
+  "gdscript",
+  "godot",
+  "godot development",
+  "scenes"
+ ],
+ "graphify": [
+  "knowledge-graph",
+  "research-refine-loop"
+ ],
+ "hallmark": [
+  "anti-slop",
+  "design-system",
+  "frontend",
+  "frontend-development",
+  "landing-page",
+  "web-design"
+ ],
+ "humanizer": [
+  "ai-tells",
+  "editing",
+  "humanise",
+  "humanize",
+  "prose",
+  "technical-documentation",
+  "writing"
+ ],
+ "impeccable": [
+  "a11y",
+  "accessibility",
+  "critique",
+  "design",
+  "design-system",
+  "frontend",
+  "frontend-development",
+  "polish",
+  "ux-analysis",
+  "wcag"
+ ],
+ "infaix-router": [
+  "discovery",
+  "infaix router",
+  "lazy-loading",
+  "meta",
+  "routing",
+  "skill-routing"
+ ],
+ "inference-optimization": [
+  "batching",
+  "gpu",
+  "inference",
+  "inference optimization",
+  "quantization",
+  "vllm"
+ ],
+ "integration-testing": [
+  "contract-tests",
+  "integration",
+  "integration testing",
+  "testcontainers"
+ ],
+ "last30days": [
+  "documentation-research",
+  "last 30 days",
+  "news",
+  "recent",
+  "research",
+  "technology-comparison",
+  "trends"
+ ],
+ "licence-audit": [
+  "attribution",
+  "compliance",
+  "licence",
+  "licence audit",
+  "license",
+  "spdx"
+ ],
+ "llm-application-development": [
+  "agents",
+  "llm",
+  "llm application development",
+  "llm-development",
+  "prompts",
+  "tool-calling"
+ ],
+ "model-evaluation": [
+  "benchmarks",
+  "evals",
+  "llm-as-judge",
+  "metrics",
+  "model evaluation"
+ ],
+ "model-training": [
+  "datasets",
+  "fine-tuning",
+  "lora",
+  "model training",
+  "pytorch"
+ ],
+ "performance-profiling": [
+  "flame-graph",
+  "memory",
+  "performance",
+  "performance profiling",
+  "profiling"
+ ],
+ "playwright-cli": [
+  "browser",
+  "cli",
+  "e2e-testing",
+  "playwright",
+  "playwright cli"
+ ],
+ "ponytail": [
+  "minimal",
+  "refactoring",
+  "simplicity",
+  "yagni"
+ ],
+ "ponytail-audit": [
+  "audit",
+  "bloat",
+  "code-review",
+  "ponytail",
+  "ponytail audit",
+  "refactoring",
+  "repo-review"
+ ],
+ "ponytail-debt": [
+  "ponytail",
+  "ponytail debt",
+  "refactoring",
+  "shortcuts",
+  "tech-debt"
+ ],
+ "ponytail-gain": [
+  "benchmark",
+  "performance-profiling",
+  "ponytail",
+  "ponytail gain"
+ ],
+ "ponytail-help": [
+  "help",
+  "ponytail",
+  "ponytail help"
+ ],
+ "ponytail-review": [
+  "code-review",
+  "over-engineering",
+  "ponytail",
+  "ponytail review"
+ ],
+ "ponytail-task-to-pr": [
+  "feature-implementation",
+  "iterative-implementation",
+  "ponytail",
+  "ponytail task to pr",
+  "pull-request",
+  "workflow"
+ ],
+ "procedural-generation": [
+  "dungeon",
+  "noise",
+  "procedural",
+  "procedural generation",
+  "seed",
+  "wfc"
+ ],
+ "project-planning": [
+  "backlog",
+  "milestones",
+  "planning",
+  "project planning",
+  "roadmap"
+ ],
+ "rag-systems": [
+  "embeddings",
+  "rag",
+  "rag systems",
+  "reranking",
+  "vector-db"
+ ],
+ "refactoring": [
+  "clean-code",
+  "refactor",
+  "technical-debt"
+ ],
+ "regression-testing": [
+  "golden-files",
+  "regression",
+  "regression testing",
+  "snapshot"
+ ],
+ "research-refine-loop": [
+  "citations",
+  "loop",
+  "research",
+  "research refine loop"
+ ],
+ "reverse-engineer-anything": [
+  "binaries",
+  "decompile",
+  "rea",
+  "reverse engineer anything",
+  "reverse-engineering",
+  "root-cause-analysis",
+  "security-review"
+ ],
+ "review-improve-loop": [
+  "handoff",
+  "loop",
+  "polish",
+  "review",
+  "review and fix",
+  "review and improve",
+  "review improve loop"
+ ],
+ "roblox-development": [
+  "datastore",
+  "gameplay-systems",
+  "luau",
+  "roblox",
+  "roblox development",
+  "rojo"
+ ],
+ "roblox-networking": [
+  "anti-exploit",
+  "remoteevent",
+  "roblox",
+  "roblox networking"
+ ],
+ "root-cause-debugging": [
+  "bisect",
+  "debugging",
+  "flaky",
+  "root cause debugging",
+  "root-cause-analysis",
+  "stack-trace"
+ ],
+ "scrapling-official": [
+  "crawling",
+  "documentation-research",
+  "python",
+  "scraping",
+  "scrapling",
+  "scrapling official",
+  "web-data"
+ ],
+ "secure-code-review": [
+  "auth",
+  "injection",
+  "owasp",
+  "secrets",
+  "secure code review",
+  "security",
+  "security-review"
+ ],
+ "skill-authoring": [
+  "authoring",
+  "meta",
+  "skill authoring",
+  "skill-md",
+  "skills"
+ ],
+ "software-architecture": [
+  "adr",
+  "architecture",
+  "architecture-design",
+  "design",
+  "modules",
+  "software architecture"
+ ],
+ "swarm-orchestration": [
+  "multi-agent",
+  "multi-agent-orchestration",
+  "ownership",
+  "parallel",
+  "parallel-development",
+  "subagents",
+  "swarm orchestration"
+ ],
+ "systematic-debugging": [
+  "debugging",
+  "root-cause-analysis",
+  "superpowers",
+  "systematic debugging"
+ ],
+ "taste": [
+  "design-dna",
+  "design-system",
+  "design-tokens",
+  "ux-analysis",
+  "website-analysis"
+ ],
+ "tdd": [
+  "red green refactor",
+  "red-green-refactor",
+  "unit-testing"
+ ],
+ "technical-documentation": [
+  "api-docs",
+  "changelog",
+  "docstrings",
+  "readme",
+  "technical documentation"
+ ],
+ "technology-comparison": [
+  "comparison",
+  "evaluation",
+  "technology comparison",
+  "trade-offs"
+ ],
+ "test-driven-development": [
+  "superpowers",
+  "tdd",
+  "test driven development",
+  "unit-testing"
+ ],
+ "test-repair-loop": [
+  "build",
+  "ci",
+  "iterative-implementation",
+  "loop",
+  "test repair loop",
+  "tests"
+ ],
+ "unit-testing": [
+  "jest",
+  "mocking",
+  "pytest",
+  "tdd",
+  "unit testing",
+  "unit-tests"
+ ],
+ "unity-animation": [
+  "animation",
+  "gameplay-systems",
+  "mecanim",
+  "unity",
+  "unity animation"
+ ],
+ "unity-build-pipeline": [
+  "addressables",
+  "build",
+  "ci-cd",
+  "il2cpp",
+  "unity",
+  "unity build pipeline"
+ ],
+ "unity-build-size": [
+  "build-size",
+  "optimization",
+  "performance-profiling",
+  "unity",
+  "unity build size"
+ ],
+ "unity-csharp-scripting": [
+  "c#",
+  "csharp",
+  "gameplay-systems",
+  "monobehaviour",
+  "unity",
+  "unity csharp scripting"
+ ],
+ "unity-development": [
+  "c#",
+  "csharp",
+  "game-engine",
+  "gameplay-systems",
+  "scriptableobject",
+  "unity",
+  "unity development"
+ ],
+ "unity-input-system": [
+  "gameplay-systems",
+  "input",
+  "unity",
+  "unity input system"
+ ],
+ "unity-navmesh": [
+  "ai-navigation",
+  "gameplay-systems",
+  "pathfinding",
+  "unity",
+  "unity navmesh"
+ ],
+ "unity-physics": [
+  "gameplay-systems",
+  "physics",
+  "rigidbody",
+  "unity",
+  "unity physics"
+ ],
+ "unity-scriptableobjects": [
+  "architecture-design",
+  "data-driven",
+  "scriptableobject",
+  "unity",
+  "unity scriptableobjects"
+ ],
+ "unity-tilemap-2d": [
+  "2d",
+  "gameplay-systems",
+  "tilemap",
+  "unity",
+  "unity tilemap 2d"
+ ],
+ "unreal-behavior-trees": [
+  "ai",
+  "behavior-trees",
+  "gameplay-systems",
+  "unreal",
+  "unreal behavior trees"
+ ],
+ "unreal-blueprints": [
+  "blueprints",
+  "gameplay-systems",
+  "unreal",
+  "unreal blueprints",
+  "visual-scripting"
+ ],
+ "unreal-cpp-gameplay": [
+  "cpp",
+  "gameplay-framework",
+  "gameplay-systems",
+  "unreal",
+  "unreal cpp gameplay"
+ ],
+ "unreal-development": [
+  "blueprints",
+  "cpp",
+  "gameplay-systems",
+  "ue5",
+  "unreal",
+  "unreal development"
+ ],
+ "unreal-enhanced-input": [
+  "gameplay-systems",
+  "input",
+  "unreal",
+  "unreal enhanced input"
+ ],
+ "unreal-niagara": [
+  "creative-media",
+  "particles",
+  "unreal",
+  "unreal niagara",
+  "vfx"
+ ],
+ "unreal-packaging": [
+  "ci-cd",
+  "packaging",
+  "shipping",
+  "unreal",
+  "unreal packaging"
+ ],
+ "ux-analysis": [
+  "heuristics",
+  "onboarding",
+  "usability",
+  "user-flow",
+  "ux analysis"
+ ],
+ "verification-before-completion": [
+  "review-improve-loop",
+  "superpowers",
+  "verification",
+  "verification before completion"
+ ],
+ "workers-best-practices": [
+  "cloud-infrastructure",
+  "cloudflare",
+  "cloudflare workers",
+  "workers",
+  "workers best practices",
+  "wrangler"
+ ],
+ "writing-plans": [
+  "planning",
+  "project-planning",
+  "superpowers",
+  "writing plans"
+ ]
+}

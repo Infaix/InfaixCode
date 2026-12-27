@@ -9,7 +9,7 @@ import type { Box } from "#platform";
 import { endJournal, remember, tryLock, undo, writeJournal } from "./box-guard.ts";
 import { evaluateTool, resolveWithin } from "#security";
 import { createEvent } from "#contracts";
-import { replaceExact } from "./edit-text.ts";
+import { likeBefore, readForEdit, replaceExact } from "./edit-text.ts";
 import { HeadTailBuffer } from "./output.ts";
 import { checkToolArguments } from "./tool-args.ts";
 import type { ToolCallRequest, ToolContext, ToolHost, ToolResult, ToolSpec } from "./types.ts";
@@ -163,12 +163,12 @@ function execute(request: ToolCallRequest, ctx: ToolContext): ToolResult {
     case "write": {
       const file = resolveWithin(ctx.projectRoot, asString(args.path));
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, asString(args.content), "utf8");
+      fs.writeFileSync(file, fs.existsSync(file) ? likeBefore(readForEdit(file), asString(args.content)) : asString(args.content), "utf8");
       return { ok: true, output: `wrote ${asString(args.content).length} chars to ${relative(ctx.projectRoot, file)}` };
     }
     case "edit": {
       const file = resolveWithin(ctx.projectRoot, asString(args.path));
-      const text = fs.readFileSync(file, "utf8");
+      const text = readForEdit(file);
       const edit = replaceExact(text, asString(args.oldString), asString(args.newString), args.replaceAll === true);
       if (edit.error !== undefined) return { ok: false, output: edit.error };
       const { count } = edit;
@@ -246,10 +246,13 @@ function readWindow(text: string, offsetArg: number, limitArg: number): ToolResu
     if (chars > MAX_READ_CHARS && end > offset - 1) break;
     end += 1;
   }
-  const body = truncate(lines.slice(offset - 1, end).join("\n"));
-  if (offset === 1 && end === lines.length) return { ok: true, output: body };
+  const whole = lines.slice(offset - 1, end).join("\n");
+  const body = truncate(whole);
+  // One line can be too long all by itself.
+  const cut = body === whole ? {} : { cut: true };
+  if (offset === 1 && end === lines.length) return { ok: true, output: body, ...cut };
   const more = end < lines.length ? `; read again with offset ${end + 1} for more` : "";
-  return { ok: true, output: `${body}\n[lines ${offset} to ${end} of ${lines.length}${more}]` };
+  return { ok: true, output: `${body}\n[lines ${offset} to ${end} of ${lines.length}${more}]`, ...cut };
 }
 
 /** Every pattern a {a,b} pattern stands for, or undefined when it is malformed or too large to check. */
@@ -381,6 +384,9 @@ async function runGuarded(command: string, timeoutMs: number, ctx: ToolContext, 
   return { ...result, output: [result.output, ...notes].join("\n") };
 }
 
+/** After a command has ended, how long its last output may take. */
+const LAST_OUTPUT_MS = 2_000;
+
 function runBash(command: string, timeoutMs: number, ctx: ToolContext, boxed?: ReturnType<typeof boxedCommand>, ended: () => void = () => {}): Promise<ToolResult> {
   const cwd = ctx.projectRoot;
   const signal = ctx.signal ?? new AbortController().signal;
@@ -443,6 +449,13 @@ function runBash(command: string, timeoutMs: number, ctx: ToolContext, boxed?: R
       keep(chunk);
     });
     child.on("error", (err) => finish({ ok: false, output: `spawn failed: ${err.message}` }));
+    // A program it left running holds the output open, so "close" may never come. In a box the clean-up has to wait for it.
+    if (!boxed) child.once("exit", (code) => {
+      const late = setTimeout(() => {
+        if (!stopping) finish({ ok: code === 0, output: `exit ${code}\n${combined()}\n[Something it started is still running.${ctx.startBackground ? " Start a server or a watcher with background: true, so it can be followed and stopped." : ""}]` });
+      }, LAST_OUTPUT_MS);
+      child.once("close", () => clearTimeout(late));
+    });
     child.on("close", (code) => {
       // Stopped, and it may have written something until the very end.
       if (settled) return ended();
@@ -507,6 +520,8 @@ export function createToolHost(ctx: ToolContext): ToolHost {
   const snapshotted = new Set<string>();
   /** Files this run has read or written, with a hash of what it saw (read-before-overwrite, from DeepSeek Harness). */
   const observed = new Map<string, string>();
+  /** How far down from its first line the model has seen a file. Absent when it knows all of it. */
+  const seenTo = new Map<string, number>();
   /** Calls that were let through because they run in the box. */
   const boxedCalls = new Set<string>();
   const checks = new Map<string, Check>();
@@ -551,7 +566,9 @@ export function createToolHost(ctx: ToolContext): ToolHost {
         ? `${shown} already exists and you have not read it in this run. Read it first, or change part of it with edit.`
         : undefined;
     }
-    return seen === now ? undefined : `${shown} changed after you read it. Read it again before changing it.`;
+    if (seen !== now) return `${shown} changed after you read it. Read it again before changing it.`;
+    const to = seenTo.get(abs);
+    return name === "write" && to !== undefined ? `You have read ${shown} only ${to ? `up to line ${to}` : "in part"}, so replacing all of it would lose the rest. Read the rest first, or change part of it with edit.` : undefined;
   }
 
   async function dispatch(call: ToolCallRequest): Promise<ToolResult> {
@@ -564,6 +581,20 @@ export function createToolHost(ctx: ToolContext): ToolHost {
     const result = await perform(call, abs);
     if (touchesFile && result.ok) {
       const hash = fileHash(abs);
+      if (call.name === "read") {
+        const part = /\n\[lines (\d+) to (\d+) of (\d+)[^\n]*\]$/.exec(result.output);
+        const from = observed.get(abs) === hash ? seenTo.get(abs) : 0;
+        // Cut in the middle, here or on its way to a model with little room: nobody knows which lines arrived.
+        if (result.cut || result.output.length > (ctx.outputMax?.() ?? Infinity)) {
+          if (from !== undefined || !observed.has(abs)) seenTo.set(abs, from ?? 0);
+        } else if (!part) seenTo.delete(abs);
+        // Known in full already stays so. Parts count when they follow on each other.
+        else if (from !== undefined || !observed.has(abs)) {
+          const to = Number(part[1]) <= (from ?? 0) + 1 ? Math.max(from ?? 0, Number(part[2])) : (from ?? 0);
+          if (to >= Number(part[3])) seenTo.delete(abs);
+          else seenTo.set(abs, to);
+        }
+      } else if (call.name === "write") seenTo.delete(abs);
       if (hash) observed.set(abs, hash);
     }
     return result;
@@ -581,8 +612,9 @@ export function createToolHost(ctx: ToolContext): ToolHost {
     const tool = extra.get(call.name);
     if (tool) return tool.run(call.arguments);
     if (MUTATING_TOOLS.has(call.name) && ctx.beforeMutation && !snapshotted.has(abs)) {
-      snapshotted.add(abs);
       await ctx.beforeMutation(abs);
+      // Only once there is a copy: after a failure the next try makes one.
+      snapshotted.add(abs);
     }
     if (!MUTATING_TOOLS.has(call.name)) return execute(call, ctx);
     const text = () => {

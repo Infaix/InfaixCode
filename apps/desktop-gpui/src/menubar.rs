@@ -34,6 +34,7 @@ pub enum What {
     CloseTerminal,
     Settings(&'static str),
     Suggestions,
+    AutoSave,
     CheckUpdate,
     Keys,
     Link(&'static str),
@@ -145,7 +146,7 @@ impl Shell {
                     gap(),
                     item("Save", "Ctrl+S", SaveFile),
                     item("Save all", "Ctrl+Alt+S", Do(What::SaveAll)),
-                    check("Save automatically", "", self.prefs.auto_save, Do(What::Settings("files"))),
+                    check("Save automatically", "", self.prefs.auto_save, Do(What::AutoSave)),
                     gap(),
                     item("Close file", "Ctrl+W", CloseFile),
                     item("Close all files", "", Do(What::CloseAll)),
@@ -515,6 +516,10 @@ impl Shell {
             What::Settings(section) => {
                 self.section = section;
                 self.set_tab(Tab::Settings);
+            }
+            What::AutoSave => {
+                self.prefs.auto_save = !self.prefs.auto_save;
+                self.save_prefs();
             }
             What::Suggestions => {
                 self.prefs.suggest = !self.prefs.suggest;

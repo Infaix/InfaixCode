@@ -542,14 +542,15 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
 
     let _ = app.jobs.send(Job::Lists { project: project.clone() });
 
-    let mut last_id = None;
-    if args.resume_pick {
+    let last_id = if args.resume_pick {
+        // Nothing of other chats: only what happens from here on, and none of it without a chat.
         app.picker = Some(session_picker(client, "")?);
         app.lines.push("Pick a session, or press Esc and type /new.".into());
+        Some("now".into())
     } else {
         let session = open_session(client, args, &project)?;
-        last_id = load_session(client, &mut app, &json_str(&session, "id"))?;
-    }
+        load_session(client, &mut app, &json_str(&session, "id"))?
+    };
 
     let (tx, rx) = mpsc::channel();
     spawn_sse(client.discovery.port, client.discovery.token.clone(), last_id, tx);
@@ -702,7 +703,10 @@ fn event_loop(
 
         while let Ok(event) = rx.try_recv() {
             if let Some(id) = event.get("sessionId").and_then(Value::as_str) {
-                if !app.session_id.is_empty() && id != app.session_id {
+                if app.session_id.is_empty() {
+                    continue;
+                }
+                if id != app.session_id {
                     app.activity.hear_agent(id, event["type"].as_str().unwrap_or(""), &event["payload"]);
                     continue;
                 }
@@ -1894,6 +1898,9 @@ fn load_session(client: &Client, app: &mut App, session_id: &str) -> Result<Opti
     app.waiting_approvals.clear();
     app.scroll = 0;
     app.new_lines = 0;
+    // The messages below add up what this chat has cost.
+    app.cost_usd = 0.0;
+    app.fx.set_cost(0.0);
     if let Some(events) = transcript.get("events").and_then(Value::as_array) {
         for event in events {
             apply_event(app, event);

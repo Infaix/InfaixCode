@@ -4,12 +4,40 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { infaixHome } from "#platform";
+import { dataPath, infaixHome, readJson } from "#platform";
 import { resolveWithin } from "#security";
 import { ECC_DIR, eccAgents, eccCommands } from "./ecc.ts";
 import { packFolders } from "./packs.ts";
 
 export const BUILTIN_SKILLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills");
+
+/** The version of Infaix/Skills that came with the app. */
+let shipped: string | undefined;
+export function shippedCommit(): string {
+  shipped ??= /at commit ([0-9a-f]{40})/.exec(fs.readFileSync(path.join(BUILTIN_SKILLS_DIR, "SOURCE.md"), "utf8"))?.[1] ?? "";
+  return shipped;
+}
+
+/** A newer version that skill-sync.ts has fetched. Not used after the app itself was updated: that may bring a newer one still. */
+let synced: { home: string; found?: { commit: string; dir: string } } | undefined;
+export function syncedSkills(): { commit: string; dir: string } | undefined {
+  const home = dataPath("extensions/infaix-skills");
+  if (synced?.home !== home) {
+    synced = { home };
+    try {
+      const now = readJson<{ commit?: string; with?: string }>(path.join(home, "current.json"));
+      if (now && /^[0-9a-f]{40}$/.test(now.commit ?? "") && now.with === shippedCommit() && fs.existsSync(path.join(home, now.commit!, "official"))) synced.found = { commit: now.commit!, dir: path.join(home, now.commit!) };
+    } catch {
+      // the ones that came with the app are always there
+    }
+  }
+  return synced.found;
+}
+export function useSynced(): void {
+  synced = undefined;
+  otherWords = undefined;
+}
+
 const MAX_BODY = 24_000;
 export const MAX_PINNED = 4;
 
@@ -79,6 +107,11 @@ function builtinSkills(dir: string): Map<string, SkillInfo> {
     found = new Map();
     scan(path.join(dir, "official"), "official", found);
     scan(path.join(dir, "third-party"), "third-party", found);
+    // Some that came with the app are not from Infaix/Skills. Those that are and are gone there stay gone.
+    if (dir !== BUILTIN_SKILLS_DIR && dir === syncedSkills()?.dir) {
+      const theirs = readJson<Record<string, unknown>>(path.join(BUILTIN_SKILLS_DIR, "words.json")) ?? {};
+      for (const [id, skill] of builtinSkills(BUILTIN_SKILLS_DIR)) if (!found.has(id) && !Object.hasOwn(theirs, id)) found.set(id, skill);
+    }
     if (dir === BUILTIN_SKILLS_DIR) scan(path.join(ECC_DIR, "skills"), "ecc", found);
     builtinCache.set(dir, found);
   }
@@ -121,7 +154,7 @@ export function builtinsReady(): Promise<void> {
 }
 
 export function listSkills(opts: { projectRoot?: string; trusted?: boolean; builtinDir?: string } = {}): SkillInfo[] {
-  const out = new Map(builtinSkills(opts.builtinDir ?? BUILTIN_SKILLS_DIR));
+  const out = new Map(builtinSkills(opts.builtinDir ?? syncedSkills()?.dir ?? BUILTIN_SKILLS_DIR));
   scan(path.join(infaixHome(), "skills"), "user", out);
   for (const pack of packFolders()) scan(path.join(pack.dir, "skills"), "github", out, undefined, pack.slug);
   if (opts.projectRoot && opts.trusted) scan(path.join(opts.projectRoot, ".infaix", "skills"), "project", out, opts.projectRoot);
@@ -150,11 +183,19 @@ function stems(text: string): string[] {
 /** One part is about 3,000 tokens, so a skill never fills a small model's memory in one go. */
 const PART = 12_000;
 
+/** What else people call the work of a built-in skill (skills/words.json, from the registry of Infaix/Skills). */
+let otherWords: Record<string, string[]> | undefined;
+function wordsOf(skill: SkillInfo): string {
+  if (skill.source !== "official" && skill.source !== "third-party") return "";
+  otherWords ??= readJson<Record<string, string[]>>(path.join(syncedSkills()?.dir ?? BUILTIN_SKILLS_DIR, "words.json")) ?? {};
+  return Object.hasOwn(otherWords, skill.id) ? otherWords[skill.id].join(" ") : "";
+}
+
 /** For the agent: the skills that fit some words best. */
 export function findSkills(skills: SkillInfo[], query: string): { ok: boolean; output: string } {
   const words = [...new Set(stems(query))].slice(0, 10);
   if (!words.length) return { ok: false, output: "Give a few words for the kind of work." };
-  const rows = skills.map((skill) => ({ skill, name: new Set(stems(skill.name)), about: new Set(stems(skill.description)), score: 0 }));
+  const rows = skills.map((skill) => ({ skill, name: new Set(stems(skill.name)), about: new Set(stems(`${skill.description} ${wordsOf(skill)}`)), score: 0 }));
   for (const word of words) {
     // A word that half of all skills use says little; one that three use says a lot.
     const used = rows.filter((row) => row.name.has(word) || row.about.has(word)).length;

@@ -19,3 +19,6 @@ export async function stopChild(child: ChildProcess | undefined): Promise<void> 
   killTree(child);
   await gone;
 }
+
+// Engines that tests start must not ask GitHub for newer skills.
+process.env.INFAIX_SKILL_SYNC = "0";

@@ -138,6 +138,8 @@ class AgentRun {
   private readonly total: AgentUsage;
   private readonly guard = new RepeatGuard();
   private readonly usedIds = new Set<string>();
+  /** What the user wants, with what was added on the way. */
+  private task: string;
   private limit = 0;
   private toolOutputMax = 0;
   private readonly fallbacks: NonNullable<AgentRunOptions["fallbacks"]>;
@@ -153,7 +155,8 @@ class AgentRun {
 
   constructor(opts: AgentRunOptions) {
     this.opts = opts;
-    this.host = createToolHost(opts);
+    this.task = opts.text;
+    this.host = createToolHost({ ...opts, outputMax: () => this.toolOutputMax });
     this.messages = [
       { role: "system", content: opts.systemPrompt },
       ...opts.history,
@@ -198,12 +201,13 @@ class AgentRun {
     let cutOff = ""; // text of a reply being continued
     let continuations = 0;
     let emptyReplies = 0;
+    let answered = false; // whether lastText was a reply, and not words beside a step
 
     while (turns < this.opts.maxTurns) {
       turns += 1;
       this.hear();
       const turn = await this.ask(this.host.specs);
-      if (turn.content) lastText = cutOff + turn.content;
+      if (turn.content) [lastText, answered] = [cutOff + turn.content, turn.toolCalls.length === 0];
 
       if (turn.toolCalls.length > 0) {
         cutOff = "";
@@ -228,7 +232,9 @@ class AgentRun {
         }
         // Reporting success with no answer would hide the failure from the user and from mission loops.
         if (!lastText) throw new Error("the model returned an empty reply twice");
+        if (!answered) lastText = this.note(lastText, "[The model stopped here without a final answer. Check what it did.]");
       }
+      if (turn.finishReason === "length" && turn.content) lastText = this.note(lastText, "[The answer was cut off here: it is longer than this model may write.]");
       // A check that was still going on when it finished. Errors it brought in are part of the job.
       const late = turns < this.opts.maxTurns && !this.opts.signal.aborted ? await this.host.late?.(LAST_CHECK_MS) : undefined;
       if (late) {
@@ -247,6 +253,12 @@ class AgentRun {
     return { text: await this.lastAnswer(turns, lastText), usage: this.total, turns, stopReason: "max_turns" };
   }
 
+  /** Something the user must know about an answer, shown below it as well. */
+  private note(answer: string, text: string): string {
+    this.emit("message.assistant.final", { content: text, toolCalls: [] });
+    return `${answer}\n\n${text}`;
+  }
+
   /** Takes what the user wrote meanwhile into the conversation. `said` is the answer that came just before it. */
   private hear(said?: string): boolean {
     // A stopped run must not take words along that nobody will answer.
@@ -255,6 +267,7 @@ class AgentRun {
     if (words.length && said?.trim()) this.messages.push({ role: "assistant", content: said });
     for (const { id, text, context } of words) {
       this.messages.push({ role: "user", content: context ? `${text}\n\n${ADDED}\n${context}` : text });
+      this.task += `\n\n[Added later, and more important where they differ]\n${text}`;
       this.emit("message.user", { text, during: id });
     }
     return words.length > 0;
@@ -373,7 +386,7 @@ class AgentRun {
     }
     if (!force && this.messages.length < this.nextCompactionAt) return;
     try {
-      const { summary, costUsd } = await compactInPlace(this.opts, this.messages, { task: this.opts.text, limit: this.limit });
+      const { summary, costUsd } = await compactInPlace(this.opts, this.messages, { task: this.task, limit: this.limit });
       this.total.costUsd += costUsd;
       if (summary) this.measured = undefined;
       this.nextCompactionAt = this.messages.length + (summary ? 2 : 6);

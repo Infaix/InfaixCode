@@ -145,7 +145,7 @@ fn prompt(
     spawn_sse(client.discovery.port, client.discovery.token.clone(), last_id, tx);
     client.post(
         &format!("/v1/sessions/{engine_id}/messages"),
-        json!({ "text": text, "model": "echo/echo" }),
+        json!({ "text": text }),
     )?;
 
     let deadline = Instant::now() + Duration::from_secs(120);

@@ -228,6 +228,8 @@ struct Card {
     id: u64,
     text: String,
     col: Col,
+    /// Where the agent put it last. It only moves a card again when it has something new to say.
+    told: Option<Col>,
     done_at: Option<Instant>,
     deleting: Option<Instant>,
 }
@@ -320,6 +322,8 @@ struct Shell {
     stopping: bool,
     /// A message shown before the engine confirmed it: its line and the text, to put back if sending fails.
     pending: Option<(u64, String)>,
+    /// Which version of the Infaix skills is in use, and whether newer ones are fetched.
+    skill_sync: Option<Value>,
     /// Conversations already loaded this run, shown at once while the current state loads.
     transcripts: HashMap<String, Vec<Line>>,
     refreshing: bool,
@@ -511,6 +515,7 @@ impl Shell {
 
     fn clear_transcript(&mut self) {
         self.live = false;
+        self.refreshing = false;
         self.context = None;
         self.waiting.clear();
         // It belonged to the chat that is left.
@@ -645,6 +650,7 @@ impl Shell {
                     self.send_cmd(Cmd::Missions);
                     self.send_cmd(Cmd::Commands { root: self.project_root.clone() });
                     self.send_cmd(Cmd::EngineSettings { ecc: None });
+                    self.ask_skill_sync();
                     self.send_cmd(Cmd::TrustState { root: self.project_root.clone() });
                     self.set_status(format!("engine ready on port {port}"));
                     self.check_update();
@@ -910,6 +916,14 @@ impl Shell {
             }
             return;
         }
+        if kind == "skills.synced" {
+            if !replay {
+                self.toast("The Infaix skills were updated from GitHub", Tone::Ok);
+                self.send_cmd(Cmd::Skills { root: self.project_root.clone() });
+                self.ask_skill_sync();
+            }
+            return;
+        }
         if kind == "models.mine" {
             if !replay && let Some(mine) = event.get("payload") {
                 self.take_mine(mine);
@@ -948,6 +962,12 @@ impl Shell {
             }
             if kind == "message.unheard" && let Some(id) = event.get("sessionId").and_then(Value::as_str) {
                 return self.give_back(id, event.pointer("/payload/text").and_then(Value::as_str).unwrap_or(""));
+            }
+            if matches!(kind, "approval.requested" | "question.asked")
+                && let Some(id) = event.get("sessionId").and_then(Value::as_str).filter(|id| self.session.as_deref() != Some(id))
+                && let Some(title) = self.sessions.iter().flatten().find(|(row, _)| row == id).map(|(_, title)| title.clone())
+            {
+                self.toast(format!("{title} is waiting for your answer"), Tone::Info);
             }
             let Some(current) = &self.session else { return };
             if let Some(id) = event.get("sessionId").and_then(Value::as_str).filter(|id| id != current) {
@@ -1169,6 +1189,9 @@ impl Shell {
                 _ => Col::Queued,
             };
             if let Some(card) = self.cards.iter_mut().find(|card| card.text == text) {
+                if card.told.replace(col) == Some(col) {
+                    continue;
+                }
                 if card.col != col && col == Col::Done {
                     card.done_at = Some(Instant::now());
                 }
@@ -1176,7 +1199,7 @@ impl Shell {
             } else {
                 let id = self.id();
                 let done_at = (col == Col::Done).then(Instant::now);
-                self.cards.push(Card { id, text, col, done_at, deleting: None });
+                self.cards.push(Card { id, text, col, told: Some(col), done_at, deleting: None });
             }
         }
     }
@@ -1578,7 +1601,7 @@ impl Shell {
             return;
         }
         let id = self.id();
-        self.cards.push(Card { id, text, col: Col::Queued, done_at: None, deleting: None });
+        self.cards.push(Card { id, text, col: Col::Queued, told: None, done_at: None, deleting: None });
     }
 
     fn move_card(&mut self, id: u64, col: Col) {
@@ -1598,6 +1621,10 @@ impl Shell {
     }
 
     fn new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Until the engine has a chat for it, the message would land in the new one.
+        if self.starting {
+            return self.toast("One moment: your message is still being sent.", Tone::Info);
+        }
         // The models stay side by side for the next question.
         for rival in &mut self.chats.rivals {
             *rival = chats::Rival { route: std::mem::take(&mut rival.route), ..Default::default() };
@@ -2935,6 +2962,7 @@ fn main() {
                         project_root,
                         session: None,
                         starting: false,
+                        skill_sync: None,
                         running: HashSet::new(),
                         stopping: false,
                         pending: None,
@@ -3142,6 +3170,7 @@ mod tests {
             project_root: ".".into(),
             session: None,
             starting: false,
+            skill_sync: None,
             running: HashSet::new(),
             stopping: false,
             pending: None,
@@ -3287,6 +3316,40 @@ mod tests {
             shell.take_transcript("auto-chat".into(), vec![user_event("auto-chat", "hi", true)], true);
             assert!(!shell.order.in_use, "a prefetch must not turn Automatic on either");
             assert!(!shell.replaying, "the replay flag is put back");
+        });
+    }
+
+    #[gpui::test]
+    fn the_message_box_is_free_again_after_summarising(cx: &mut TestAppContext) {
+        let (shell, _cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.session = Some("s1".into());
+            shell.compact_now();
+            assert!(shell.busy(), "it is working");
+            shell.ingest(&json!({ "type": "agent.settled", "sessionId": "s1", "payload": { "ok": true } }), false);
+            assert!(!shell.busy(), "and done");
+            shell.compact_now();
+            shell.side_answer("compacted s1".into(), Err("no model".into()), cx);
+            assert!(!shell.busy(), "also when it was refused");
+        });
+    }
+
+    #[gpui::test]
+    fn another_chat_says_that_it_waits_and_your_board_stays_as_you_left_it(cx: &mut TestAppContext) {
+        let (shell, _cmds) = test_shell(cx);
+        shell.update(cx, |shell, _| {
+            shell.session = Some("s1".into());
+            shell.sessions = Some(vec![("s2".into(), "Fix login".into())]);
+            shell.ingest(&json!({ "type": "approval.requested", "sessionId": "s2", "payload": { "id": "a" } }), false);
+            assert_eq!(shell.toasts.len(), 1);
+            assert!(shell.approval.is_none(), "the question itself belongs to the other chat");
+            let todo = |status: &str| json!({ "todos": [{ "content": "Test it", "status": status }] });
+            shell.sync_cards(&todo("pending"));
+            shell.cards[0].col = Col::Done;
+            shell.sync_cards(&todo("pending"));
+            assert!(shell.cards[0].col == Col::Done, "you moved it");
+            shell.sync_cards(&todo("in_progress"));
+            assert!(shell.cards[0].col == Col::Working, "the agent has news");
         });
     }
 

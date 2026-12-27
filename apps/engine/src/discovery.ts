@@ -1,6 +1,9 @@
 import fs from "node:fs";
 import { discoveryPath, ensureDir, lockPath, readJson, writeJson } from "#platform";
 
+/** An engine that is starting has the lock but has not said yet where it listens. */
+const STARTING_MS = 90_000;
+
 export interface Discovery {
   pid: number;
   port: number;
@@ -38,6 +41,13 @@ export function acquireLock(): { acquired: boolean; alreadyRunning: boolean } {
     const discovery = readDiscovery();
     if (discovery && isAlive(discovery.pid)) return { acquired: false, alreadyRunning: true };
     try {
+      const holder = Number(fs.readFileSync(lockPath(), "utf8"));
+      // Not for ever: after a crash Windows can give the same number to another program.
+      if (holder !== process.pid && isAlive(holder) && Date.now() - fs.statSync(lockPath()).mtimeMs < STARTING_MS) return { acquired: false, alreadyRunning: true };
+    } catch {
+      // gone or unreadable: it holds nobody back
+    }
+    try {
       fs.unlinkSync(lockPath());
     } catch {
       // raced
@@ -53,7 +63,7 @@ export function acquireLock(): { acquired: boolean; alreadyRunning: boolean } {
 
 export function releaseLock(): void {
   try {
-    fs.unlinkSync(lockPath());
+    if (Number(fs.readFileSync(lockPath(), "utf8")) === process.pid) fs.unlinkSync(lockPath());
   } catch {
     // absent
   }

@@ -403,7 +403,7 @@ export interface GitSides {
 }
 
 /** Both versions of one file. `commit`: that commit against its parent; `staged`: the next commit against the last one. */
-export async function gitSides(root: unknown, file: unknown, opts: { staged?: boolean; commit?: string; from?: string }): Promise<GitSides> {
+export async function gitSides(root: unknown, file: unknown, opts: { staged?: boolean; head?: boolean; commit?: string; from?: string }): Promise<GitSides> {
   const repo = await needRepo(root);
   const name = inRepo(repo, file);
   const old = opts.from ? inRepo(repo, opts.from) : name;
@@ -428,6 +428,7 @@ export async function gitSides(root: unknown, file: unknown, opts: { staged?: bo
     const hash = commitId(opts.commit);
     [before, after] = await Promise.all([blob(`${hash}^:${old}`), blob(`${hash}:${name}`)]);
   } else if (opts.staged) [before, after] = await Promise.all([blob(`HEAD:${old}`), blob(`:0:${name}`)]);
+  else if (opts.head) [before, after] = [await blob(`HEAD:${old}`), disk()];
   else {
     // During a conflict there is no plain staged version, so "ours" stands in.
     before = (await blob(`:0:${old}`)) ?? (await blob(`:2:${old}`));

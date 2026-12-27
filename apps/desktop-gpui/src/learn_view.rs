@@ -131,7 +131,7 @@ impl Shell {
             }
             ("learn-jobs", Ok(body)) if self.session.as_deref() == Some(about) => self.learn.jobs = read_running(&body),
             ("learn-draft", Err(err)) => {
-                self.starting = false;
+                self.running.remove(about);
                 // Back on offer: with another model it may well work.
                 self.learn.offer = Some(about.to_string());
                 self.toast(format!("The skill was not written: {err}"), Tone::Danger);
@@ -161,7 +161,7 @@ impl Shell {
             self.learn.offer = Some(session);
             return;
         }
-        self.starting = true;
+        self.running.insert(session.clone());
         let body = json!({ "model": self.selected_model() });
         self.send_cmd(Cmd::Side { method: "POST", path: format!("/v1/sessions/{session}/draft-skill"), body, what: format!("learn-draft {session}") });
     }

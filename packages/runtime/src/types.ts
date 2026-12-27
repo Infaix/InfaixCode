@@ -20,6 +20,8 @@ export interface ToolCallRequest {
 export interface ToolResult {
   ok: boolean;
   output: string;
+  /** Something in the middle is missing. */
+  cut?: boolean;
 }
 
 export interface ToolHost {
@@ -42,6 +44,8 @@ export interface ApprovalRequest {
 }
 
 export interface ToolContext {
+  /** Longer results lose their middle before the model gets them. */
+  outputMax?: () => number;
   projectRoot: string;
   mode: PermissionMode;
   policy: ToolPolicy;

@@ -890,10 +890,11 @@ impl Editor {
         let byte = shape.closest_index_for_x(at.x - laid.origin.x);
         let text = self.buffer.line(line);
         // Walk the real text until its shown width reaches the byte that was hit.
-        let (mut col, mut width) = (0, 0);
+        let (mut col, mut width, mut cells) = (0, 0, 0);
         for c in text.chars().take(MAX_SHOWN) {
-            let tab = shown(&text[..text.char_indices().nth(col).map_or(text.len(), |(at, _)| at)]).chars().count();
-            let next = width + if c == '\t' { TAB - tab % TAB } else { c.len_utf8() };
+            let tab = TAB - cells % TAB;
+            cells += if c == '\t' { tab } else { 1 };
+            let next = width + if c == '\t' { tab } else { c.len_utf8() };
             if next > byte {
                 break;
             }

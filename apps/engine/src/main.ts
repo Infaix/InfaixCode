@@ -6,7 +6,7 @@ import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { appendEvent, expireApprovals, getSettings, openDb } from "#store";
 import type { InfaixEvent } from "#contracts";
-import { redactSecrets } from "#security";
+import { redactDeep } from "#security";
 import {
   dataPath,
   ensureDir,
@@ -90,15 +90,8 @@ async function main(): Promise<void> {
     listeners,
     broadcast: (event: InfaixEvent) => {
       if (event.durable) {
-        const redactedEvent = {
-          ...event,
-          payload: typeof event.payload === "string" 
-            ? redactSecrets(event.payload) 
-            : event.payload && typeof event.payload === "object"
-              ? JSON.parse(redactSecrets(JSON.stringify(event.payload)))
-              : event.payload,
-        };
-        appendEvent(db, redactedEvent);
+        // Through JSON first, so that it holds only what is stored anyway.
+        appendEvent(db, { ...event, payload: event.payload === undefined ? undefined : redactDeep(JSON.parse(JSON.stringify(event.payload))) });
       }
       for (const listener of listeners) listener(event);
     },

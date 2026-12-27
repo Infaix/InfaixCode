@@ -1,3 +1,5 @@
+import fs from "node:fs";
+
 export type EditResult = { text: string; count: number; error?: undefined } | { error: string };
 
 /**
@@ -74,4 +76,18 @@ function toCrlf(text: string): string {
 /** True when every line break is CRLF. Mixed files are left as they are. */
 function usesCrlf(text: string): boolean {
   return text.includes("\r\n") && !/(^|[^\r])\n/.test(text);
+}
+
+/** A file as text, for changing it. Refuses one that is not UTF-8: writing it back would destroy every special character in it. */
+export function readForEdit(file: string): string {
+  const raw = fs.readFileSync(file);
+  const text = raw.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(raw)) throw new Error("this file is not saved as UTF-8, and changing it here would damage its special characters. Convert it to UTF-8 first, or change it with a command that knows its encoding");
+  return text;
+}
+
+/** New content for a file that is there already: it keeps its line endings and its byte order mark. */
+export function likeBefore(before: string, content: string): string {
+  const text = usesCrlf(before) ? toCrlf(content) : content;
+  return before.startsWith("\ufeff") && !text.startsWith("\ufeff") ? `\ufeff${text}` : text;
 }

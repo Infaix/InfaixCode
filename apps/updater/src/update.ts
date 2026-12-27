@@ -31,7 +31,9 @@ export function run(cwd: string, file: string, args: string[], timeoutMs: number
     const child = spawn(file, args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
     let out = "";
     const take = (chunk: string) => {
-      out = (out + chunk).slice(-200_000);
+      // Lists of files are read from this, so only something absurd is cut.
+      out += chunk;
+      if (out.length > 50_000_000) out = out.slice(-25_000_000);
       for (const line of chunk.split(/\r?\n/)) if (line.trim()) onLine?.(line.trim());
     };
     child.stdout.setEncoding("utf8").on("data", take);

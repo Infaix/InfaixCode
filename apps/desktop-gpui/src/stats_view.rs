@@ -197,19 +197,30 @@ impl Shell {
         let (period, day, source) = (self.stats.period, self.stats.day.clone().unwrap_or_default(), self.stats.source.clone());
         self.stats.asked = Instant::now();
         self.stats.waiting = true;
-        self.ide_get("stats", &[("period", period), ("day", &day), ("source", &source)], Tag::Stats);
+        self.ide_get("stats", &[("period", period), ("day", &day), ("source", &source)], Tag::Stats(self.stats_of()));
         if self.skills.is_none() && matches!(self.engine, Engine::Ready) {
             self.send_cmd(Cmd::Skills { root: self.project_root.clone() });
         }
     }
 
-    pub(crate) fn stats_answer(&mut self, body: Value) {
+    fn stats_of(&self) -> String {
+        format!("{:?}", (&self.stats.period, &self.stats.day, &self.stats.source))
+    }
+
+    /// An answer to what was on screen before is late and says nothing about what is there now.
+    pub(crate) fn stats_answer(&mut self, of: &str, body: Value) {
+        if of != self.stats_of() {
+            return;
+        }
         self.stats.waiting = false;
         self.stats.error = None;
         self.stats.report = Some(body);
     }
 
-    pub(crate) fn stats_failed(&mut self, err: String) {
+    pub(crate) fn stats_failed(&mut self, of: &str, err: String) {
+        if of != self.stats_of() {
+            return;
+        }
         self.stats.waiting = false;
         self.stats.error = Some(err);
     }

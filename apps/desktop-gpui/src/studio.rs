@@ -13,7 +13,8 @@ use std::ops::Range;
 pub enum Tag {
     Status,
     Usage,
-    Stats,
+    /// For which period, day and tool.
+    Stats(String),
     /// A price or a tool was changed: the numbers are new.
     StatsChanged,
     Copies,
@@ -48,7 +49,7 @@ pub enum Tag {
     Theme(String),
     Snippets(String),
     Ghost { editor: u64, edits: u64 },
-    Rewrite { editor: u64, edits: u64, range: Range<usize> },
+    Rewrite { no: u64, editor: u64, edits: u64, range: Range<usize> },
 }
 
 /// Two versions of a file on screen.
@@ -125,6 +126,8 @@ pub(crate) struct Studio {
     pub quiet: Option<String>,
     pub ask: Entity<TextInput>,
     pub asking: Option<(u64, Range<usize>)>,
+    /// Counts the questions, so that a late answer is not taken for the current one.
+    pub rewrite_no: u64,
     pub rewriting: bool,
     /// The place of the name that gets a new one.
     pub naming: Option<(u64, usize)>,
@@ -214,6 +217,7 @@ impl Studio {
             quiet: None,
             ask,
             asking: None,
+            rewrite_no: 0,
             rewriting: false,
             naming: None,
             reviews: HashMap::new(),
@@ -512,7 +516,7 @@ impl Shell {
                 }
             }
             Tag::Usage => self.usage_report = Some(body),
-            Tag::Stats => self.stats_answer(body),
+            Tag::Stats(of) => self.stats_answer(&of, body),
             Tag::StatsChanged => self.load_stats(),
             Tag::Copies => self.studio.copies = body["copies"].as_array().cloned().unwrap_or_default(),
             Tag::Log => {
@@ -687,8 +691,15 @@ impl Shell {
                     editor.update(cx, |editor, cx| editor.show_ghost(edits, s(&body, "text").to_string(), cx));
                 }
             }
-            Tag::Rewrite { editor, edits, range } => {
+            Tag::Rewrite { no, editor, edits, range } => {
+                // An answer to an earlier question, or to one that you cancelled.
+                if no != self.studio.rewrite_no {
+                    return;
+                }
                 self.studio.rewriting = false;
+                if self.studio.asking.as_ref() != Some(&(editor, range.clone())) {
+                    return;
+                }
                 self.studio.asking = None;
                 let Some(editor) = self.by_id(editor, cx) else { return };
                 if editor.read(cx).edits() != edits {
@@ -711,7 +722,7 @@ impl Shell {
                     self.load_errors.insert("map", err);
                 }
             }
-            Tag::Stats => self.stats_failed(err),
+            Tag::Stats(of) => self.stats_failed(&of, err),
             Tag::Build => {
                 self.studio.build = None;
                 self.toast(format!("That did not run: {err}"), Tone::Danger);
@@ -737,6 +748,7 @@ impl Shell {
                 self.studio.writing = false;
                 self.toast(err, Tone::Danger);
             }
+            Tag::Rewrite { no, .. } if no != self.studio.rewrite_no => {}
             Tag::Rewrite { .. } => {
                 self.studio.rewriting = false;
                 self.toast(err, Tone::Danger);
@@ -828,6 +840,9 @@ impl Shell {
                 };
                 self.studio.naming = None;
                 self.studio.asking = Some((id, range));
+                // What was asked before does not hold this one up.
+                self.studio.rewriting = false;
+                self.studio.rewrite_no += 1;
                 self.studio.ask.update(cx, |input, cx| input.set_text("", cx));
                 window.focus(&self.studio.ask.focus_handle(cx), cx);
             }
@@ -853,18 +868,23 @@ impl Shell {
         let Some((id, range)) = self.studio.asking.clone() else { return };
         let ask = self.studio.ask.read(cx).text().trim().to_string();
         let Some(editor) = self.by_id(id, cx).filter(|_| !ask.is_empty() && !self.studio.rewriting) else { return };
-        let (edits, body) = {
+        let (edits, range, body) = {
             let state = editor.read(cx);
             let rope = &state.buffer.rope;
+            // The text can be shorter than when this was asked.
+            let end = range.end.min(rope.len_chars());
+            let range = range.start.min(end)..end;
             let cut = |range: Range<usize>| rope.slice(range).to_string();
             let body = json!({
                 "path": state.path, "language": state.lang.name, "ask": ask, "code": cut(range.clone()), "model": self.selected_model(),
                 "before": cut(range.start.saturating_sub(4000)..range.start), "after": cut(range.end..(range.end + 2000).min(rope.len_chars())),
             });
-            (state.edits(), body)
+            (state.edits(), range, body)
         };
+        self.studio.asking = Some((id, range.clone()));
         self.studio.rewriting = true;
-        self.ide_post("rewrite", body, Tag::Rewrite { editor: id, edits, range });
+        self.studio.rewrite_no += 1;
+        self.ide_post("rewrite", body, Tag::Rewrite { no: self.studio.rewrite_no, editor: id, edits, range });
     }
 
     /// Asks the language server for the new name everywhere. Files are saved first: the change is made on disk.

@@ -203,7 +203,10 @@ class Server {
     let timer: NodeJS.Timeout | undefined;
     const ready = await Promise.race([this.ready.then(() => true), new Promise<boolean>((resolve) => (timer = setTimeout(resolve, until - Date.now(), false)))]);
     clearTimeout(timer);
-    if (!ready) return undefined;
+    if (!ready) {
+      this.silent += 1;
+      return undefined;
+    }
     const uri = pathToFileURL(file).href;
     const key = keyOf(uri);
     const since = Date.now();

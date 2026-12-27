@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveWithin } from "#security";
 import { writeFileAtomic } from "#platform";
-import { replaceExact } from "../edit-text.ts";
+import { readForEdit, replaceExact } from "../edit-text.ts";
 import type { ToolResult, ToolSpec } from "../types.ts";
 
 export const spec: ToolSpec = {
@@ -50,7 +50,7 @@ export function run(args: Record<string, unknown>, ctx: { projectRoot: string })
       return { ok: false, output: `not a file: ${filePath}` };
     }
 
-    let text = fs.readFileSync(file, "utf8");
+    let text = readForEdit(file);
 
     // Apply edits sequentially in memory
     for (let i = 0; i < args.edits.length; i++) {

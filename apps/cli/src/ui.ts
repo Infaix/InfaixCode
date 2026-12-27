@@ -263,10 +263,8 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
                 const warn = c.bashSideEffects ? " ⚠ shell side effects" : "";
                 console.log(`${i}: ${time}${files}${warn}`);
               }
-              const rl2 = readline.createInterface({ input: process.stdin, output: process.stdout });
-              const choice = await new Promise<string>((resolve) => rl2.question("choose checkpoint: ", resolve));
-              const scope = await new Promise<string>((resolve) => rl2.question("scope [c=code|v=conversation|b=both, default b]: ", resolve));
-              rl2.close();
+              const choice = await new Promise<string>((resolve) => rl.question("choose checkpoint: ", resolve));
+              const scope = await new Promise<string>((resolve) => rl.question("scope [c=code|v=conversation|b=both, default b]: ", resolve));
               const idx = parseInt(choice, 10);
               if (idx < 0 || idx >= checkpoints.length) {
                 console.error("invalid choice");
@@ -525,10 +523,8 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
           const warn = c.bashSideEffects ? " ⚠ shell side effects" : "";
           console.log(`${i}: ${time}${files}${warn}`);
         }
-        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
         const choice = await new Promise<string>((resolve) => rl.question("choose checkpoint: ", resolve));
         const scope = await new Promise<string>((resolve) => rl.question("scope [c=code|v=conversation|b=both, default b]: ", resolve));
-        rl.close();
         const idx = parseInt(choice, 10);
         if (idx < 0 || idx >= checkpoints.length) {
           console.error("invalid choice");
@@ -562,9 +558,7 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
         for (let i = 0; i < sessions.length; i++) {
           console.log(`${i + 1}: ${sessions[i].id}  ${sessions[i].status.padEnd(6)}  ${sessions[i].title}`);
         }
-        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
         const choice = await new Promise<string>((resolve) => rl.question("choose session: ", resolve));
-        rl.close();
         const idx = parseInt(choice, 10) - 1;
         if (idx < 0 || idx >= sessions.length) {
           console.error("invalid choice");
@@ -581,8 +575,8 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
       case "/todos": {
         const todos = await client.listTodos(current.id);
         for (const todo of todos) {
-          const mark = todo.done ? "[x]" : "[ ]";
-          console.log(`${mark} ${todo.text}`);
+          const mark = todo.status === "completed" ? "[x]" : todo.status === "in_progress" ? "[-]" : "[ ]";
+          console.log(`${mark} ${todo.content}`);
         }
         return true;
       }
@@ -647,13 +641,11 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
       case "/agents": {
         try {
           if (rest[0] === "new") {
-            const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
             const name = await new Promise<string>((resolve) => rl.question("agent name: ", resolve));
             const description = await new Promise<string>((resolve) => rl.question("description: ", resolve));
             const toolStr = await new Promise<string>((resolve) => rl.question("tools (comma-separated): ", resolve));
             const scope = await new Promise<string>((resolve) => rl.question("scope (project|user): ", resolve));
             const prompt = await new Promise<string>((resolve) => rl.question("prompt: ", resolve));
-            rl.close();
             const tools = toolStr ? toolStr.split(",").map((t) => t.trim()) : undefined;
             const result = await client.createAgent(process.cwd(), (scope as "project" | "user") || "project", name, description, tools, undefined, prompt);
             console.log(dim(result.path));

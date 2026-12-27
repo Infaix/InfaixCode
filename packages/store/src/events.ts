@@ -44,6 +44,8 @@ export function appendEvent(db: Db, event: InfaixEvent): InfaixEvent {
 }
 
 export interface ListEventsOptions {
+  /** The last ones instead of the first ones. They still come oldest first. */
+  newest?: boolean;
   sessionId?: string;
   since?: string;
   limit?: number;
@@ -61,9 +63,10 @@ export function listEvents(db: Db, opts: ListEventsOptions = {}): InfaixEvent[] 
     params.push(opts.since);
   }
   const limit = Math.min(Math.max(opts.limit ?? 500, 1), 5000);
-  const sql = `SELECT * FROM events${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY id ASC LIMIT ?`;
+  const sql = `SELECT * FROM events${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY id ${opts.newest ? "DESC" : "ASC"} LIMIT ?`;
   params.push(limit);
-  return (db.prepare(sql).all(...params) as unknown as EventRow[]).map(rowToEvent);
+  const rows = db.prepare(sql).all(...params) as unknown as EventRow[];
+  return (opts.newest ? rows.reverse() : rows).map(rowToEvent);
 }
 
 /** The newest event of a chat, however long it is: listEvents starts at the oldest. */

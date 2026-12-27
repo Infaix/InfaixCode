@@ -13,6 +13,11 @@ Every release needs its own part here. The update button shows these lines, so w
 - Count Claude Code, Codex, OpenCode and Gemini CLI too, if you say so. Only counts are read, and they stay on your computer
 - See which skills were used and in which chats, optional achievements, and an optional pet that shows what your agents do
 - Menus and lists look like light glass, and small text is easier to read
+- The Infaix skills update themselves from GitHub when the app starts. You can turn that off in Settings, Skills
+- Fixed: Send stayed stuck after summarising a chat, and very long chats opened without their newest messages
+- Fixed: the agent can no longer damage files saved in an older text encoding, or replace a file it read only in part
+- Fixed: saved keys stayed as plain text on computers with many PowerShell modules
+- Fixed about fifty more bugs found in a review of the whole app
 
 ## 1.0.0
 

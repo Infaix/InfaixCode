@@ -38,7 +38,8 @@ let answered = true;
 function dpapi(action: "Protect" | "Unprotect", values: string[]): string[] | undefined {
   if (!isWindows() || !values.length) return isWindows() ? [] : undefined;
   const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe");
-  const script = `$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; while ($null -ne ($line = [Console]::In.ReadLine())) { [Console]::Out.WriteLine([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::${action}([Convert]::FromBase64String($line), $null, 'CurrentUser'))) }`;
+  // No command such as Add-Type: PowerShell looks for it in every installed module first, which can take minutes.
+  const script = `$ErrorActionPreference='Stop'; [void][Reflection.Assembly]::Load('System.Security, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a'); while ($null -ne ($line = [Console]::In.ReadLine())) { [Console]::Out.WriteLine([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::${action}([Convert]::FromBase64String($line), $null, 'CurrentUser'))) }`;
   const run = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", script], { input: `${values.join("\n")}\n`, encoding: "utf8", windowsHide: true, timeout: 20_000, env: Object.fromEntries(["SystemRoot", "windir", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP"].map((name) => [name, process.env[name]])) });
   answered = run.status !== null;
   const lines = (run.stdout ?? "").split(/\r?\n/).filter(Boolean);
@@ -59,8 +60,11 @@ function seal(value: string): string | undefined {
 /** Whether saved keys are encrypted on this computer. */
 export function secretsProtected(): boolean {
   if (!isWindows()) return false;
-  works ??= dpapi("Protect", ["dGVzdA=="]) !== undefined;
-  return works;
+  if (works !== undefined) return works;
+  const fine = dpapi("Protect", ["dGVzdA=="]) !== undefined;
+  // No answer says nothing about the next time.
+  if (answered) works = fine;
+  return fine;
 }
 
 /** Saves a value. False when it could only be kept in a plain file. */
@@ -103,7 +107,9 @@ export function deleteSecret(name: string): void {
 export function sealSecrets(): number {
   const all = load();
   const plain = Object.keys(all).filter((name) => !all[name].startsWith(SEALED));
-  const made = dpapi("Protect", plain.map((name) => Buffer.from(all[name], "utf8").toString("base64")));
+  const values = plain.map((name) => Buffer.from(all[name], "utf8").toString("base64"));
+  let made = dpapi("Protect", values);
+  if (!answered) made = dpapi("Protect", values);
   if (!made?.length) return 0;
   plain.forEach((name, at) => {
     opened.set(SEALED + made[at], all[name]);

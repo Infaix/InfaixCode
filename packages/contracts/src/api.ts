@@ -64,6 +64,8 @@ export interface Settings {
   instructions: boolean;
   /** Offer the built-in ECC subagents and commands. */
   ecc: boolean;
+  /** Take the newest Infaix skills from GitHub when an app starts. */
+  syncSkills: boolean;
   /** Automatic: the models to use, best first. */
   modelOrder: string[];
   /** How full a conversation may get, 0 to 1, before older parts are summarised. */
@@ -105,6 +107,7 @@ export const defaultSettings: Settings = {
   maxTurns: 12,
   instructions: true,
   ecc: true,
+  syncSkills: true,
   alwaysSkills: ["infaix-router", "using-superpowers", "ponytail"],
   modelOrder: [],
   compactAt: 0.85,

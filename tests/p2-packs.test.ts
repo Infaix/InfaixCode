@@ -8,7 +8,8 @@ import { defaultSettings } from "#contracts";
 import { getSecret, isWindows, listSecretNames, sealSecrets, secretsProtected, setSecret, writeJson } from "#platform";
 import { addPack, enablePack, listPacks, readArchive, readRepo, removePack } from "../apps/engine/src/packs.ts";
 import { expandCommand, loadCommands } from "../apps/engine/src/commands.ts";
-import { listSkills } from "../apps/engine/src/skills.ts";
+import { listSkills, findSkills, useSynced } from "../apps/engine/src/skills.ts";
+import { dropSynced, keepSkills, readSkills, skillSyncState, syncSkills } from "../apps/engine/src/skill-sync.ts";
 
 /** A small zip file, the way GitHub makes them: one folder with everything in it. */
 function zip(files: Record<string, string>): Buffer {
@@ -131,6 +132,69 @@ describe("extensions from GitHub", () => {
   it("has the skills that are always on", () => {
     const known = new Set(listSkills().map((row) => row.id));
     assert.deepEqual(defaultSettings.alwaysSkills.filter((id) => !known.has(id)), []);
+  });
+});
+
+describe("newer Infaix skills", () => {
+  const skill = (name: string) => `---\nname: ${name}\ndescription: about ${name}\n---\nText`;
+  const many = (extra: Record<string, string> = {}) => zip({
+    ...Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`k/skills/official/s${i}/SKILL.md`, skill(`s${i}`)])),
+    "k/skills/official/infaix-router/SKILL.md": skill("infaix-router"),
+    "k/skills/official/s1/references/more.md": "a guide",
+    "k/skills/official/s1/scripts/run.md": "no", "k/skills/official/s1/run.js": "no", "k/skills/quarantine/q/SKILL.md": skill("q"),
+    "k/registry/index.json": JSON.stringify({ skills: [{ id: "s1", tags: ["a11y"] }] }), "k/registry/synonyms.json": JSON.stringify({ a11y: ["wheelchair"] }),
+    ...extra,
+  });
+  it("replace the built-in ones, with their guides and search words, and nothing that runs", () => {
+    const files = readSkills(many());
+    assert.ok(files.has("official/s1/references/more.md"));
+    assert.ok(![...files.keys()].some((name) => /scripts|\.js$|quarantine/.test(name)));
+    keepSkills("c".repeat(40), files);
+    const ids = listSkills().map((row) => row.id);
+    assert.ok(ids.includes("s1") && ids.includes("using-superpowers") && !ids.includes("godot-csharp"), "one that is gone there is gone here");
+    assert.equal(skillSyncState().commit, "c".repeat(40));
+    assert.match(findSkills(listSkills(), "wheelchair").output, /- s1:/);
+    keepSkills("d".repeat(40), files);
+    const kept = () => fs.readdirSync(path.join(home, "extensions/infaix-skills")).sort();
+    assert.deepEqual(kept(), ["c".repeat(40), "current.json", "d".repeat(40)], "a working agent may still read the last one");
+    keepSkills("e".repeat(40), files);
+    assert.deepEqual(kept(), ["current.json", "d".repeat(40), "e".repeat(40)]);
+    keepSkills("d".repeat(40), files);
+  });
+  it("a version that looks wrong is refused and changes nothing", () => {
+    assert.throws(() => readSkills(zip({ "k/skills/official/a/SKILL.md": skill("a") })), /not complete/);
+    assert.throws(() => readSkills(many({ "k/skills/official/s2/note.md": "do \u202eevil" })), /hidden characters/);
+    assert.throws(() => readSkills(Buffer.from("nope")), /damaged/);
+    assert.throws(() => keepSkills("../../x", new Map()), /no version/);
+    assert.equal(skillSyncState().commit, "d".repeat(40));
+  });
+  it("come from GitHub, but not when it was switched off meanwhile", async () => {
+    const real = globalThis.fetch;
+    let onZip = () => {};
+    globalThis.fetch = (async (url: URL) => (String(url).includes("/commits/") ? Response.json({ sha: "f".repeat(40) }) : (onZip(), new Response(new Uint8Array(many()))))) as typeof fetch;
+    try {
+      dropSynced();
+      onZip = dropSynced;
+      assert.equal(await syncSkills(), false);
+      assert.equal(skillSyncState().synced, false);
+      onZip = () => {};
+      assert.equal(await syncSkills(), true);
+      assert.equal(skillSyncState().commit, "f".repeat(40));
+      assert.equal(await syncSkills(), false, "nothing newer");
+    } finally {
+      globalThis.fetch = real;
+    }
+  });
+  it("an updated app starts with its own again", () => {
+    const file = path.join(home, "extensions/infaix-skills/current.json");
+    writeJson(file, { ...JSON.parse(fs.readFileSync(file, "utf8")), with: "e".repeat(40) });
+    useSynced();
+    assert.equal(skillSyncState().synced, false);
+    keepSkills("d".repeat(40), readSkills(many()));
+    assert.equal(skillSyncState().synced, true);
+    dropSynced();
+    assert.equal(skillSyncState().synced, false, "switched off");
+    assert.ok(listSkills().some((row) => row.id === "godot-csharp"));
   });
 });
 

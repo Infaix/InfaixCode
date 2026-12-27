@@ -7,7 +7,7 @@ import { createHash, createPublicKey, verify } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { APP_ROOT, VERSION, dataPath, ensureDir, isAlive, isWindows, logPath, stopProcess, writeFileAtomic } from "#platform";
+import { APP_ROOT, VERSION, dataPath, ensureDir, isAlive, isWindows, logPath, stopProcess, waitFor, writeFileAtomic } from "#platform";
 import { answers, backup, recorded, stopEngine } from "./update.ts";
 import type { Report, UpdateState } from "./update.ts";
 
@@ -354,7 +354,7 @@ export async function release(app: string, report: Report, withBackup: boolean):
     const gate = recorded("gate.json");
     if (await answers(gate.port, "infaix-gate")) await stopProcess(gate.pid);
   }
-  if (answer === "stopped" || answer === "old") await endDictation(app);
+  if ((answer === "stopped" || answer === "old") && !(await endDictation(app))) return "working"; // still recording
   if (answer === "stopped" && withBackup) backup("install");
   return answer;
 }

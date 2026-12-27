@@ -432,9 +432,10 @@ impl Shell {
         let Some(session) = self.session.clone().filter(|_| !self.busy()) else {
             return self.toast("Wait until the agent has finished, then press it again.", Tone::Info);
         };
-        self.starting = true;
+        // Not "starting": no message of yours follows that would end it. The end of the run does.
+        self.running.insert(session.clone());
         self.set_status("summarising older messages");
-        self.send_cmd(Cmd::Side { method: "POST", path: format!("/v1/sessions/{session}/compact"), body: json!({ "model": self.selected_model() }), what: "compacted".into() });
+        self.send_cmd(Cmd::Side { method: "POST", path: format!("/v1/sessions/{session}/compact"), body: json!({ "model": self.selected_model() }), what: format!("compacted {session}") });
     }
 
     pub(crate) fn set_compact_at(&mut self, value: f64) {

@@ -17,12 +17,11 @@ export interface InfaixSettings {
 /** Parse a minimal YAML subset: nested maps (2-space indent), scalars, lists, comments.
  * ponytail: subset parser (no anchors/aliases), upgrade to full parser if DSL grows. */
 export function parseYamlSubset(text: string): unknown {
-  const lines = text.split("\n");
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map(withoutComment);
   const stack: Array<{ depth: number; key?: string; value: any }> = [{ depth: -1, value: {} }];
 
   for (let i = 0; i < lines.length; i++) {
-    // Strip comments.
-    const stripped = lines[i].replace(/#.*$/, "").trimRight();
+    const stripped = lines[i];
     if (!stripped) continue;
 
     const indent = stripped.length - stripped.trimLeft().length;
@@ -45,6 +44,14 @@ export function parseYamlSubset(text: string): unknown {
         }
       }
       const val = content.slice(2).trim();
+      // "- key: value" begins a map. Its other keys stand below the first one.
+      if (/^[A-Za-z_][\w-]*:(\s|$)/.test(val)) {
+        const row = {};
+        stack[stack.length - 1].value.push(row);
+        stack.push({ depth: indent, value: row });
+        lines[i--] = " ".repeat(content.length - content.slice(2).trimStart().length + indent) + val;
+        continue;
+      }
       stack[stack.length - 1].value.push(parseScalar(val));
       continue;
     }
@@ -60,7 +67,7 @@ export function parseYamlSubset(text: string): unknown {
       // Look ahead to decide if this is a list or map.
       let isArray = false;
       for (let j = i + 1; j < lines.length; j++) {
-        const nextLine = lines[j].replace(/#.*$/, "").trimRight();
+        const nextLine = lines[j];
         if (!nextLine) continue;
         const nextIndent = nextLine.length - nextLine.trimLeft().length;
         if (nextIndent <= indent) break;
@@ -83,6 +90,19 @@ export function parseYamlSubset(text: string): unknown {
   }
 
   return stack[0].value;
+}
+
+/** A # begins a comment only at the start or after a space, and never inside quotes. */
+function withoutComment(line: string): string {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const char = line[i];
+    if (quote) {
+      if (char === quote) quote = "";
+    } else if ((char === '"' || char === "'") && /^$|[\s[,{:-]/.test(line[i - 1] ?? "")) quote = char;
+    else if (char === "#" && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(0, i).trimEnd();
+  }
+  return line.trimEnd();
 }
 
 function parseScalar(val: string): unknown {
@@ -181,7 +201,7 @@ export function parseSettingsFile(file: string): InfaixSettings | undefined {
 
   let raw: unknown;
   if (ext === ".json") {
-    raw = JSON.parse(text);
+    raw = JSON.parse(text.replace(/^\uFEFF/, "")); // Notepad can put a mark in front
   } else if (ext === ".yaml" || ext === ".yml") {
     raw = parseYamlSubset(text);
   } else {

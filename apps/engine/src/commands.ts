@@ -215,7 +215,8 @@ export function expandArguments(template: string, args: string): string {
   for (let i = 0; i < args.length; i++) {
     const char = args[i];
 
-    if (!inQuotes && (char === '"' || char === "'")) {
+    // In the middle of a word it is an apostrophe.
+    if (!inQuotes && !current && (char === '"' || char === "'") && args.indexOf(char, i + 1) > 0) {
       inQuotes = true;
       quoteChar = char;
       continue;
@@ -241,19 +242,8 @@ export function expandArguments(template: string, args: string): string {
     positional.push(current);
   }
 
-  // Replace $ARGUMENTS
-  let result = template.replace(/\$ARGUMENTS/g, args);
-
-  // Replace $1..$9 (but not $10 or higher)
-  // Use negative lookahead to avoid matching $10, $11, etc.
-  for (let i = 1; i <= 9; i++) {
-    const placeholder = `$${i}`;
-    const value = positional[i - 1] || "";
-    // Match $i only when not followed by a digit
-    result = result.replace(new RegExp(`\\${placeholder}(?!\\d)`, "g"), value);
-  }
-
-  return result;
+  // All at once, so a "$1" in what you typed stays what you typed. "$10" is not "$1".
+  return template.replace(/\$ARGUMENTS|\$([1-9])(?!\d)/g, (_, at?: string) => (at ? (positional[Number(at) - 1] ?? "") : args));
 }
 
 /**

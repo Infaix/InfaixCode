@@ -168,7 +168,9 @@ export function writeKeysFileValue(envName: string, value: string): void {
   let text = "";
   try {
     text = fs.readFileSync(file, "utf8");
-  } catch {
+  } catch (err) {
+    // A file that is there but cannot be read now holds other keys.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     text = TEMPLATE;
   }
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);

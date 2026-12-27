@@ -7,14 +7,14 @@ import { Zip, dataPath, ensureDir, keepWhole, readJsonOrSetAside, writeFileAtomi
 import { download } from "./extensions.ts";
 import { parseFrontmatter } from "./skills.ts";
 
-const HOSTS = ["api.github.com", "codeload.github.com"];
+export const HOSTS = ["api.github.com", "codeload.github.com"];
 const MAX_ZIP = 60_000_000;
 const MAX_FILE = 200_000;
 const MAX_TOTAL = 8_000_000;
 const MAX_SKILLS = 400;
 const NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 /** What Windows takes as a file name. Its device names, such as "nul.txt", are none. */
-const fileName = (part: string) => /^[^<>:"|?*\\/\u0000-\u001f]{1,120}$/.test(part) && !/[. ]$/.test(part) && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part);
+export const fileName = (part: string) => /^[^<>:"|?*\\/\u0000-\u001f]{1,120}$/.test(part) && !/[. ]$/.test(part) && !/^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(part);
 /** Looked at at most, so an archive made to be slow is not. */
 const MAX_LOOKED = 1_500;
 
@@ -53,7 +53,7 @@ export function readRepo(text: string): string {
   return `${found[1]}/${found[2]}`;
 }
 
-async function api(route: string): Promise<Record<string, unknown>> {
+export async function api(route: string): Promise<Record<string, unknown>> {
   try {
     return JSON.parse((await download(`https://api.github.com${route}`, 4_000_000, HOSTS)).toString("utf8"));
   } catch (err) {

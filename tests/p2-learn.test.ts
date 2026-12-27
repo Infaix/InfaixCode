@@ -98,6 +98,18 @@ describe("skills", () => {
     assert.match(findSkills(listSkills(), "how to do it").output, /few words/);
   });
 
+  it("built-in ones are also found by other names, and the guides they point to can be read", () => {
+    const all = listSkills();
+    assert.match(findSkills(all, "a11y").output, /accessibility/);
+    assert.match(findSkills(all, "bpy").output, /blender-pipeline/);
+    assert.match(findSkills(all, "constructor").output, /No skill|load_skill/);
+    const missing: string[] = [];
+    for (const skill of all.filter((row) => row.source === "official" || row.source === "third-party")) {
+      for (const [, file] of fs.readFileSync(path.join(skill.dir, "SKILL.md"), "utf8").matchAll(/\]\((references?\/[\w./-]+\.md)/g)) if (!loadSkill(all, { id: skill.id, file }).ok) missing.push(`${skill.id} ${file}`);
+    }
+    assert.deepEqual(missing, []);
+  });
+
   it("written by the agent wait for a yes, and never replace one of yours", () => {
     const mine = path.join(home, "skills", "mine");
     fs.mkdirSync(mine, { recursive: true });

@@ -1,3 +1,4 @@
+import { periodStarts } from "./registry.ts";
 import { policyPath, readJson } from "#platform";
 import type { DatabaseSync } from "node:sqlite";
 
@@ -34,8 +35,8 @@ export function checkBudget(
       if (spent + reserved + estimatedUsd > routeBudgetUsd) return { allowed: false, reason: "route budget slice would be exceeded" };
     }
     if (!policy.allowPaid) return { allowed: false, reason: "paid use is disabled in policy.json" };
-    const today = new Date().toISOString().slice(0, 10);
-    const daySpent = sum(db, "SELECT SUM(cost_usd) AS value FROM usage WHERE ts LIKE ?", `${today}%`);
+    // Your day, the same one the app shows as "today".
+    const daySpent = sum(db, "SELECT SUM(cost_usd) AS value FROM usage WHERE ts >= ?", periodStarts().today);
     // Every session's pending requests count: subagents run at the same time in sessions of their own.
     // No date filter: a request that began before midnight is still running and will be booked today.
     const dayReserved = sum(db, "SELECT SUM(est_cost) AS value FROM reservations");

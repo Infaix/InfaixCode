@@ -76,7 +76,7 @@ function matchesPattern(matcher: string | undefined, toolName: string | undefine
   if (!toolName) return false;
   // Anchored regex: ^...$
   try {
-    const regex = new RegExp(`^${matcher}$`);
+    const regex = new RegExp(`^(?:${matcher})$`);
     return regex.test(toolName);
   } catch {
     return false;

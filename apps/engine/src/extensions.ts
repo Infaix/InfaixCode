@@ -436,9 +436,13 @@ export class Extensions {
       throw bad(`${row.title} has no colour themes or snippets, so there is nothing it can add here.${has.unused.includes("its own program") ? " Its own program only runs inside VS Code." : ""}`);
     }
     const dir = this.folder(id);
+    // The new one is complete before the old one goes.
+    const fresh = `${dir}.new`;
+    fs.rmSync(fresh, { recursive: true, force: true });
+    ensureDir(fresh);
+    for (const [file, text] of write) writeFileAtomic(path.join(fresh, file), text);
     fs.rmSync(dir, { recursive: true, force: true });
-    ensureDir(dir);
-    for (const [file, text] of write) writeFileAtomic(path.join(dir, file), text);
+    fs.renameSync(fresh, dir);
     this.all = [...this.all.filter((other) => other.id !== id), row].sort((a, b) => a.title.localeCompare(b.title));
     this.save();
     return row;

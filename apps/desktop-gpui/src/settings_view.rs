@@ -420,6 +420,7 @@ impl Shell {
                             })),
                         ),
                     })
+                    .child(self.skill_sync_row(t, cx))
                     .child(self.setting_row(
                         t,
                         "Keep these for new sessions",

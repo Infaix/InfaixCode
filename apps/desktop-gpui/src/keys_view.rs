@@ -180,9 +180,22 @@ impl Shell {
             ("mine-kept", Err(err)) => self.toast(format!("Favourites are not shared with the command line yet: {err}"), Tone::Danger),
             ("settings", Err(err)) => self.toast(format!("The setting was not saved: {err}"), Tone::Danger),
             ("compacted", Err(err)) => {
-                self.starting = false;
-                self.fail_note(format!("The conversation was not summarised. {err}"));
+                self.running.remove(&kind);
+                let said = format!("The conversation was not summarised. {err}");
+                if self.session.as_deref() == Some(&kind) { self.fail_note(said) } else { self.toast(said, Tone::Danger) }
             }
+            ("skill-switch", Ok(_)) => self.ask_skill_sync(),
+            ("skill-switch", Err(err)) => {
+                self.toast(format!("The setting was not saved: {err}"), Tone::Danger);
+                self.ask_skill_sync();
+            }
+            ("skill-sync", Ok(body)) => {
+                if body["isNew"].as_bool() == Some(false) {
+                    self.toast("You have the newest Infaix skills", Tone::Ok);
+                }
+                self.skill_sync = Some(body);
+            }
+            ("skill-sync", Err(err)) if kind == "now" => self.toast(err, Tone::Danger),
             ("plans", Ok(body)) => {
                 let row = |row: &Value| Some((row["kind"].as_str()?.to_string(), (row["id"].as_str()?.to_string(), row["plan"].as_bool().unwrap_or(false))));
                 self.keys.plans = body.as_array().into_iter().flatten().filter(|row| row["planAllowed"].as_bool() == Some(true)).filter_map(row).collect();

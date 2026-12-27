@@ -133,8 +133,10 @@ export async function bringBack(session: unknown): Promise<{ done: string; files
     const files = (await readOk(copy.dir, "diff-tree", "-r", "--name-only", "-z", "--no-renames", copy.tree, now)).split("\0").filter(Boolean);
     if (!files.length) throw conflict("This agent has changed nothing yet");
     // Through a file: other text encodings and pictures would not survive being read as text here.
-    await run(copy.dir, "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", `--output=${patchOf(copy)}`, copy.tree, now);
-    await apply(copy, false, "Nothing was brought in, because some of these files have changed in your project since the copy was made");
+    await run(copy.dir, "diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", `--output=${patchOf(copy)}.next`, copy.tree, now);
+    // The last one stays until this one is in: it is needed for an undo.
+    await apply(copy, `${patchOf(copy)}.next`, false, "Nothing was brought in, because some of these files have changed in your project since the copy was made");
+    fs.renameSync(`${patchOf(copy)}.next`, patchOf(copy));
     save((rows) => rows.map((row) => (row.session === copy.session ? { ...row, tree: now, before: copy.tree } : row)));
     return { done: `Brought in ${files.length} ${files.length === 1 ? "file" : "files"}`, files };
   });
@@ -145,14 +147,14 @@ export async function takeBack(session: unknown): Promise<{ done: string }> {
   return inTurn(find(session).top, async () => {
     const copy = find(session);
     if (copy.before === undefined) throw conflict("There is nothing to undo");
-    await apply(copy, true, "Nothing was undone, because some of these files have changed since");
+    await apply(copy, patchOf(copy), true, "Nothing was undone, because some of these files have changed since");
     save((rows) => rows.map((row) => (row.session === copy.session ? { ...row, tree: copy.before!, before: undefined } : row)));
     return { done: "Taken out again. The changes are still in the agent's copy." };
   });
 }
 
-async function apply(copy: Copy, back: boolean, sorry: string): Promise<void> {
-  const ran = await start("git", copy.top, [...ALWAYS, "apply", "--binary", "--whitespace=nowarn", ...(back ? ["--reverse"] : []), patchOf(copy)], { ms: WRITE_MS, reading: false });
+async function apply(copy: Copy, patch: string, back: boolean, sorry: string): Promise<void> {
+  const ran = await start("git", copy.top, [...ALWAYS, "apply", "--binary", "--whitespace=nowarn", ...(back ? ["--reverse"] : []), patch], { ms: WRITE_MS, reading: false });
   if (ran.code === 0) return;
   const names = [...new Set([...ran.err.matchAll(/^error: (?:patch failed: )?(.+?)(?::\d+$|: .*$)/gm)].map((found) => found[1]))].slice(0, 5);
   throw conflict(names.length ? `${sorry}: ${names.join(", ")}` : failure(ran).message);

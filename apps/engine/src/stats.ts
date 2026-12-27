@@ -204,6 +204,11 @@ export async function stopStats(): Promise<void> {
 }
 
 export async function setSource(id: unknown, on: unknown): Promise<void> {
+  if (on !== true) {
+    // It may be in the middle of reading just that one. Before the settings are read: they can change while this waits.
+    await reading?.worker.terminate();
+    reading = undefined;
+  }
   const now = settings();
   if (id === "all") {
     for (const source of SOURCES) if (!source.no && source.folders().some((dir) => fs.existsSync(dir))) now.sources[source.id] = on === true;
@@ -213,9 +218,6 @@ export async function setSource(id: unknown, on: unknown): Promise<void> {
   }
   now.asked = true;
   if (on !== true) {
-    // It may be in the middle of reading just that one.
-    await reading?.worker.terminate();
-    reading = undefined;
     for (const source of SOURCES) if (id === "all" || id === source.id) forgetSource(stats(), source.id);
   }
   save(now);

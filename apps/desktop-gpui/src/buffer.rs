@@ -273,13 +273,18 @@ impl Buffer {
     }
 
     pub fn select_all_matches(&mut self) {
-        for _ in 0..1000 {
-            let before = self.extra.len();
-            self.add_next();
-            if self.extra.len() == before && !self.selection().is_empty() {
-                break;
-            }
+        if self.selection().is_empty() {
+            let word = self.word_at(self.cursor);
+            (self.anchor, self.cursor) = (word.start, word.end);
         }
+        let needle = self.selected_text();
+        if needle.is_empty() {
+            return;
+        }
+        let (main, len) = (self.selection().start, needle.chars().count());
+        let text = self.rope.to_string();
+        let places = text.match_indices(needle.as_str()).map(|(byte, _)| self.rope.byte_to_char(byte));
+        self.extra = places.filter(|at| *at + len <= main || *at >= main + len).take(1000).map(|at| (at, at + len)).collect();
     }
 
     /// One more cursor on the line above or below the outermost one.
@@ -643,13 +648,17 @@ impl Buffer {
         self.rope.insert(at, inserted);
         if !self.stops.is_empty() {
             let (end, added) = (at + removed, inserted.chars().count());
-            for stop in &mut self.stops {
+            self.stops.retain_mut(|stop| {
                 if end <= stop.start && !(at == stop.start && removed == 0) {
                     *stop = stop.start - removed + added..stop.end - removed + added;
                 } else if at >= stop.start && end <= stop.end {
                     stop.end = stop.end - removed + added;
+                } else if at < stop.end {
+                    // Its edge is gone, so there is no place left to go to.
+                    return false;
                 }
-            }
+                true
+            });
         }
         self.changes.push(LineChange { first, removed: gone, added: inserted.matches('\n').count() });
     }
@@ -895,9 +904,19 @@ impl Buffer {
         found
     }
 
-    /// Several replacements as one step, last one first. The cursor stays on its line.
+    /// Several replacements as one step, last one first. The cursor stays at the same text; where that text itself was
+    /// replaced, on its line.
     pub fn replace_many(&mut self, edits: &[(Range<usize>, String)]) {
         let place = self.place(self.cursor);
+        let mut moved = Some(self.cursor);
+        for (range, text) in edits {
+            if range.start < self.cursor && self.cursor < range.end {
+                moved = None;
+            } else if range.end <= self.cursor && !(range.is_empty() && range.start == self.cursor) {
+                let added = text.replace("\r\n", "\n").chars().count();
+                moved = moved.map(|at| (at + added).saturating_sub(range.len()));
+            }
+        }
         self.together(|this| {
             for (range, text) in edits {
                 let text = text.replace("\r\n", "\n");
@@ -905,7 +924,7 @@ impl Buffer {
                 this.edit(range.clone(), &text, (end, end), false);
             }
         });
-        let at = self.at(place.0, place.1);
+        let at = moved.map_or_else(|| self.at(place.0, place.1), |at| at.min(self.rope.len_chars()));
         (self.anchor, self.cursor) = (at, at);
     }
 
@@ -1214,4 +1233,36 @@ mod tests {
         b.replace(None, "x\ny\nz\n");
         assert_eq!(b.changes, vec![LineChange { first: 1, removed: 1, added: 3 }]);
     }
+
+    #[test]
+    fn one_key_puts_a_cursor_at_every_place() {
+        let mut b = Buffer::new("foo bar\nfoo é foo\n");
+        b.select(1, 1);
+        b.select_all_matches();
+        let mut starts: Vec<usize> = b.carets().iter().map(|(a, c)| *a.min(c)).collect();
+        starts.sort();
+        assert_eq!(starts, [0, 8, 14]);
+    }
+
+    #[test]
+    fn formatting_leaves_the_cursor_at_the_same_text() {
+        let mut b = Buffer::new("a\nb\nhere\n");
+        b.select(5, 5);
+        b.replace_many(&[(0..1, "one\ntwo\nthree".into())]);
+        assert_eq!(b.rope.slice(b.cursor()..).to_string(), "ere\n");
+        // All of it replaced at once: the line is the best guess.
+        let mut b = Buffer::new("a\nb\nhere\n");
+        b.select(5, 5);
+        b.replace_many(&[(0..9, "a\nb\n  here\n".into())]);
+        assert_eq!(b.place(b.cursor()).0, 2);
+    }
+
+    #[test]
+    fn a_half_deleted_snippet_place_is_forgotten() {
+        let mut b = Buffer::new("abcdefgh");
+        b.stops = vec![4..6, 7..8];
+        b.replace(Some(2..5), "");
+        assert_eq!(b.stops, [4..5]);
+    }
+
 }

@@ -171,12 +171,18 @@ export function mentionProjectFiles(root: string, query: string, limit = MAX_MEN
   const realRoot = requireRoot(root);
   const needle = query.replace(/^@/, "").replace(/\\/g, "/").toLowerCase();
   const found: string[] = [];
-  walk(realRoot, realRoot, needle, found, limit, 0);
+  walk(realRoot, realRoot, needle, found, limit, 0, { left: MAX_WALKED, until: Date.now() + WALK_MS });
   return found;
 }
 
-function walk(realRoot: string, dir: string, needle: string, found: string[], limit: number, depth: number): void {
-  if (found.length >= limit || depth > 8) return;
+/** Searching for a name runs while you type, and holds up everything else the engine does. */
+const MAX_WALKED = 40_000;
+const WALK_MS = 250;
+/** Made by tools, and huge. Nobody mentions a file in there. */
+const BUILT = new Set(["target", "dist", "build", "out", ".next", ".venv", "venv", "__pycache__", ".cache", "vendor"]);
+
+function walk(realRoot: string, dir: string, needle: string, found: string[], limit: number, depth: number, budget: { left: number; until: number }): void {
+  if (found.length >= limit || depth > 8 || budget.left <= 0 || Date.now() > budget.until) return;
   let entries: fs.Dirent[] = [];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -184,9 +190,11 @@ function walk(realRoot: string, dir: string, needle: string, found: string[], li
     return;
   }
   for (const entry of entries) {
-    if (found.length >= limit) return;
-    if (SKIP_DIRS.has(entry.name)) continue;
+    if (found.length >= limit || budget.left-- <= 0) return;
+    if (SKIP_DIRS.has(entry.name) || (entry.isDirectory() && BUILT.has(entry.name) && !needle.includes(entry.name))) continue;
     const abs = path.join(dir, entry.name);
+    // Finding out where it really is takes long, so only for what can be shown.
+    if (entry.isFile() && needle && !toPosix(path.relative(realRoot, abs)).toLowerCase().includes(needle)) continue;
     let resolved: string;
     try {
       resolved = resolveWithin(realRoot, abs);
@@ -195,7 +203,7 @@ function walk(realRoot: string, dir: string, needle: string, found: string[], li
     }
     const rel = toPosix(path.relative(realRoot, resolved));
     if (entry.isDirectory()) {
-      walk(realRoot, resolved, needle, found, limit, depth + 1);
+      walk(realRoot, resolved, needle, found, limit, depth + 1, budget);
       continue;
     }
     if (!needle || rel.toLowerCase().includes(needle)) found.push(rel);

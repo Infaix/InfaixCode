@@ -255,7 +255,7 @@ async function handleSessionExtras(
   }
   if (action === "command" && req.method === "POST") {
     if (!project) throw new ApiError(ErrorCodes.BAD_REQUEST, "session has no project");
-    if (getRun(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+    if (ctx.working(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
     const body = await ctx.readBody(req);
     const name = typeof body.name === "string" ? body.name.replace(/^\//, "") : "";
     await builtinsReady();
@@ -475,6 +475,8 @@ export interface HarnessRouteContext {
   /** Start a normal agent turn (custom commands). */
   startTurn: (sessionId: string, input: { text: string; model?: unknown; allowedTools?: unknown }) => Promise<void>;
   getSettings: () => Settings;
+  /** A run is active, or a message is being prepared for one. */
+  working: (sessionId: string) => boolean;
 }
 
 export async function handleHarnessRoute(
@@ -553,7 +555,7 @@ export async function handleHarnessRoute(
     return true;
   }
   if (action === "rewind" && req.method === "POST") {
-    if (getRun(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "abort the active run before rewinding", 409);
+    if (ctx.working(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "abort the active run before rewinding", 409);
     const body = await ctx.readBody(req);
     const scope = body.scope === "code" || body.scope === "conversation" ? body.scope : "both";
     const checkpointId = typeof body.checkpointId === "string" ? body.checkpointId : "";
@@ -563,11 +565,11 @@ export async function handleHarnessRoute(
     if (!project) throw new ApiError(ErrorCodes.BAD_REQUEST, "session has no project to rewind");
     const result = rewind(db, checkpointBlobDir(), checkpointId, scope, project.rootPath);
     ctx.broadcast(createEvent("session.rewound", { checkpointId, scope, ...result }, { sessionId }));
-    sendJson(res, 200, { ...result, note: result.bashSideEffects ? "shell commands ran after this point; their side effects were not undone" : undefined });
+    sendJson(res, 200, { ...result, note: [result.bashSideEffects ? "shell commands ran after this point; their side effects were not undone" : "", result.damaged?.length ? `left as they are, because their saved copy is damaged: ${result.damaged.map((file) => path.basename(file)).join(", ")}` : ""].filter(Boolean).join(". ") || undefined });
     return true;
   }
   if (action === "compact" && req.method === "POST") {
-    if (getRun(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
+    if (ctx.working(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "a run is already active for this session", 409);
     const body = await ctx.readBody(req);
     await ctx.startCompaction(sessionId, typeof body.focus === "string" ? body.focus : undefined, typeof body.model === "string" && body.model ? body.model : undefined);
     sendJson(res, 202, { sessionId, accepted: true });

@@ -45,15 +45,33 @@ function fileHash(content: Buffer): string {
   return crypto.createHash("sha256").update(content).digest("hex");
 }
 
+/** A saved copy, or undefined when it is missing or not whole. */
+function readBlob(blobPath: string, sha: string): Buffer | undefined {
+  try {
+    const content = fs.readFileSync(blobPath);
+    return fileHash(content) === sha ? content : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Copy a file's current bytes into the content-addressed blob store (no DB). Missing file → existed=false. */
 export function writeBlob(blobDir: string, absPath: string): { blobSha: string | null; existed: boolean } {
   if (!fs.existsSync(absPath)) return { blobSha: null, existed: false };
   const content = fs.readFileSync(absPath);
   const blobSha = fileHash(content);
   const blobPath = path.join(blobDir, blobSha);
-  if (!fs.existsSync(blobPath)) {
+  // One that was cut off, by a full disk for example, is written again.
+  if (!readBlob(blobPath, blobSha)) {
     fs.mkdirSync(blobDir, { mode: 0o700, recursive: true });
-    fs.writeFileSync(blobPath, content, { mode: 0o600 });
+    const fresh = `${blobPath}.${process.pid}.new`;
+    try {
+      fs.writeFileSync(fresh, content, { mode: 0o600 });
+      fs.renameSync(fresh, blobPath);
+    } catch (err) {
+      fs.rmSync(fresh, { force: true });
+      throw err;
+    }
   }
   return { blobSha, existed: true };
 }
@@ -117,7 +135,7 @@ function insideRoot(root: string, target: string): boolean {
   }
   const real = path.join(fs.realpathSync(existing), ...tail);
   const rel = path.relative(fs.realpathSync(root), real);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 export function restoreCode(
@@ -125,15 +143,17 @@ export function restoreCode(
   blobDir: string,
   checkpointId: string,
   root?: string,
-): { restored: string[]; deleted: string[] } {
+): { restored: string[]; deleted: string[]; damaged: string[] } {
   const restored: string[] = [];
   const deleted: string[] = [];
+  /** Left as they are, because the saved copy is missing or not whole. */
+  const damaged: string[] = [];
 
   // Get checkpoint's session and event
   const checkpoint = db
     .prepare("SELECT session_id, event_id FROM checkpoints WHERE id = ?")
     .get(checkpointId) as { session_id: string; event_id: string } | undefined;
-  if (!checkpoint) return { restored, deleted };
+  if (!checkpoint) return { restored, deleted, damaged };
 
   // Every file touched in this turn or any later turn of the session
   const checkpointFiles = db
@@ -163,14 +183,12 @@ export function restoreCode(
     if (root && !insideRoot(root, absPath)) continue;
     if (laterSnapshots.existed === 1 && laterSnapshots.blob_sha) {
       // Restore from blob
-      const blobPath = path.join(blobDir, laterSnapshots.blob_sha);
-      if (fs.existsSync(blobPath)) {
-        const dir = path.dirname(absPath);
-        fs.mkdirSync(dir, { recursive: true });
-        const content = fs.readFileSync(blobPath);
+      const content = readBlob(path.join(blobDir, laterSnapshots.blob_sha), laterSnapshots.blob_sha);
+      if (content) {
+        fs.mkdirSync(path.dirname(absPath), { recursive: true });
         fs.writeFileSync(absPath, content);
         restored.push(absPath);
-      }
+      } else damaged.push(absPath);
     } else if (laterSnapshots.existed === 0) {
       // Delete file
       if (fs.existsSync(absPath)) {
@@ -180,7 +198,7 @@ export function restoreCode(
     }
   }
 
-  return { restored, deleted };
+  return { restored, deleted, damaged };
 }
 
 export function truncateEventsAfter(
@@ -230,6 +248,7 @@ export function rewind(
 ): {
   restored: string[];
   deleted: string[];
+  damaged?: string[];
   eventsRemoved: number;
   bashSideEffects: boolean;
 } {
@@ -242,6 +261,7 @@ export function rewind(
     return { restored: [], deleted: [], eventsRemoved: 0, bashSideEffects: false };
   }
 
+  let damaged: string[] = [];
   let restored: string[] = [];
   let deleted: string[] = [];
   let eventsRemoved = 0;
@@ -250,6 +270,7 @@ export function rewind(
   if (scope === "code" || scope === "both") {
     const result = restoreCode(db, blobDir, checkpointId, root);
     restored = result.restored;
+    damaged = result.damaged;
     deleted = result.deleted;
   }
 
@@ -263,7 +284,7 @@ export function rewind(
     db.prepare("DELETE FROM checkpoints WHERE id = ?").run(checkpointId);
   }
 
-  return { restored, deleted, eventsRemoved, bashSideEffects };
+  return { restored, deleted, damaged, eventsRemoved, bashSideEffects };
 }
 
 const CHANGE_TEXT_CAP = 120_000;

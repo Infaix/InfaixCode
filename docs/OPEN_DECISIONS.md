@@ -257,6 +257,15 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 
 ---
 
+### OD-43 — Newer skills from GitHub at every start
+- **Issue:** Cedric asked on 2026-12-27 for the app to update the Infaix skills and to sync them on launch.
+- **What was built:** when an app or the command line connects, at most every half hour, the engine asks GitHub for the newest commit of `Infaix/Skills` and takes its text (`SKILL.md`, guides, licences, search words) into `~/.infaix/extensions/infaix-skills`. Scripts and quarantine stay out. A version with hidden characters, or one that is not complete, is refused and the old one stays. On by default, with a switch in Settings, Skills.
+- **Risk:** who can push to `Infaix/Skills` changes what agents are told on every computer that runs InfaixCode, within half an hour and without a review. The router skill is even part of every message. Skills get no rights of their own, so an agent still asks as before. Protect that repository like this one: two-factor login and a protected main branch.
+- **Options:** (a) keep as built; (b) take only tagged versions of Infaix/Skills; (c) ask before each new version.
+- **Recommendation:** (a) now, (b) before the public gets it. **Status:** open.
+
+---
+
 ### OD-42 — Shared model choices, and the mouse in the command line
 - **Issue:** Cedric asked on 2026-12-26 for the command line to share its models with the app and to have clickable lists.
 - **What was built:** favourites and recent models live in the engine's settings (`GET/POST /v1/models/mine`). Each app adds what it knew before, once. The command line takes the mouse while it is open, so marking text needs Shift or `/mouse off`. A click never answers a request for permission.

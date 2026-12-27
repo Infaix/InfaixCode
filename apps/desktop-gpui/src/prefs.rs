@@ -180,8 +180,22 @@ impl Prefs {
     /// are used, so the next save never destroys it.
     pub fn load() -> (Self, Option<String>) {
         let Some(path) = file() else { return ({ let mut p = Self::default(); p.clamp(); p }, None) };
-        let Ok(text) = std::fs::read_to_string(&path) else { return ({ let mut p = Self::default(); p.clamp(); p }, None) };
-        match serde_json::from_str::<Prefs>(&text) {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                let mut fresh = Self::default();
+                fresh.clamp();
+                // No file yet is normal. One that is there but unreadable must not be written over without a copy.
+                let said = (err.kind() != std::io::ErrorKind::NotFound).then(|| {
+                    let bad = path.with_extension("json.bad");
+                    let _ = std::fs::copy(&path, &bad);
+                    format!("Settings file could not be read ({err}); a copy was kept at {}", bad.display())
+                });
+                return (fresh, said);
+            }
+        };
+        let text = text.trim_start_matches('\u{feff}');
+        match serde_json::from_str::<Prefs>(text) {
             Ok(mut prefs) => {
                 prefs.clamp();
                 (prefs, None)

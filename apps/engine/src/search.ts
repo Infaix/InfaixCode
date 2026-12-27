@@ -280,12 +280,18 @@ export function makeFolder(root: unknown, name: unknown): { path: string } {
   return { path: relative };
 }
 
+function sameFile(a: string, b: string): boolean {
+  if (a.toLowerCase() !== b.toLowerCase()) return false;
+  const [one, two] = [a, b].map((file) => fs.lstatSync(file, { bigint: true }));
+  return one.ino === two.ino && one.dev === two.dev;
+}
+
 export function moveFile(root: unknown, from: unknown, to: unknown): { path: string } {
   const old = place(root, from);
   const next = place(root, to);
   if (!fs.existsSync(old.target)) throw bad("the file is gone", 409);
-  // On Windows a.txt and A.txt are the same file, and renaming one to the other is fine.
-  if (fs.existsSync(next.target) && old.target.toLowerCase() !== next.target.toLowerCase()) throw bad("something with that name is already there", 409);
+  // On Windows and most Macs a.txt and A.txt are the same file, and renaming one to the other is fine.
+  if (fs.existsSync(next.target) && !sameFile(old.target, next.target)) throw bad("something with that name is already there", 409);
   if (next.target.startsWith(old.target + path.sep)) throw bad("a folder cannot move into itself");
   ensureDir(path.dirname(next.target));
   // Not next.target: that has the old spelling when only capitals change.

@@ -39,6 +39,7 @@ import { abortRun as abortSessionRun, anyRun, decideToolApproval, getRun, startR
 import { hasCopy } from "./copies.ts";
 import { TEMPLATES } from "./templates.ts";
 import { assertModeAllowed, checkpointBlobDir, checkpointForTurn, cutOffNotice, engineHook, readTrusted, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
+import { dropSynced, skillSyncState, syncOnLaunch, syncSkills } from "./skill-sync.ts";
 import { MAX_PINNED, builtinsReady, listSkills, pinnedSkillText, skillBody } from "./skills.ts";
 import { McpHub } from "./mcp.ts";
 import { Team } from "./team.ts";
@@ -432,6 +433,12 @@ export function missionsFor(state: EngineState): MissionRunner {
 
 /** Sessions whose turn is being prepared (hooks, route token) but not yet handed to the supervisor. */
 const startingTurns = new Set<string>();
+/** Of those, the ones you stopped before the agent was running. */
+const stoppedEarly = new Set<string>();
+
+function goOnUnlessStopped(sessionId: string): void {
+  if (stoppedEarly.has(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "Stopped before the agent started", 409, { reason: "stopped" });
+}
 
 /** Skills that are always on need about 3000 tokens. A model with less room than this is better off without them. */
 const ALWAYS_NEEDS = 32_000;
@@ -475,6 +482,7 @@ export async function startTurn(state: EngineState, sessionId: string, input: Tu
     await prepareAndStartTurn(state, sessionId, session, input);
   } finally {
     startingTurns.delete(sessionId);
+    stoppedEarly.delete(sessionId);
   }
 }
 
@@ -534,6 +542,7 @@ async function prepareAndStartTurn(
     if (allowedTools) throw new ApiError(ErrorCodes.BAD_REQUEST, "This limits which tools may be used, and another agent cannot promise that. Choose a model");
     const agent = agentFor(model, settings, mode, prepared.trusted);
     agent.resume = ownConversation(state, sessionId, agent.id);
+    goOnUnlessStopped(sessionId);
     const userEvent = createEvent("message.user", { text, agent: agent.id, ...skillsUsed }, { sessionId, projectId: project?.id });
     state.broadcast(userEvent);
     asked = userEvent.id;
@@ -553,6 +562,7 @@ async function prepareAndStartTurn(
   const background = !allowedTools && mode !== "plan";
   const own = allowedTools ? [] : ownTools({ watched: !input.onSettled, skills: skillsFor(state, projectRoot, prepared.trusted), notes: Boolean(project) && mode !== "plan", background, draft: input.draft });
   await startWithRoute(state, sessionId, model, ({ token: routeToken, model: first, contextLimit }) => {
+    goOnUnlessStopped(sessionId);
     // Only now: a message that no model can take must not stay in the history without an answer.
     const always = allowedTools || (contextLimit ?? 0) < ALWAYS_NEEDS ? [] : settings.alwaysSkills;
     const userEvent = createEvent("message.user", { text, model: first, ...(model === AUTO ? { auto: true } : {}), ...skillsUsed, ...(always.length ? { always } : {}) }, { sessionId, projectId: project?.id });
@@ -843,6 +853,7 @@ export function createHandler(state: EngineState) {
         // "now" asks for what happens from here on, without the past.
         if (since !== "now") for (const event of listEvents(state.db, { since, limit: 1000 })) write(event);
         state.listeners.add(write);
+        syncOnLaunch(getSettings(state.db).syncSkills, () => state.broadcast(createEvent("skills.synced", { commit: skillSyncState().commit }, {})));
         const ping = setInterval(() => {
           if (!closed) {
             try {
@@ -989,6 +1000,7 @@ export function createHandler(state: EngineState) {
         sendJson,
         startTurn: (sessionId: string, input: TurnInput) => startTurn(state, sessionId, input),
         getSettings: () => getSettings(state.db),
+        working: (sessionId: string) => Boolean(getRun(sessionId)) || startingTurns.has(sessionId),
         startCompaction: async (sessionId: string, focus?: string, wanted?: string) => {
           const session = getSession(state.db, sessionId);
           const project = session?.projectId ? getProject(state.db, session.projectId) : undefined;
@@ -1000,7 +1012,7 @@ export function createHandler(state: EngineState) {
           if (isAgentRoute(model)) throw new ApiError(ErrorCodes.BAD_REQUEST, "This agent looks after its own memory. There is nothing to summarise here");
           // Reserved like a message, so that one sent at the same moment is refused before it is stored.
           startingTurns.add(sessionId);
-          await startWithRoute(state, sessionId, model, ({ token: routeToken, model }) => ({
+          await startWithRoute(state, sessionId, model, ({ token: routeToken, model }) => (goOnUnlessStopped(sessionId), {
             type: "run",
             sessionId,
             projectId: project?.id,
@@ -1015,7 +1027,7 @@ export function createHandler(state: EngineState) {
             instructions: prepared.instructions,
             hooks: prepared.hooks,
             compactOnly: { focus },
-          })).finally(() => startingTurns.delete(sessionId));
+          })).finally(() => (startingTurns.delete(sessionId), stoppedEarly.delete(sessionId)));
         },
       };
       if (await handleHarnessRoute(harnessCtx, req, res, url)) return;
@@ -1056,7 +1068,7 @@ export function createHandler(state: EngineState) {
         }
         if (action === "transcript" && req.method === "GET") {
           const cursor = url.searchParams.get("cursor") ?? undefined;
-          const events = listEvents(state.db, { sessionId, since: cursor, limit: 2000 });
+          const events = listEvents(state.db, { sessionId, since: cursor, limit: 2000, newest: !cursor });
           sendJson(res, 200, { session, events });
           return;
         }
@@ -1065,7 +1077,9 @@ export function createHandler(state: EngineState) {
           return;
         }
         if (action === "abort" && req.method === "POST") {
-          const aborted = abortSessionRun(depsFor(state), sessionId);
+          const starting = !getRun(sessionId) && startingTurns.has(sessionId);
+          if (starting) stoppedEarly.add(sessionId);
+          const aborted = abortSessionRun(depsFor(state), sessionId) || starting;
           sendJson(res, 200, { ok: true, aborted });
           return;
         }
@@ -1096,6 +1110,16 @@ export function createHandler(state: EngineState) {
         }
       }
 
+      if (pathname === "/v1/skills/sync" && req.method === "GET") {
+        sendJson(res, 200, { ...skillSyncState(), on: getSettings(state.db).syncSkills });
+        return;
+      }
+      if (pathname === "/v1/skills/sync" && req.method === "POST") {
+        const isNew = await syncSkills();
+        if (isNew) state.broadcast(createEvent("skills.synced", { commit: skillSyncState().commit }, {}));
+        sendJson(res, 200, { ...skillSyncState(), on: getSettings(state.db).syncSkills, isNew });
+        return;
+      }
       if (pathname === "/v1/skills" && req.method === "GET") {
         const root = url.searchParams.get("root") ?? "";
         await builtinsReady();
@@ -1351,6 +1375,10 @@ export function createHandler(state: EngineState) {
         if (typeof body.maxTurns === "number") patch.maxTurns = Math.min(Math.max(Math.floor(body.maxTurns), 1), 50);
         if (typeof body.instructions === "boolean") patch.instructions = body.instructions;
         if (typeof body.ecc === "boolean") patch.ecc = body.ecc;
+        if (typeof body.syncSkills === "boolean") {
+          patch.syncSkills = body.syncSkills;
+          if (!body.syncSkills) dropSynced();
+        }
         if (Array.isArray(body.alwaysSkills)) patch.alwaysSkills = [...new Set(body.alwaysSkills.filter((id): id is string => typeof id === "string" && id.length < 200))].slice(0, MAX_PINNED);
         if (typeof body.checks === "boolean") patch.checks = body.checks;
         if (typeof body.box === "boolean") patch.box = body.box;

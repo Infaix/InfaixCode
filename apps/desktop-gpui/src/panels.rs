@@ -1034,7 +1034,7 @@ impl Shell {
             })));
             rows.insert(2, menubar::row(t, "file-compare", "Compare with the last commit", "").on_click(cx.listener(move |this, _, _, cx| {
                 let prefix = this.studio.status.as_ref().map(|status| s(status, "prefix").to_string()).unwrap_or_default();
-                this.show_sides(&format!("{prefix}{history}"), history.clone(), &[]);
+                this.show_sides(&format!("{prefix}{history}"), history.clone(), &[("head", "1")]);
                 done(this, cx);
             })));
         }

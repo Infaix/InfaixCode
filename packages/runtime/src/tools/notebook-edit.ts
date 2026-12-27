@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveWithin } from "#security";
 import type { ToolResult, ToolSpec } from "../types.ts";
+import { readForEdit } from "../edit-text.ts";
 
 interface NotebookEditArgs {
   path: string;
@@ -77,7 +78,7 @@ export function run(args: Record<string, unknown>, ctx: { projectRoot: string })
       return { ok: false, output: `file not found: ${args.path}` };
     }
 
-    const fileContent = fs.readFileSync(filePath, "utf8");
+    const fileContent = readForEdit(filePath);
     let notebook: Notebook;
 
     try {

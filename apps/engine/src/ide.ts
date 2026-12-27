@@ -78,7 +78,7 @@ export class Ide {
       case "GET git/commit":
         return gitCommitFiles(root, get("id"));
       case "GET git/sides":
-        return gitSides(root, get("path"), { staged: get("staged") === "1", commit: get("commit") || undefined, from: get("from") || undefined });
+        return gitSides(root, get("path"), { staged: get("staged") === "1", head: get("head") === "1", commit: get("commit") || undefined, from: get("from") || undefined });
       case "GET git/branches":
         return gitBranches(root);
       case "GET git/lines":

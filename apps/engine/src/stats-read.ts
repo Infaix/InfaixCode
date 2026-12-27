@@ -226,8 +226,14 @@ export function readLines(db: DatabaseSync, source: string, file: string, marks:
   const book = new Book(db, source);
   const needles = marks.map((mark) => Buffer.from(mark));
   const save = db.prepare("INSERT INTO files VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(file) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, offset = excluded.offset, state = excluded.state");
-  if (!begin(db, source)) return;
+  // First, because it can fail, and that would leave the database waiting.
   const fd = fs.openSync(file, "r");
+  try {
+    if (!begin(db, source)) return void fs.closeSync(fd);
+  } catch (err) {
+    fs.closeSync(fd);
+    throw err;
+  }
   let kept = offset;
   try {
     let rest = Buffer.alloc(0);
