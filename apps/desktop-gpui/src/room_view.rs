@@ -166,8 +166,18 @@ impl Shell {
         }
         let text = self.crew.fields.say.update(cx, |input, cx| input.take_text(window, cx));
         self.flush_team();
-        self.api("POST", format!("/v1/teammates/{to}/ask"), json!({ "text": text.trim(), "projectRoot": self.project_root }), "said");
+        // The words go along in the name of the request, so they are there again when it fails.
+        self.send_cmd(Cmd::Side { method: "POST", path: format!("/v1/teammates/{to}/ask"), body: json!({ "text": text.trim(), "projectRoot": self.project_root }), what: format!("said {}", text.trim()) });
         self.crew.room_scroll.scroll_to_bottom();
+    }
+
+    pub(crate) fn said_answer(&mut self, words: &str, answer: Result<Value, String>, cx: &mut Context<Self>) {
+        let Err(err) = answer else { return };
+        self.crew.fields.say.update(cx, |input, cx| {
+            let typed = input.text().to_string();
+            input.set_text(&if typed.trim().is_empty() { words.to_string() } else { format!("{words}\n{typed}") }, cx);
+        });
+        self.toast(format!("Message not sent, it is back in the box. {err}"), Tone::Danger);
     }
 
     pub(crate) fn room_view(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {

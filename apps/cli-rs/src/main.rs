@@ -7,6 +7,7 @@ mod discovery;
 mod headless;
 mod http;
 mod models;
+mod notes;
 mod picker;
 mod secrets;
 mod sse;

@@ -26,6 +26,7 @@ let dir = "";
 let project = "";
 let provider: Server;
 let engine: ChildProcess;
+let events: { url: string; headers: Record<string, string> };
 let api: (method: string, url: string, body?: unknown) => Promise<{ status: number; data: any }>;
 /** What each model does, by name. */
 let models: Record<string, (res: ServerResponse, body: any) => void> = {};
@@ -57,6 +58,7 @@ before(async () => {
   const file = path.join(home, "run", "engine.json");
   assert.ok(await waitFor(() => fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).pid === engine.pid, 40_000, 100));
   const { port, token } = JSON.parse(fs.readFileSync(file, "utf8"));
+  events = { url: `http://127.0.0.1:${port}/v1/events`, headers: { authorization: `Bearer ${token}` } };
   api = async (method, url, body) => {
     const res = await fetch(`http://127.0.0.1:${port}${url}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
     return { status: res.status, data: await res.json().catch(() => undefined) };
@@ -244,6 +246,89 @@ describe("carrying on with the next model", () => {
     assert.ok(!left.some((event: any) => event.type === "message.user"), "a message nobody took must not stay in the chat");
     await api("PUT", "/v1/models/order", { order: [] });
     assert.match((await turn("auto")).sent.data.error.message, /Set up your order first/);
+  });
+
+  it("waits for a model at its limit and goes on by itself, once asked to", async () => {
+    const id = (await api("POST", "/v1/sessions", { projectRoot: project })).data.id;
+    let full = true;
+    models = { a: (res) => (full ? no(429, "slow down", { "retry-after": "6" })(res) : say(res, "done now")) };
+    const turn = (body: object) => api("POST", `/v1/sessions/${id}/messages`, body);
+    const settled = async () => (await api("GET", `/v1/sessions/${id}/transcript`)).data.events.filter((event: any) => event.type === "agent.settled");
+    const later = async () => (await api("GET", `/v1/sessions/${id}/steer`)).data.later;
+    const model = "ollama/a";
+    await turn({ text: "build it", model });
+    assert.ok(await waitFor(async () => (await settled()).length === 1, 20_000, 100));
+    assert.deepEqual(await later(), {}, "nobody asked it to wait");
+    await api("PUT", "/v1/settings", { waitAtLimits: true });
+    try {
+      const asks = await api("POST", `/v1/sessions/${id}/wait`, { model, text: "build it" });
+      assert.equal(asks.status, 200, JSON.stringify(asks.data));
+      assert.ok((await later()).time);
+      full = false;
+      assert.ok(await waitFor(async () => (await settled()).length === 2, 25_000, 200), "it went on by itself");
+      assert.equal((await settled())[1].payload.ok, true);
+      assert.deepEqual(await later(), {});
+      // By the setting, and Stop ends it.
+      full = true;
+      await turn({ text: "more", model });
+      assert.ok(await waitFor(async () => (await settled()).length === 3 && Boolean((await later()).time), 20_000, 100));
+      // A message that was refused leaves the waiting as it is.
+      assert.notEqual((await turn({ text: "x", model, mode: "nonsense" })).status, 202);
+      assert.ok((await later()).time);
+      await api("POST", `/v1/sessions/${id}/abort`);
+      assert.deepEqual(await later(), {});
+      // Words that never got to the chat come back, and both when there were two.
+      await api("POST", `/v1/sessions/${id}/wait`, { model, text: "one" });
+      await api("POST", `/v1/sessions/${id}/wait`, { model, text: "two" });
+      assert.deepEqual((await api("DELETE", `/v1/sessions/${id}/wait`)).data, { text: "one\n\ntwo" });
+      // Taken back while another message goes out, or when Stop is pressed: the words come back as an event.
+      await api("POST", `/v1/sessions/${id}/wait`, { model, text: "words", mode: "accept-edits" });
+      await api("PUT", "/v1/waits/mode", { mode: "plan" });
+      const saved = () => JSON.parse(fs.readFileSync(path.join(dir, "home", "waits.json"), "utf8")).waits[0];
+      assert.equal(saved().mode, "plan");
+      await api("PUT", "/v1/waits/mode", { mode: "accept-edits" });
+      assert.equal(saved().mode, "plan", "a chat nobody looks at does not get more rights");
+      await api("PUT", "/v1/waits/mode", { mode: "accept-edits", sessionId: id });
+      assert.equal(saved().mode, "accept-edits");
+      const stream = await fetch(events.url, { headers: events.headers });
+      const reader = stream.body!.getReader();
+      await reader.read();
+      await api("POST", `/v1/sessions/${id}/abort`);
+      let heard = "";
+      while (!heard.includes("message.unheard")) heard += Buffer.from((await reader.read()).value ?? []).toString();
+      assert.match(heard, /"text":"words"/);
+      await reader.cancel();
+      // With only some tools allowed it must not go on by itself with all of them.
+      await turn({ text: "read only", model, allowedTools: ["read"] });
+      assert.ok(await waitFor(async () => (await settled()).length === 4, 20_000, 100));
+      assert.deepEqual(await later(), {});
+    } finally {
+      await api("PUT", "/v1/settings", { waitAtLimits: false });
+    }
+  });
+
+  it("shows a picture to a model, and only its name to one that cannot see", async () => {
+    const id = (await api("POST", "/v1/sessions", { projectRoot: project })).data.id;
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+    const kept = await api("POST", "/v1/attachments", { name: "C:\\x\\shot.png", data: png.toString("base64") });
+    assert.deepEqual([kept.status, kept.data.kind, kept.data.name], [200, "picture", "shot.png"]);
+    assert.equal((await api("POST", "/v1/attachments", { name: "shot.png", data: Buffer.from("no").toString("base64") })).status, 400);
+    models = {
+      a: (res) => say(res, "a dot"),
+      b: (res, body) => (JSON.stringify(body.messages).includes("image_url") ? no(400, '{"error":"this model does not support image input"}')(res) : say(res, "cannot see")),
+    };
+    const events = async () => (await api("GET", `/v1/sessions/${id}/transcript`)).data.events;
+    for (const [at, name] of ["a", "b"].entries()) {
+      await api("POST", `/v1/sessions/${id}/messages`, { text: `What is this?${kept.data.mark}`, model: `ollama/${name}` });
+      assert.ok(await waitFor(async () => (await events()).filter((event: any) => event.type === "agent.settled" && event.payload.ok).length === at + 1, 20_000, 100));
+    }
+    const sent = asked.find((row) => row.model === "a")!.body.messages.at(-1).content;
+    assert.equal(sent[1].image_url.url, `data:image/png;base64,${png.toString("base64")}`);
+    assert.match(sent[0].text, /What is this\?[^]*\[Picture 1: shot.png\]/);
+    assert.match(JSON.stringify(asked.at(-1)!.body.messages), /you cannot see it/);
+    const stored = JSON.stringify(await events());
+    assert.ok(!stored.includes(png.toString("base64")), "the chat holds a mark, not the picture");
+    assert.match(stored, /cannot see pictures/);
   });
 
   it("a plan costs nothing and keeps counting, and without it the model is passed over", async () => {

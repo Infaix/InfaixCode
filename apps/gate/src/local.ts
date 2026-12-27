@@ -55,13 +55,21 @@ export interface LmModel {
   type?: string;
   key: string;
   max_context_length?: number;
-  capabilities?: { trained_for_tool_use?: boolean; reasoning?: { allowed_options?: unknown; default?: unknown } };
+  capabilities?: { trained_for_tool_use?: boolean; vision?: boolean; reasoning?: { allowed_options?: unknown; default?: unknown } };
   loaded_instances?: Array<{ id: string; config?: { context_length?: number } }>;
 }
 
 export async function lmModels(baseUrl: string, signal?: AbortSignal): Promise<LmModel[]> {
   const body = await ask(`${root(baseUrl)}/api/v1/models`, { signal });
-  return (Array.isArray(body.models) ? body.models : []).filter((row: any) => typeof row?.key === "string" && row.type === "llm");
+  // "vlm" is a language model that also reads pictures: it is listed like the others.
+  return (Array.isArray(body.models) ? body.models : []).filter((row: any) => typeof row?.key === "string" && (row.type === "llm" || row.type === "vlm"));
+}
+
+/** LM Studio says a model reads pictures with `capabilities.vision`, or by the type "vlm". Undefined when it does not say. */
+export function lmSees(row: LmModel): boolean | undefined {
+  if (row.type === "vlm") return true;
+  const vision = row.capabilities?.vision;
+  return typeof vision === "boolean" ? vision : undefined;
 }
 
 function mostRoom(row: LmModel | undefined): { id: string; tokens: number } | undefined {

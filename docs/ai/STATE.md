@@ -39,6 +39,18 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
+### 2026-12-27 (3) — Claude: update key reader, pictures and documents, waiting at limits
+- **Release:** run 4 passed the whole `build` job on GitHub; `release` stopped twice because the secret `INFAIX_UPDATE_KEY` is not a whole PEM text. `readPrivateKey` (package.mjs) now repairs lost line breaks, quotes and missing first and last lines, and says what is wrong without showing the key. The tag `v1.0.1` still points at `58564a8`; nothing is published.
+- **Cedric asked** to expand the app with Haiku agents doing the main work. Six built separate parts in their own copies; every change was read, connected and tested here:
+  - `office.ts`, `pdf.ts`: text from Office files and PDFs with nothing but Node, on a thread with limits (`attach.ts`, `attach-worker.ts`, `POST /v1/attachments`). Checked with real files from LibreOffice.
+  - `waits.ts`: a chat at a limit waits and goes on (`/v1/sessions/:id/wait`, event `chat.wait`, setting `waitAtLimits`, off by default). OD-44.
+  - Gate: messages with pictures, `sees` per model, a fixed 8,000 tokens per picture in the estimate, only `data:` pictures.
+  - Command line: `/memory`, `/jobs` (`notes.rs`).
+  - The five unchecked bugs of the last review were all real and are fixed.
+- **Pictures:** kept by fingerprint in `~/.infaix/pictures` (`packages/platform/src/pictures.ts`). A message holds only a mark; the worker puts the picture in for the gate. A model that refuses gets the names instead, with a line in the chat. Pictures of deleted chats go after three days.
+- **Review:** two Sonnet agents that had not written any of it reported 15 problems and a gap, all real, all fixed with tests where one was possible. Worst: a 66 KB spreadsheet crashed the engine (files are now read in a process of their own with 512 MB), a waited turn lost its tool limit, a restart sent the first words again, and the command line asked for a yes to a note or skill without showing all of it. **Second review** of those fixes by two others: 13 more points (the words of a waiting chat could be lost, a waiting chat kept an old permission mode, a question in the command line covered the text it was about, "Ask again" took the files of the next message), all fixed with tests where one was possible. These last fixes were not reviewed.
+- **Not tried:** a real model with a picture, pasting and the file picker by hand, a real overnight wait. Excel dates, PDF spacing for fonts without widths and LZW streams are best effort.
+
 ### 2026-12-27 (2) — Claude: review of the whole app, skills that update themselves (`58564a8`)
 - **Cedric asked** for a review by Haiku swarms with Sonnet commanders. Five commanders with four Haiku reviewers each read a frozen copy and reported 61 findings; each was checked in the code before it was fixed. Two were duplicates.
 - **The third release build** failed on one test, and that was a bug in the app: `Add-Type` makes PowerShell look through every installed module, so encrypting a key took over 20 s and the key stayed in plain text. It now loads the assembly directly (400 extra modules: over 40 s before, 0.3 s after).

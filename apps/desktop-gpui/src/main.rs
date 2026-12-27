@@ -416,8 +416,15 @@ struct Shell {
     heard: Heard,
     /// Files that go along with the next message, and those of the last one until it has arrived.
     attached: Vec<attach::Attached>,
+    /// Pictures and documents the engine still looks at: number, name and place.
+    attaching: Vec<(u64, String, std::path::PathBuf)>,
+    pasted: usize,
     /// The files of the message in `pending`.
     sent_files: Vec<attach::Attached>,
+    /// The last message, so "Ask again" has its files and skill too.
+    last_sent: attach::Sent,
+    /// The message that waits at the engine, by chat, to give it back the way you wrote it.
+    waited: Option<(String, attach::Sent)>,
     skills: Option<Vec<SkillRow>>,
     pinned: Vec<String>,
     skills_open: bool,
@@ -526,6 +533,7 @@ impl Shell {
         self.question = None;
         self.asks.clear();
         self.order.stuck = None;
+        self.order.later = None;
         self.order.in_use = false;
     }
 
@@ -961,7 +969,8 @@ impl Shell {
                 }
             }
             if kind == "message.unheard" && let Some(id) = event.get("sessionId").and_then(Value::as_str) {
-                return self.give_back(id, event.pointer("/payload/text").and_then(Value::as_str).unwrap_or(""));
+                let text = self.as_written(id, event.pointer("/payload/text").and_then(Value::as_str).unwrap_or(""));
+                return self.give_back(id, &text);
             }
             if matches!(kind, "approval.requested" | "question.asked")
                 && let Some(id) = event.get("sessionId").and_then(Value::as_str).filter(|id| self.session.as_deref() != Some(id))
@@ -986,6 +995,7 @@ impl Shell {
             self.transcript_scroll.scroll_to_bottom();
         }
         match kind {
+            "chat.wait" if !replay => self.take_later(&payload),
             "message.waiting" if !replay => self.waiting.push((text("id"), text("text"))),
             "message.taken" => {
                 let id = text("id");
@@ -1057,6 +1067,10 @@ impl Shell {
             }
             "context.compact_failed" => {
                 self.push_line(Who::Note, "Older messages could not be summarised this time. The agent goes on and tries again later.".into());
+            }
+            "agent.note" => {
+                self.live = false;
+                self.push_line(Who::Note, text("text"));
             }
             "model.switched" => {
                 self.live = false;
@@ -1260,8 +1274,6 @@ impl Shell {
             return false;
         };
         let command = text.split_whitespace().next().filter(|word| typed && self.commands.iter().any(|(name, _)| name == word)).map(str::to_string);
-        // "/name" with a skill: it goes along with this message only.
-        let skill = if typed { self.skill_in(&text) } else { None };
         self.starting = true;
         self.set_status("sending");
         let line = self.push_line(Who::You, text.clone()).id;
@@ -1276,7 +1288,30 @@ impl Shell {
         self.settle_carousel(true);
         let comparing = self.tab == Tab::Chat && !self.chats.rivals.is_empty();
         self.sent_files = std::mem::take(&mut self.attached);
-        let extra = if typed { self.mentioned(&text, cx) } else { String::new() } + &attach::packed(&self.sent_files);
+        let words = text.clone();
+        let (text, skills) = self.whole_message(text, &self.sent_files, cx);
+        self.last_sent = attach::Sent { words, files: self.sent_files.clone(), whole: text.clone() };
+        if comparing {
+            self.ask_rivals(&text);
+        }
+        self.send_cmd(Cmd::Send {
+            session: self.session.clone(),
+            root: self.project_root.clone(),
+            text,
+            model,
+            skills,
+            // Several models in one folder must not write over each other.
+            mode: if comparing { "plan".into() } else { self.prefs.mode.clone() },
+        });
+        true
+    }
+
+    /// Your words with everything that goes along: files, "@" names, the open file, and the skills.
+    pub(crate) fn whole_message(&self, text: String, files: &[attach::Attached], cx: &App) -> (String, Vec<String>) {
+        let typed = self.typed.contains(&text);
+        // "/name" with a skill: it goes along with this message only.
+        let skill = if typed { self.skill_in(&text) } else { None };
+        let extra = if typed { self.mentioned(&text, cx) } else { String::new() } + &attach::packed(files);
         let mut skills = self.pinned.clone();
         let text = match skill {
             Some((id, say)) => {
@@ -1299,19 +1334,7 @@ impl Shell {
             ),
             None => text,
         } + &extra;
-        if comparing {
-            self.ask_rivals(&text);
-        }
-        self.send_cmd(Cmd::Send {
-            session: self.session.clone(),
-            root: self.project_root.clone(),
-            text,
-            model,
-            skills,
-            // Several models in one folder must not write over each other.
-            mode: if comparing { "plan".into() } else { self.prefs.mode.clone() },
-        });
-        true
+        (text, skills)
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1481,7 +1504,7 @@ impl Shell {
     }
 
     /// Before what is typed there now, never over it.
-    fn back_in_box(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn back_in_box(&mut self, text: &str, cx: &mut Context<Self>) {
         let (text, files) = attach::split(text);
         self.files_back(files);
         // Once in the box it counts as typed, so words you did not type lose their "@" and "/" first.
@@ -1503,6 +1526,9 @@ impl Shell {
         if self.voice.listening() {
             // Look at what was heard first.
             return self.toggle_voice(cx);
+        }
+        if !self.attaching.is_empty() {
+            return self.toast("A file is still being read. Send again in a moment, or remove it.", Tone::Info);
         }
         if text.is_empty() {
             if !self.attached.is_empty() {
@@ -2861,7 +2887,7 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let composer = cx.new(|cx| TextInput::multiline("Ask about this folder. Type / for commands", 8, cx));
+                let composer = cx.new(|cx| TextInput::multiline("Ask about this folder. Type / for commands", 8, cx).with_files());
                 let new_file_input = cx.new(|cx| TextInput::new("New file, e.g. src/app.ts", cx));
                 let skill_query = cx.new(|cx| TextInput::new("Search skills by name or purpose", cx));
                 let check_input = cx.new(|cx| TextInput::new("Check command, e.g. npm test (optional)", cx));
@@ -3043,7 +3069,11 @@ fn main() {
                         voice_last: String::new(),
             heard: Heard::default(),
             attached: Vec::new(),
+            attaching: Vec::new(),
+            pasted: 0,
             sent_files: Vec::new(),
+            last_sent: attach::Sent::default(),
+            waited: None,
                         skills: None,
                         skills_open: false,
                         skill_query,
@@ -3142,7 +3172,7 @@ mod tests {
             reduced: true,
             tab: Tab::Chat,
             palette: false,
-            composer: cx.new(|cx| TextInput::multiline("Ask about this folder. Type / for commands", 8, cx)),
+            composer: cx.new(|cx| TextInput::multiline("Ask about this folder. Type / for commands", 8, cx).with_files()),
             new_file_input: text("New file", cx),
             space: workspace::Workspace::new(cx),
             updates: updates::Updates::new(),
@@ -3249,7 +3279,11 @@ mod tests {
             voice_last: String::new(),
             heard: Heard::default(),
             attached: Vec::new(),
+            attaching: Vec::new(),
+            pasted: 0,
             sent_files: Vec::new(),
+            last_sent: attach::Sent::default(),
+            waited: None,
             skills: None,
             pinned: Vec::new(),
             skills_open: false,
@@ -3537,7 +3571,7 @@ mod tests {
         let sent = |cmds: &std::sync::mpsc::Receiver<Cmd>| {
             cmds.try_iter().filter_map(|cmd| match cmd { Cmd::Send { text, .. } => Some(text), Cmd::Side { path, body, .. } if path.ends_with("/steer") => body["text"].as_str().map(str::to_string), _ => None }).last().unwrap()
         };
-        let file = |name: &str| attach::Attached { path: name.into(), name: name.into(), text: "inside".into() };
+        let file = |name: &str| attach::Attached { path: name.into(), name: name.into(), text: "inside".into(), picture: None };
         shell.update(cx, |shell, cx| {
             shell.tab = Tab::Chat;
             shell.session = Some("s1".into());
@@ -3668,6 +3702,172 @@ mod tests {
             assert_eq!(shell.composer.read(cx).text(), "Fix the tests", "the words wait in the box");
             assert!(shell.starting);
             assert!(!shell.lines.iter().any(|line| line.who == Who::You));
+        });
+    }
+
+    #[gpui::test]
+    fn the_activity_list_waits_for_the_engine_and_says_when_a_trace_cannot_be_read(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        shell.update(cx, |shell, _| {
+            shell.session = Some("s1".into());
+            shell.engine = Engine::Starting;
+            shell.refresh_activity();
+        });
+        assert!(cmds.try_recv().is_err(), "nothing can be sent before the engine is up");
+        shell.update(cx, |shell, _| {
+            shell.engine = Engine::Ready;
+            shell.refresh_activity();
+        });
+        let mut paths = Vec::new();
+        while let Ok(cmd) = cmds.try_recv() {
+            if let Cmd::Api { path, .. } = cmd {
+                paths.push(path);
+            }
+        }
+        assert!(paths.iter().any(|path| path.ends_with("/trace")), "the list is read once the engine is up, so it does not stay on Loading");
+        shell.update(cx, |shell, _| {
+            shell.activity_answer("trace", json!("not a trace"));
+            assert!(shell.load_errors.contains_key("trace"), "a trace that cannot be read says so instead of loading for ever");
+        });
+    }
+
+    #[gpui::test]
+    fn tab_on_a_slash_pick_past_a_shorter_list_fills_the_row_shown(cx: &mut TestAppContext) {
+        let (shell, _cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.tab = Tab::Chat;
+            shell.commands = (0..20).map(|i| (format!("/cmd-{i:02}"), String::new())).collect();
+            shell.composer.update(cx, |input, cx| input.set_text("/", cx));
+            // Walk to the last row of the long list, then let the list get shorter while the text stays "/".
+            let before = shell.slash_rows(cx).len();
+            for _ in 1..before {
+                shell.walk_slash(1, cx);
+            }
+            shell.commands.clear();
+            let rows = shell.slash_rows(cx);
+            assert!(rows.len() < before, "the list got shorter");
+            assert!(shell.fill_slash(cx), "the highlighted row is still used");
+            let text = shell.composer.read(cx).text().to_string();
+            assert_eq!(text.trim_end(), rows.last().expect("a row is shown").fill(), "Tab fills the row the list shows as picked");
+        });
+    }
+
+    #[gpui::test]
+    fn a_saved_skill_is_read_once_the_engine_has_written_it(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        shell.update(cx, |shell, _| shell.learn_answer("learn-done", "", Ok(json!({}))));
+        let mut asked = false;
+        while let Ok(cmd) = cmds.try_recv() {
+            asked |= matches!(cmd, Cmd::Skills { .. });
+        }
+        assert!(asked, "the skills are read after the save has answered, so the new skill is listed");
+    }
+
+    #[test]
+    fn a_registry_tool_is_installed_when_its_command_is_listed() {
+        let listed = vec![json!({ "name": "playwright", "command": "npx", "args": ["-y", "@playwright/mcp"], "enabled": false })];
+        let same = json!({ "id": "io.github.x/playwright", "command": "npx", "args": ["-y", "@playwright/mcp"] });
+        let other = json!({ "id": "io.github.x/other", "command": "npx", "args": ["-y", "@x/other"] });
+        assert!(crate::panels::tool_is_listed(&listed, &same), "same command and arguments: already added");
+        assert!(!crate::panels::tool_is_listed(&listed, &other), "another tool is not added");
+        let blocked = json!({ "id": "io.github.x/blocked", "command": "", "args": [] });
+        assert!(!crate::panels::tool_is_listed(&[json!({ "command": "", "args": [] })], &blocked), "a tool that cannot be added is never shown as added");
+    }
+
+    #[gpui::test]
+    fn a_message_waits_with_its_files_and_comes_back_with_them(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.session = Some("s1".into());
+            shell.pinned = vec!["ponytail".into()];
+            shell.typed.insert("read it".into());
+            shell.attached = vec![attach::Attached { path: "a.txt".into(), name: "a.txt".into(), text: "inside".into(), picture: None }];
+            shell.fail_note("Message not sent.".into());
+            let line = shell.lines.last().unwrap().id;
+            shell.order.stuck = Some(order_view::Stuck::unsent(line, "read it".into()));
+            shell.wait_on(cx);
+            let body = cmds.try_iter().find_map(|cmd| match cmd { Cmd::Side { path, body, .. } if path.ends_with("/wait") => Some(body), _ => None }).unwrap();
+            assert!(body["text"].as_str().unwrap().starts_with("read it") && body["text"].as_str().unwrap().contains("inside"));
+            assert_eq!(body["skills"], json!(["ponytail"]));
+            assert!(shell.attached.is_empty(), "the file does not go out with the next message too");
+            shell.side_answer("later s1".into(), Ok(json!({ "time": "03:10", "starting": false })), cx);
+            assert!(shell.order.stuck.is_none() && shell.order.later.is_some());
+            shell.side_answer("later-stop s1".into(), Ok(json!({ "text": body["text"] })), cx);
+            assert_eq!((shell.composer.read(cx).text().to_string(), shell.attached.len(), shell.order.later.clone()), ("read it".into(), 1, None));
+            // Refused: everything is back too.
+            shell.attached = vec![attach::Attached { path: "b.txt".into(), name: "b.txt".into(), text: "b".into(), picture: None }];
+            shell.order.stuck = Some(order_view::Stuck::unsent(line, "read it".into()));
+            shell.wait_on(cx);
+            shell.side_answer("later s1".into(), Err("offline".into()), cx);
+            assert_eq!((shell.composer.read(cx).text().to_string(), shell.attached.len()), ("read it".into(), 1));
+            // The answer comes when another chat is open: the words stay with their own chat.
+            shell.composer.update(cx, |input, cx| input.set_text("", cx));
+            shell.order.stuck = Some(order_view::Stuck::unsent(line, "read it".into()));
+            shell.wait_on(cx);
+            shell.session = Some("s2".into());
+            shell.side_answer("later s1".into(), Err("offline".into()), cx);
+            assert!(shell.attached.is_empty() && shell.composer.read(cx).text().is_empty());
+            assert!(shell.returned["s1"].starts_with("read it") && shell.returned["s1"].contains("b.txt"));
+        });
+    }
+
+    #[gpui::test]
+    fn asking_again_takes_its_own_files_and_leaves_the_next_ones(cx: &mut TestAppContext) {
+        let (shell, cmds) = test_shell(cx);
+        let file = |name: &str| attach::Attached { path: name.into(), name: name.into(), text: "inside".into(), picture: None };
+        shell.update(cx, |shell, cx| {
+            shell.tab = Tab::Chat;
+            shell.models = vec![model_row("p/m1", "M1")];
+            let sent = || cmds.try_iter().filter_map(|cmd| match cmd { Cmd::Send { text, .. } => Some(text), _ => None }).last();
+            shell.attached = vec![file("a.txt")];
+            assert!(shell.send_text("With tabs, please".into(), cx));
+            let whole = sent().unwrap();
+            shell.session = Some("s1".into());
+            shell.ingest(&json!({ "type": "message.user", "sessionId": "s1", "payload": { "text": whole } }), false);
+            shell.starting = false;
+            shell.running.clear();
+            shell.attached = vec![file("next.txt")];
+            shell.ask_again(cx);
+            let again = sent().unwrap();
+            assert!(again.contains("a.txt") && !again.contains("next.txt"), "{again}");
+            assert_eq!(shell.attached.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["next.txt"]);
+            // Its files are not known: nothing goes out. A sentence that only starts like that does.
+            shell.starting = false;
+            shell.push_line(Who::You, "Read this\n\nWith old.pdf".into());
+            shell.ask_again(cx);
+            assert!(sent().is_none());
+            shell.push_line(Who::You, "With tabs, reformat".into());
+            shell.ask_again(cx);
+            assert_eq!(sent().as_deref(), Some("With tabs, reformat"));
+        });
+    }
+
+    #[gpui::test]
+    fn a_room_message_that_was_not_sent_comes_back(cx: &mut TestAppContext) {
+        let (shell, _cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.side_answer("said ship it now".into(), Err("offline".into()), cx);
+            assert_eq!(shell.crew.fields.say.read(cx).text(), "ship it now");
+            shell.side_answer("said again".into(), Ok(json!({})), cx);
+            assert_eq!(shell.crew.fields.say.read(cx).text(), "ship it now");
+        });
+    }
+
+    #[gpui::test]
+    fn a_document_is_read_by_the_engine_and_a_wait_shows(cx: &mut TestAppContext) {
+        let (shell, _cmds) = test_shell(cx);
+        shell.update(cx, |shell, cx| {
+            shell.session = Some("s1".into());
+            shell.attaching = vec![(7, "plan.pdf".into(), "plan.pdf".into()), (8, "gone.pdf".into(), "gone.pdf".into())];
+            shell.side_answer("attach 7".into(), Ok(json!({ "kind": "text", "name": "plan.pdf", "text": "[Page 1]\nHi" })), cx);
+            shell.side_answer("attach 8".into(), Err("gone.pdf: it is damaged (400)".into()), cx);
+            // Taken off the message while it was read.
+            shell.side_answer("attach 9".into(), Ok(json!({ "kind": "text", "text": "late" })), cx);
+            assert_eq!((shell.attached.len(), shell.attached[0].text.as_str(), shell.attaching.len()), (1, "[Page 1]\nHi", 0));
+            shell.ingest(&json!({ "type": "chat.wait", "sessionId": "s1", "payload": { "time": "03:10", "starting": false } }), false);
+            assert_eq!(shell.order.later.as_deref(), Some("03:10"));
+            shell.ingest(&json!({ "type": "chat.wait", "sessionId": "s1", "payload": {} }), false);
+            assert_eq!(shell.order.later, None);
         });
     }
 }

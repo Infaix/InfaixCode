@@ -5,7 +5,7 @@ import { Checker } from "./checks.ts";
 import { timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ApiError, AUTO, ErrorCodes, createEvent, ulid, errorBody, modelText, whyText } from "#contracts";
+import { ApiError, AUTO, ErrorCodes, createEvent, ulid, errorBody, modelText, timeText, whyText } from "#contracts";
 import type { InfaixEvent, RunRequest, Settings } from "#contracts";
 import {
   appendEvent,
@@ -31,7 +31,7 @@ import { GateError, callGate } from "#runtime";
 import { Selector, changeMyModels, myModels, readOrder } from "./selector.ts";
 import type { MyModels } from "./selector.ts";
 import type { ModelRoute } from "./harness.ts";
-import { boxFor, dataPath, ensureKeysFolder, keysFilePath, keysFolder, openDisks, openPath, pickFolder, unmark, VERSION } from "#platform";
+import { boxFor, dataPath, ensureKeysFolder, keysFilePath, keysFolder, openDisks, openPath, pickFolder, replacePictures, unmark, VERSION } from "#platform";
 import { codeMap } from "./codemap.ts";
 import { listProjectFiles, mentionProjectFiles, openProjectFile, readProjectFile, requireProjectDir, saveProjectFile } from "./files.ts";
 import { sessionTrace } from "./trace.ts";
@@ -39,6 +39,9 @@ import { abortRun as abortSessionRun, anyRun, decideToolApproval, getRun, startR
 import { hasCopy } from "./copies.ts";
 import { TEMPLATES } from "./templates.ts";
 import { assertModeAllowed, checkpointBlobDir, checkpointForTurn, cutOffNotice, engineHook, readTrusted, handleHarnessRoute, isMode, isTrusted, prepareRun, sessionMode, subagentRunner } from "./harness.ts";
+import { MAX_ATTACHED, takeAttachment } from "./attach.ts";
+import { Waits } from "./waits.ts";
+import type { Wait } from "./waits.ts";
 import { dropSynced, skillSyncState, syncOnLaunch, syncSkills } from "./skill-sync.ts";
 import { MAX_PINNED, builtinsReady, listSkills, pinnedSkillText, skillBody } from "./skills.ts";
 import { McpHub } from "./mcp.ts";
@@ -169,10 +172,12 @@ function readRaw(req: IncomingMessage): Promise<string> {
 async function collectBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let size = 0;
+  // Files come as text, which makes them a third longer.
+  const most = req.url === "/v1/attachments" ? MAX_ATTACHED * 1.5 : 5 * 1024 * 1024;
   for await (const chunk of req) {
     const buffer = chunk as Buffer;
     size += buffer.length;
-    if (size > 5 * 1024 * 1024) throw new ApiError(ErrorCodes.BAD_REQUEST, "request body too large", 413);
+    if (size > most) throw new ApiError(ErrorCodes.BAD_REQUEST, "request body too large", 413);
     chunks.push(buffer);
   }
   return Buffer.concat(chunks).toString("utf8");
@@ -271,6 +276,72 @@ function selectorFor(state: EngineState): Selector {
   let selector = selectors.get(state);
   if (!selector) selectors.set(state, (selector = new Selector()));
   return selector;
+}
+
+const waitTables = new WeakMap<EngineState, Waits>();
+/** The words a chat goes on with when a turn broke off. */
+const GO_ON = "Continue from where you stopped.";
+
+const waitView = (wait: Wait | undefined) => (wait ? { model: wait.model, at: wait.at, time: timeText(wait.at), starting: wait.state === "starting" } : {});
+
+/** When a model, or one of the order, can be asked. Undefined when only the user can change that. */
+const nextAsk = (state: EngineState, model: string) => selectorFor(state).nextAt(model === AUTO ? getSettings(state.db).modelOrder : [model]);
+
+/** Chats that wait until a model can be asked again. */
+export function waitsFor(state: EngineState): Waits {
+  let waits = waitTables.get(state);
+  if (!waits) {
+    waits = new Waits({
+      file: () => dataPath("waits.json"),
+      start: (wait) => startTurn(state, wait.sessionId, { text: wait.text, model: wait.model, mode: wait.mode, skills: wait.skills, waited: true }),
+      readyAt: (model) => {
+        const at = nextAsk(state, model);
+        return at === "now" ? undefined : (at ?? new Date(Date.now() + 3_600_000).toISOString());
+      },
+      busy: (id) => Boolean(getRun(id)) || startingTurns.has(id),
+      exists: (id) => Boolean(getSession(state.db, id)),
+      changed: (id, wait) => state.broadcast(createEvent("chat.wait", waitView(wait), { sessionId: id })),
+      gaveUp: (wait) => {
+        // Kept in the chat, because nobody may be looking when it happens.
+        const lost = wait.text === GO_ON ? "" : ` This message was not sent:\n\n${replacePictures(wait.text, (name) => `\n\n[Picture: ${name}]`)}`;
+        state.broadcast(createEvent("agent.note", { text: `This chat has stopped waiting for a model.${lost}` }, { sessionId: wait.sessionId }));
+      },
+    });
+    waitTables.set(state, waits);
+  }
+  return waits;
+}
+
+/** Ends the waiting. Words that never reached the chat go back into the message box. */
+function stopWaiting(state: EngineState, sessionId: string): void {
+  const wait = waitsFor(state).cancel(sessionId);
+  if (wait && wait.text !== GO_ON) state.broadcast(createEvent("message.unheard", { text: wait.text }, { sessionId }));
+}
+
+/** From most careful to least. */
+const CARE: Settings["mode"][] = ["plan", "default", "accept-edits", "bypass"];
+
+/** A message is in the chat. One that waited goes on from there next time, never from the start; yours ends the waiting. */
+function arrived(state: EngineState, sessionId: string, input: TurnInput): void {
+  if (input.waited) waitsFor(state).continueWith(sessionId, GO_ON);
+  else stopWaiting(state, sessionId);
+}
+
+/** A turn ended: a chat that waited is done, or waits again; one that broke off at a limit may start to wait. */
+function waitOrNot(state: EngineState, sessionId: string, model: string, mode: string, input: TurnInput, result: RunOutcome): void {
+  const waits = waitsFor(state);
+  const limit = !result.ok && !result.aborted && (result.why === "busy" || result.why === "used_up" || result.why === "down" || (model === AUTO && result.why !== undefined && result.why !== "your_limit"));
+  // A turn that may use only some tools must not go on with all of them.
+  if (!limit || input.allowedTools !== undefined || nextAsk(state, model) === undefined) return waits.done(sessionId);
+  if (waits.get(sessionId)) {
+    waits.failed(sessionId, result.retryAt);
+  } else if (getSettings(state.db).waitAtLimits) {
+    try {
+      waits.add({ sessionId, text: GO_ON, model, mode, skills: Array.isArray(input.skills) ? (input.skills as string[]) : undefined });
+    } catch {
+      // Fifty chats wait already. This one stops, as it would without waiting.
+    }
+  }
 }
 
 /** The user's order without the models that are resting. Refuses instead of asking one that said to wait. */
@@ -379,6 +450,8 @@ export interface TurnInput {
   skills?: unknown;
   /** You pressed "Save as a skill": the agent may propose one in this turn. */
   draft?: boolean;
+  /** Started by itself, after waiting for a model. */
+  waited?: boolean;
   /** Called once the turn ends, after the Stop hook is queued. */
   onSettled?: (outcome: RunOutcome) => void;
 }
@@ -534,6 +607,7 @@ async function prepareAndStartTurn(
   const onFinish = (result: RunOutcome) => {
     void engineHook(state.broadcast, "Stop", prepared.hooks, sessionId, projectRoot).catch(() => undefined);
     input.onSettled?.(result);
+    if (!input.onSettled && !input.draft) waitOrNot(state, sessionId, model, mode, input, result);
     if (result.unread?.length) goOnWith(state, sessionId, result, input);
     if (result.ok && !result.aborted && !result.cut && !input.onSettled && !input.draft) offerSkill(state, sessionId, asked);
   };
@@ -545,6 +619,7 @@ async function prepareAndStartTurn(
     goOnUnlessStopped(sessionId);
     const userEvent = createEvent("message.user", { text, agent: agent.id, ...skillsUsed }, { sessionId, projectId: project?.id });
     state.broadcast(userEvent);
+    arrived(state, sessionId, input);
     asked = userEvent.id;
     jobsFor(state).heard(sessionId);
     if (session.title === "New session") renameSession(state.db, sessionId, text.slice(0, 60));
@@ -567,6 +642,7 @@ async function prepareAndStartTurn(
     const always = allowedTools || (contextLimit ?? 0) < ALWAYS_NEEDS ? [] : settings.alwaysSkills;
     const userEvent = createEvent("message.user", { text, model: first, ...(model === AUTO ? { auto: true } : {}), ...skillsUsed, ...(always.length ? { always } : {}) }, { sessionId, projectId: project?.id });
     state.broadcast(userEvent);
+    arrived(state, sessionId, input);
     asked = userEvent.id;
     jobsFor(state).heard(sessionId);
     if (session.title === "New session") renameSession(state.db, sessionId, text.slice(0, 60));
@@ -626,7 +702,7 @@ function goOnWith(state: EngineState, sessionId: string, result: RunOutcome, inp
 /** A message for an agent that is working. It reads it before its next step. False when no run can take it. */
 async function steer(state: EngineState, sessionId: string, text: string): Promise<boolean> {
   if (!text.trim()) throw new ApiError(ErrorCodes.BAD_REQUEST, "'text' is required");
-  if (text.length > 100_000) throw new ApiError(ErrorCodes.BAD_REQUEST, "the message is too long");
+  if (text.length > 600_000) throw new ApiError(ErrorCodes.BAD_REQUEST, "the message is too long");
   if (!getRun(sessionId)) return false;
   const session = getSession(state.db, sessionId);
   const project = session?.projectId ? getProject(state.db, session.projectId) : undefined;
@@ -683,6 +759,7 @@ function removeSession(state: EngineState, id: string): void {
   missionsFor(state).forget(id);
   teamFor(state).forget(id);
   jobsFor(state).stopChat(id);
+  waitsFor(state).done(id);
   forgetOutputs(id);
   // A running turn may be about to point at the same saved file, so its content is only removed when all is quiet.
   if (!anyRun() && !startingTurns.size) for (const sha of unused) if (/^[0-9a-f]{64}$/.test(sha)) fs.rmSync(path.join(checkpointBlobDir(), sha), { force: true });
@@ -1030,7 +1107,16 @@ export function createHandler(state: EngineState) {
           })).finally(() => (startingTurns.delete(sessionId), stoppedEarly.delete(sessionId)));
         },
       };
-      if (await handleHarnessRoute(harnessCtx, req, res, url)) return;
+      if (await handleHarnessRoute(harnessCtx, req, res, url)) {
+        const changed = /^\/v1\/sessions\/([^/]+)\/(rewind|mode)$/.exec(pathname);
+        if (changed && req.method !== "GET" && res.statusCode < 300) {
+          const id = decodeURIComponent(changed[1]);
+          // What it would go on with is not there any more, or it may do something else now.
+          if (changed[2] === "rewind") stopWaiting(state, id);
+          else waitsFor(state).setMode(id, () => sessionMode(state.db, id) ?? "default");
+        }
+        return;
+      }
       if (await handleLearnRoute(state, req, res, url)) return;
       const waitingMatch = /^\/v1\/sessions\/([^/]+)\/steer\/([^/]+)$/.exec(pathname);
       if (waitingMatch && req.method === "DELETE") {
@@ -1042,7 +1128,7 @@ export function createHandler(state: EngineState) {
         return;
       }
 
-      const sessionMatch = /^\/v1\/sessions\/([^/]+)(?:\/(messages|steer|abort|transcript|trace))?$/.exec(pathname);
+      const sessionMatch = /^\/v1\/sessions\/([^/]+)(?:\/(messages|steer|abort|transcript|trace|wait))?$/.exec(pathname);
       if (sessionMatch) {
         const sessionId = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2] ?? "";
@@ -1079,12 +1165,42 @@ export function createHandler(state: EngineState) {
         if (action === "abort" && req.method === "POST") {
           const starting = !getRun(sessionId) && startingTurns.has(sessionId);
           if (starting) stoppedEarly.add(sessionId);
+          stopWaiting(state, sessionId);
           const aborted = abortSessionRun(depsFor(state), sessionId) || starting;
           sendJson(res, 200, { ok: true, aborted });
           return;
         }
         if (action === "steer" && req.method === "GET") {
-          sendJson(res, 200, { waiting: waitingFor(sessionId) });
+          sendJson(res, 200, { waiting: waitingFor(sessionId), later: waitView(waitsFor(state).get(sessionId)) });
+          return;
+        }
+        if (action === "wait" && req.method === "POST") {
+          const body = await readBody(req);
+          if (getRun(sessionId) || startingTurns.has(sessionId)) throw new ApiError(ErrorCodes.CONFLICT, "the agent is working already", 409);
+          const model = typeof body.model === "string" && body.model.length < 300 ? body.model : "";
+          if (!model || isAgentRoute(model)) throw new ApiError(ErrorCodes.BAD_REQUEST, "Choose a model first. Other agents cannot wait");
+          if (body.mode !== undefined && !isMode(body.mode)) throw new ApiError(ErrorCodes.BAD_REQUEST, "unknown mode");
+          if (nextAsk(state, model) === undefined) throw new ApiError(ErrorCodes.BAD_REQUEST, "Waiting does not help here. Check your keys and your order in Settings");
+          const said = typeof body.text === "string" && body.text.trim() ? body.text.trim() : GO_ON;
+          // Words that wait already are not thrown away for the new ones.
+          const before = waitsFor(state).get(sessionId);
+          const earlier = before && before.text !== GO_ON && before.text !== said ? before : undefined;
+          const text = earlier ? [earlier.text, ...(said === GO_ON ? [] : [said])].join("\n\n") : said;
+          const skills = [...new Set([...(earlier?.skills ?? []), ...(Array.isArray(body.skills) ? body.skills : [])])];
+          if (text.length > 600_000) throw new ApiError(ErrorCodes.BAD_REQUEST, "The message is too long to wait");
+          try {
+            sendJson(res, 200, waitView(waitsFor(state).add({ sessionId, text, model, mode: isMode(body.mode) ? body.mode : undefined, skills })));
+          } catch (err) {
+            throw new ApiError(ErrorCodes.BAD_REQUEST, (err as Error).message);
+          }
+          return;
+        }
+        if (action === "wait" && req.method === "DELETE") {
+          // It may be starting right now: then it must not go out as well.
+          if (startingTurns.has(sessionId) && waitsFor(state).get(sessionId)) stoppedEarly.add(sessionId);
+          const wait = waitsFor(state).cancel(sessionId);
+          // Words that never reached the chat go back to the person.
+          sendJson(res, 200, wait && wait.text !== GO_ON ? { text: wait.text } : {});
           return;
         }
         if (action === "steer" && req.method === "POST") {
@@ -1110,6 +1226,23 @@ export function createHandler(state: EngineState) {
         }
       }
 
+      if (pathname === "/v1/waits/mode" && req.method === "PUT") {
+        // The desktop app has one mode for all chats. The open chat gets it as it is; a chat nobody looks at can only
+        // become more careful from it.
+        const body = await readBody(req);
+        const mode = body.mode;
+        if (!isMode(mode)) throw new ApiError(ErrorCodes.BAD_REQUEST, "unknown mode");
+        assertModeAllowed(mode);
+        for (const { sessionId } of waitsFor(state).list()) {
+          waitsFor(state).setMode(sessionId, (now) => (sessionId === body.sessionId || CARE.indexOf(mode) < CARE.indexOf(isMode(now) ? now : "default") ? mode : isMode(now) ? now : "default"));
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (pathname === "/v1/attachments" && req.method === "POST") {
+        sendJson(res, 200, await takeAttachment(await readBody(req)));
+        return;
+      }
       if (pathname === "/v1/skills/sync" && req.method === "GET") {
         sendJson(res, 200, { ...skillSyncState(), on: getSettings(state.db).syncSkills });
         return;
@@ -1220,6 +1353,7 @@ export function createHandler(state: EngineState) {
             priceOut: row.price_out,
             verifiedAt: row.verified_at,
             contextTokens: row.context_tokens ?? undefined,
+            sees: row.sees ?? undefined,
             efforts: row.efforts ?? undefined,
             effortDefault: row.effort_default ?? undefined,
             effort: row.effort ?? undefined,
@@ -1381,6 +1515,7 @@ export function createHandler(state: EngineState) {
         }
         if (Array.isArray(body.alwaysSkills)) patch.alwaysSkills = [...new Set(body.alwaysSkills.filter((id): id is string => typeof id === "string" && id.length < 200))].slice(0, MAX_PINNED);
         if (typeof body.checks === "boolean") patch.checks = body.checks;
+        if (typeof body.waitAtLimits === "boolean") patch.waitAtLimits = body.waitAtLimits;
         if (typeof body.box === "boolean") patch.box = body.box;
         if (Array.isArray(body.agents)) patch.agents = agentList(getSettings(state.db)).map((agent) => agent.id).filter((id) => (body.agents as unknown[]).includes(id));
         if (typeof body.compactAt === "number" && body.compactAt >= 0.4 && body.compactAt <= 0.95) patch.compactAt = body.compactAt;

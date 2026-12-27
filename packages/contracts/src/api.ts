@@ -68,6 +68,8 @@ export interface Settings {
   syncSkills: boolean;
   /** Automatic: the models to use, best first. */
   modelOrder: string[];
+  /** When every model is at its limit: wait and go on without asking. */
+  waitAtLimits: boolean;
   /** How full a conversation may get, 0 to 1, before older parts are summarised. */
   compactAt: number;
   /** Tell a working agent which errors its change brought in, from the language servers on this computer. */
@@ -110,6 +112,7 @@ export const defaultSettings: Settings = {
   syncSkills: true,
   alwaysSkills: ["infaix-router", "using-superpowers", "ponytail"],
   modelOrder: [],
+  waitAtLimits: false,
   compactAt: 0.85,
   checks: true,
   box: false,

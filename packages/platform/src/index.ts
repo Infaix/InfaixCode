@@ -7,3 +7,4 @@ export * from "./process.ts";
 export * from "./box.ts";
 export * from "./unzip.ts";
 export * from "./version.ts";
+export * from "./pictures.ts";

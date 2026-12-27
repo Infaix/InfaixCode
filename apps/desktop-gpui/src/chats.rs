@@ -344,7 +344,7 @@ impl Shell {
 
     fn chat_text(&self) -> String {
         let part = |line: &Line| match line.who {
-            Who::You => Some(format!("**You**\n\n{}", line.text)),
+            Who::You => Some(format!("**You**\n\n{}", attach::plain(&line.text))),
             Who::Agent => Some(format!("**{}**\n\n{}", if line.title.is_empty() { "Agent" } else { &line.title }, line.text)),
             _ => None,
         };
@@ -400,7 +400,7 @@ impl Shell {
                     cx.notify();
                 })))
                 .child(small("chat-goal", "Run as a goal", "Opens the goal loop with your last message as the goal. Nothing starts until you press Start loop").on_click(cx.listener(|this, _, window, cx| {
-                    let goal = this.lines.iter().rev().find(|line| line.who == Who::You).map(|line| line.text.clone()).unwrap_or_default();
+                    let goal = this.lines.iter().rev().find(|line| line.who == Who::You).map(|line| attach::plain(&line.text)).unwrap_or_default();
                     let goal = if this.typed.contains(&goal) { goal } else { agent_edits::harmless(&goal) };
                     this.composer.update(cx, |input, cx| input.set_text(&goal, cx));
                     this.crew.place = flow_view::Place::Loop;
@@ -421,7 +421,23 @@ impl Shell {
     /// Sends the last question again. The first answer stays above.
     pub(crate) fn ask_again(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.lines.iter().rev().find(|line| line.who == Who::You).map(|line| line.text.clone()) else { return };
-        self.send_text(text, cx);
+        let (words, files) = if attach::shown(&self.last_sent.whole) == text {
+            (self.last_sent.words.clone(), self.last_sent.files.clone())
+        } else {
+            // After a restart only the names of files are known. A model must not think that it got them.
+            if attach::pictures(&text).0.rsplit_once("\n\n").is_some_and(|(_, last)| last.starts_with("With ")) {
+                self.back_in_box(&text, cx);
+                return self.toast("The files of that message are not at hand any more. Attach them again, then send.", Tone::Info);
+            }
+            attach::split(&text)
+        };
+        // What you attached for your next message stays for that one.
+        let next = std::mem::replace(&mut self.attached, files);
+        if self.send_text(words, cx) {
+            self.files_back(next);
+        } else {
+            self.attached = next;
+        }
     }
 
     // ---------- several models ----------

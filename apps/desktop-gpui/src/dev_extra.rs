@@ -683,8 +683,7 @@ impl Shell {
                     .tooltip(tip(t, what))
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.prefs.mode = mode.into();
-                        this.save_prefs();
+                        this.set_mode(mode);
                         cx.notify();
                     })),
             );

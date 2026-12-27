@@ -5,6 +5,7 @@ use crate::discovery::{infaix_home, Discovery};
 use crate::headless::open_session;
 use crate::http::{json_str, Client};
 use crate::models::{self, ModelRow};
+use crate::notes;
 use crate::picker::{Entry, Kind, Picker, Row};
 use crate::secrets;
 use crate::sse::spawn_sse;
@@ -279,7 +280,7 @@ fn decode(text: &str, start: Instant, reduced: bool) -> String {
 
 const MODES: [&str; 3] = ["default", "accept-edits", "plan"];
 const MODE_HELP: [(&str, &str); 3] = [("default", "edits and commands wait for your OK"), ("accept-edits", "edits files without asking, commands still ask"), ("plan", "reads and plans, changes nothing")];
-const SLASH: [(&str, &str); 33] = [
+const SLASH: [(&str, &str); 35] = [
     ("/help", "this list"),
     ("/new", "start a new session"),
     ("/sessions", "pick another session"),
@@ -310,20 +311,21 @@ const SLASH: [(&str, &str); 33] = [
     ("/test", "run this project's tests"),
     ("/run", "run one of this project's scripts: /run <script>, or /run stop"),
     ("/update", "InfaixCode itself, your models, or your extensions"),
+    ("/memory", "what the agent remembers for this folder; /memory add <text> saves a note"),
+    ("/jobs", "commands running in the background in this chat; pick one to stop it"),
     ("/mouse", "clicks on or off. Off lets the terminal select text"),
     ("/quit", "leave the TUI; engine keeps running"),
     ("/exit", "same as /quit"),
 ];
 
 /// Commands whose values are listed once they are chosen.
-const WITH_VALUES: [&str; 10] = ["/model", "/effort", "/mode", "/skill", "/use", "/open", "/trust", "/run", "/update", "/mouse"];
+const WITH_VALUES: [&str; 12] = ["/model", "/effort", "/mode", "/skill", "/use", "/open", "/trust", "/run", "/update", "/mouse", "/memory", "/jobs"];
 
 /// These open a list when they stand alone, so Enter runs them at once.
-const OPENS_LIST: [&str; 8] = ["/model", "/effort", "/mode", "/skill", "/open", "/trust", "/update", "/mouse"];
+const OPENS_LIST: [&str; 10] = ["/model", "/effort", "/mode", "/skill", "/open", "/trust", "/update", "/mouse", "/memory", "/jobs"];
 
 /// Take words. The others stand alone: "/build the login page" is a wish for the agent, not the command.
-const TAKES: [&str; 15] = ["/use", "/update", "/mouse", "/open", "/model", "/effort", "/mode", "/trust", "/compact", "/rewind", "/skills", "/skill", "/loop", "/stop", "/run"];
-
+const TAKES: [&str; 17] = ["/use", "/update", "/mouse", "/open", "/model", "/effort", "/mode", "/trust", "/compact", "/rewind", "/skills", "/skill", "/loop", "/stop", "/run", "/memory", "/jobs"];
 /// A tool approval waiting for y or n.
 struct Approval {
     id: String,
@@ -355,6 +357,11 @@ enum Job {
     Script { project: String, wanted: String },
     /// Something slow that must not hold up the others. It gets a client that waits longer.
     Aside(Box<dyn FnOnce(&Client) -> Outcome + Send>),
+}
+
+/// The job that reads what the agent remembers for a folder. `open` shows the list when it comes back.
+fn memory_job(project: String, open: bool) -> Job {
+    Job::Aside(Box::new(move |client| Outcome::Memory { result: notes::fetch_memory(client, &project), open }))
 }
 
 /// Names and explanations for the command menu.
@@ -392,6 +399,10 @@ enum Outcome {
     Said(Result<Vec<String>, String>, bool),
     Extensions(Result<(Vec<(String, String)>, Vec<String>), String>),
     Extension { id: String, result: Result<(String, Vec<String>), String> },
+    /// What the agent remembers for the folder. `open` is set when the user asked for the list.
+    Memory { result: Result<notes::Memory, String>, open: bool },
+    /// The background commands of a chat. Shown only while that chat is still open.
+    Jobs { session: String, result: Result<Vec<notes::Job>, String> },
 }
 
 struct App {
@@ -437,6 +448,10 @@ struct App {
     fx: Fx,
     /// Skill ids pinned to every message (at most four).
     skills: Vec<String>,
+    /// Ids of the notes and skills that wait for an answer, as last read. None until the first read.
+    suggestions: Option<Vec<String>>,
+    /// The notes and skills as last read, to show all of one before the question about it.
+    memory: notes::Memory,
     jobs: Sender<Job>,
     quit: bool,
     /// The chosen row of the command menu.
@@ -518,6 +533,8 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
         first_prompt: args.prompt.as_ref().map(|text| text.trim().to_string()).filter(|text| !text.is_empty()),
         fx: Fx::default(),
         skills: args.skills.clone(),
+        suggestions: None,
+        memory: notes::Memory::default(),
         jobs,
         quit: false,
         menu_idx: 0,
@@ -541,6 +558,8 @@ pub fn run_tui(client: &Client, args: &CliArgs) -> Result<i32, String> {
     }
 
     let _ = app.jobs.send(Job::Lists { project: project.clone() });
+    // Only remembers what waits now, so that a suggestion that comes later is the one that is new.
+    let _ = app.jobs.send(memory_job(project.clone(), false));
 
     let last_id = if args.resume_pick {
         // Nothing of other chats: only what happens from here on, and none of it without a chat.
@@ -785,7 +804,7 @@ fn changed_file(row: &Value) -> (char, String) {
 }
 
 /// Text from outside on one line, without characters that could move the cursor.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     text.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect()
 }
 
@@ -877,6 +896,30 @@ fn apply_outcome(app: &mut App, outcome: Outcome) {
             app.lines.extend(new.iter().map(|(id, _)| format!("{id} has a newer version. /update skills {id}")));
             app.lines.extend(lines);
         }
+        Outcome::Memory { result: Err(err), open } => {
+            // The background read is quiet: the next change of the notes brings it again.
+            if open {
+                app.lines.push(format!("  fail  {}", clean(&err)));
+            }
+        }
+        Outcome::Memory { result: Ok(memory), open } => {
+            let ids = notes::waiting_ids(&memory);
+            // Only a suggestion that was not on the last read is news.
+            if !open && app.suggestions.as_ref().is_some_and(|before| notes::any_new(&ids, before)) {
+                app.lines.push(notes::WANTS_MEMORY.into());
+            }
+            app.suggestions = Some(ids);
+            if open {
+                show_memory(app, &memory);
+            }
+            app.memory = memory;
+        }
+        Outcome::Jobs { session, result } if session == app.session_id => match result {
+            Ok(jobs) if jobs.is_empty() => app.lines.push(notes::NO_JOBS.into()),
+            Ok(jobs) => app.picker = Some(Picker::new(Kind::Command, "Background commands of this chat", notes::job_rows(&jobs))),
+            Err(err) => app.lines.push(format!("  fail  {}", clean(&err))),
+        },
+        Outcome::Jobs { .. } => {}
         Outcome::Extension { result: Err(err), .. } => app.lines.push(format!("  fail  {}", clean(&err))),
         Outcome::Extension { id, result: Ok((commit, lines)) } => {
             app.lines.extend(lines);
@@ -941,8 +984,8 @@ fn handle_key(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, Str
             // Enter on a menu row that is not typed out yet takes the row. It runs at once unless it needs more words.
             if let Some((cmd, help)) = menu_choice(app).filter(|(cmd, _)| *cmd != app.input) {
                 let value = cmd.contains(' ');
-                // "/use ponytail" still needs the task.
-                let more = cmd.starts_with("/use ") || !value && !OPENS_LIST.contains(&cmd.as_str()) && (!SLASH.iter().any(|(own, _)| *own == cmd) || help.contains('<') || WITH_VALUES.contains(&cmd.as_str()));
+                // "/use ponytail" still needs the task, and so do "/memory add" (the note) and "/jobs stop" (the id).
+                let more = cmd.starts_with("/use ") || matches!(cmd.as_str(), "/memory add" | "/jobs stop") || !value && !OPENS_LIST.contains(&cmd.as_str()) && (!SLASH.iter().any(|(own, _)| *own == cmd) || help.contains('<') || WITH_VALUES.contains(&cmd.as_str()));
                 app.input = if more { format!("{cmd} ") } else { cmd };
                 app.cursor = app.input.len();
                 app.menu_idx = 0;
@@ -1093,6 +1136,13 @@ fn handle_approval_key(app: &mut App, key: KeyEvent) {
 }
 
 fn handle_picker(client: &Client, app: &mut App, key: KeyEvent) -> Result<bool, String> {
+    // A question is about the text above it, which can be longer than the screen.
+    if app.picker.as_ref().is_some_and(|picker| picker.kind == Kind::Confirm) && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+        let total = transcript_row_count(app, app.view_w);
+        let to = if key.code == KeyCode::PageUp { app.scroll.saturating_add(PAGE_ROWS) } else { app.scroll.saturating_sub(PAGE_ROWS) };
+        app.scroll = text::scroll_clamp(to, total, app.view_h);
+        return Ok(false);
+    }
     let Some(picker) = app.picker.as_mut() else { return Ok(false) };
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
@@ -1177,6 +1227,13 @@ fn pick(client: &Client, app: &mut App) -> Result<bool, String> {
 fn confirmed(client: &Client, app: &mut App, action: &str) -> Result<bool, String> {
     let words: Vec<&str> = action.split(' ').collect();
     match words[..] {
+        // "Not now" carries no action: nothing to do.
+        [""] => app.lines.push("Nothing was changed.".into()),
+        ["memory", verb, id] => memory_answer(app, verb, id),
+        ["jobs", "stop", id] => {
+            let (session, id) = (app.session_id.clone(), id.to_string());
+            queue(app, Job::Aside(Box::new(move |client| Outcome::Said(notes::stop_job(client, &session, &id), false))));
+        }
         ["update"] if app.running => app.lines.push("The agent is still working. Let it finish or press Esc, then update.".into()),
         ["update"] => {
             app.update = true;
@@ -1203,7 +1260,7 @@ fn handle_mouse(client: &Client, app: &mut App, mouse: MouseEvent) -> Result<boo
         }
         _ => return Ok(false),
     };
-    if let Some(picker) = app.picker.as_mut() {
+    if let Some(picker) = app.picker.as_mut().filter(|picker| picker.kind != Kind::Confirm) {
         picker.step(rows);
     } else if let Some(approval) = &app.pending_approval {
         approval.scroll.set(approval.scroll.get().saturating_add_signed(rows));
@@ -1364,6 +1421,8 @@ fn handle_slash(client: &Client, app: &mut App, text: &str) -> Result<bool, Stri
         }
         "/theme" => app.fx.start_wipe(),
         "/update" => update_cmd(client, app, rest)?,
+        "/memory" => memory_cmd(app, rest),
+        "/jobs" => jobs_cmd(app, rest),
         "/mouse" => {
             app.mouse = match rest {
                 "on" => true,
@@ -1619,6 +1678,75 @@ fn rewind_cmd(client: &Client, app: &mut App, rest: &str) -> Result<(), String> 
     ));
     load_session(client, app, &app.session_id.clone())?;
     Ok(())
+}
+
+/// `/memory` lists what the agent remembers for this folder. It is read in the background, so the list opens a moment later.
+fn memory_cmd(app: &mut App, rest: &str) {
+    let root = app.project.clone();
+    match notes::parse_memory(rest) {
+        notes::MemoryCmd::List => queue(app, memory_job(root, true)),
+        notes::MemoryCmd::Add(text) => queue(app, Job::Aside(Box::new(move |client| Outcome::Said(notes::add_note(client, &root, &text), false)))),
+        notes::MemoryCmd::Decide(id) => confirm_suggestion(app, &id, false),
+        notes::MemoryCmd::Draft(id) => confirm_suggestion(app, &id, true),
+        notes::MemoryCmd::Forget(id) => {
+            let rows = vec![
+                Row { value: String::new(), label: "Not now".into(), about: "Nothing changes".into(), ..Default::default() },
+                Row { value: format!("memory forget {id}"), label: "Forget it".into(), about: "The agent will no longer use it. This cannot be undone".into(), ..Default::default() },
+            ];
+            app.picker = Some(Picker::new(Kind::Confirm, "Forget this note?", rows));
+        }
+        notes::MemoryCmd::Usage => app.lines.push(notes::MEMORY_USAGE.into()),
+    }
+}
+
+/// Asks keep or not for a note the agent proposed, or save or not for a skill it wrote. Opens on "Not now".
+fn confirm_suggestion(app: &mut App, id: &str, skill: bool) {
+    let Some(text) = notes::suggestion_text(&app.memory, id, skill) else {
+        return app.lines.push("That does not wait for an answer any more. See /memory.".into());
+    };
+    app.lines.push(text);
+    app.scroll = 0;
+    let item = notes::Item { id: id.to_string(), ..Default::default() };
+    let question = if skill { "Save this skill?" } else { "Keep this note?" };
+    app.picker = Some(Picker::new(Kind::Confirm, question, notes::suggestion_rows(&item, skill)));
+}
+
+/// Shows the list of `/memory`, or says that there is nothing yet. A list that is already open is not replaced.
+fn show_memory(app: &mut App, memory: &notes::Memory) {
+    let rows = notes::memory_rows(memory);
+    if rows.is_empty() {
+        app.lines.push(notes::NO_MEMORY.into());
+    } else if app.picker.is_none() {
+        app.picker = Some(Picker::new(Kind::Command, "Memory of this folder", rows));
+    } else {
+        app.fx.toast("Close the open list, then /memory again", false);
+    }
+}
+
+/// Runs what the user chose in the question about a note or a skill: "memory keep n2", "memory forget n2" and so on.
+fn memory_answer(app: &mut App, verb: &str, id: &str) {
+    let (root, verb, id) = (app.project.clone(), verb.to_string(), id.to_string());
+    queue(app, Job::Aside(Box::new(move |client| Outcome::Said(notes::decide(client, &root, &verb, &id), false))));
+}
+
+/// `/jobs` lists the background commands of this chat. Stopping one asks first.
+fn jobs_cmd(app: &mut App, rest: &str) {
+    if app.session_id.is_empty() {
+        app.lines.push("No chat is open. /new starts one, /sessions picks one.".into());
+        return;
+    }
+    let session = app.session_id.clone();
+    match notes::parse_jobs(rest) {
+        notes::JobsCmd::List => queue(app, Job::Aside(Box::new(move |client| Outcome::Jobs { result: notes::fetch_jobs(client, &session), session }))),
+        notes::JobsCmd::Stop(id) => {
+            let rows = vec![
+                Row { value: String::new(), label: "Not now".into(), about: "Nothing changes".into(), ..Default::default() },
+                Row { value: format!("jobs stop {id}"), label: "Stop it".into(), about: "It, and what it started, end now".into(), ..Default::default() },
+            ];
+            app.picker = Some(Picker::new(Kind::Confirm, "Stop this command?", rows));
+        }
+        notes::JobsCmd::Usage => app.lines.push(notes::JOBS_USAGE.into()),
+    }
 }
 
 /// Runs one of the engine's commands: the engine expands its text and starts the turn.
@@ -1881,6 +2009,10 @@ fn list_sessions(client: &Client) -> Result<Vec<(String, String, String)>, Strin
     Ok(rows)
 }
 
+fn waits_line(at: &str) -> String {
+    format!("  Waiting for a model. This chat goes on by itself at about {}. A new message from you ends the waiting.", clean(at))
+}
+
 fn load_session(client: &Client, app: &mut App, session_id: &str) -> Result<Option<String>, String> {
     let session = client.get(&format!("/v1/sessions/{session_id}"))?;
     let transcript = client.get(&format!("/v1/sessions/{session_id}/transcript"))?;
@@ -1911,6 +2043,9 @@ fn load_session(client: &Client, app: &mut App, session_id: &str) -> Result<Opti
         let open = client.get("/v1/approvals?status=pending")?;
         let open: Vec<String> = open.as_array().into_iter().flatten().map(|row| json_str(row, "id")).collect();
         keep_open_approvals(app, &open);
+    }
+    if let Some(at) = client.get(&format!("/v1/sessions/{session_id}/steer")).ok().and_then(|body| body["later"]["time"].as_str().map(str::to_string)) {
+        app.lines.push(waits_line(&at));
     }
     if app.lines.is_empty() {
         app.lines.push(EMPTY_HINT.into());
@@ -1980,6 +2115,18 @@ fn apply_event(app: &mut App, event: &Value) {
             }
             app.lists.models.sort_by_key(|row| (stars.iter().position(|star| *star == row.route).unwrap_or(usize::MAX), !row.free));
         }
+        "chat.wait" => {
+            if let Some(at) = payload["time"].as_str().filter(|_| payload["starting"] != true) {
+                app.lines.push(waits_line(at));
+            }
+        }
+        "learn.updated" => {
+            // The engine sends the folder with the event; another folder's notes are not this chat's business.
+            if payload["root"].as_str().is_none_or(|root| root == app.project) {
+                let job = memory_job(app.project.clone(), false);
+                queue(app, job);
+            }
+        }
         "subagent.updated" => {
             if let Some(agent) = app.activity.agents.iter().find(|agent| Some(agent.id.as_str()) == payload["id"].as_str() && !agent.state.open()) {
                 let line = agent_result(agent);
@@ -2025,7 +2172,7 @@ fn apply_event(app: &mut App, event: &Value) {
             }
             app.live = false;
             app.lines.retain(|line| line != EMPTY_HINT);
-            app.lines.push(format!("you  {text}"));
+            app.lines.push(format!("you  {}", text::picture_names(text)));
         }
         "message.assistant.delta" => {
             let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
@@ -2044,7 +2191,7 @@ fn apply_event(app: &mut App, event: &Value) {
                 app.lines.push(format!("ai   {text}"));
             }
         }
-        "model.switched" => {
+        "agent.note" | "model.switched" => {
             app.live = false;
             app.lines.push(format!("  {}", clean(payload.get("text").and_then(Value::as_str).unwrap_or(""))));
         }
@@ -2430,6 +2577,8 @@ fn slash_menu(app: &App) -> Vec<(String, String)> {
             efforts
         }
         "mode" => MODE_HELP.to_vec(),
+        "memory" => vec![("add", "save a note for this folder: /memory add <text>")],
+        "jobs" => vec![("stop", "stop a running command: /jobs stop <id>")],
         "update" => vec![("check", "look for a new InfaixCode"), ("install", "leave and get it"), ("models", "ask your providers for their newest models"), ("skills", "look for newer extensions")],
         "mouse" => vec![("on", "click models, effort, mode and rows"), ("off", "the terminal selects text as usual")],
         "trust" => vec![("on", "scripts, hooks and tools of this folder may run"), ("off", "nothing of this folder runs by itself")],
@@ -2454,7 +2603,9 @@ const ACTIVITY_FROM: u16 = 20;
 
 fn regions(area: Rect, app: &App) -> Regions {
     let matches = if app.pending_approval.is_some() { 0 } else { slash_menu(app).len() };
-    let slash_height = if matches == 0 { 0 } else { matches.min(MENU_ROWS) as u16 + 2 };
+    // A question can be about the text above it, so it takes its own room and covers nothing.
+    let asks = app.picker.as_ref().filter(|picker| picker.kind == Kind::Confirm).map_or(0, |picker| picker.window(usize::MAX).len() as u16 + 2);
+    let slash_height = if matches == 0 { asks } else { matches.min(MENU_ROWS) as u16 + 2 };
     if at_home(app) {
         return home_regions(area, app, slash_height);
     }
@@ -2702,6 +2853,7 @@ fn draw_picker(frame: &mut ratatui::Frame, app: &App, picker: &Picker, composer:
     let keys = match picker.kind {
         Kind::Models => "Enter picks, Ctrl+F marks a favourite, Esc closes",
         Kind::Skills => "Enter pins or unpins, Esc closes",
+        Kind::Confirm => "Enter picks, PgUp reads above, Esc closes",
         _ => "Enter picks, Esc closes",
     };
     let title = format!(" {}  ", text::take_width(&clean(&picker.title), inner.saturating_sub(4)));
@@ -3047,6 +3199,8 @@ mod tests {
             first_prompt: None,
             fx: Fx::default(),
             skills: Vec::new(),
+            suggestions: None,
+        memory: notes::Memory::default(),
             jobs,
             quit: false,
             menu_idx: 0,
@@ -3059,6 +3213,84 @@ mod tests {
             view_w: 80,
             view_h: 10,
         }
+    }
+
+    #[test]
+    fn memory_and_jobs_are_commands_that_take_words() {
+        assert!(SLASH.iter().any(|(name, _)| *name == "/memory") && SLASH.iter().any(|(name, _)| *name == "/jobs"));
+        assert!(TAKES.contains(&"/memory") && TAKES.contains(&"/jobs"), "/memory add <text> is a command, not a sentence");
+        assert!(OPENS_LIST.contains(&"/memory") && OPENS_LIST.contains(&"/jobs"));
+        let mut app = test_app();
+        app.input = "/memory ".into();
+        assert_eq!(slash_menu(&app).into_iter().map(|(name, _)| name).collect::<Vec<_>>(), ["/memory add"]);
+        app.input = "/jobs ".into();
+        assert_eq!(slash_menu(&app).into_iter().map(|(name, _)| name).collect::<Vec<_>>(), ["/jobs stop"]);
+    }
+
+    #[test]
+    fn a_new_suggestion_is_announced_once() {
+        let mut app = test_app();
+        let learn = |ids: &[&str]| notes::Memory { waiting: ids.iter().map(|id| notes::Item { id: id.to_string(), text: "Use pnpm".into(), ..Default::default() }).collect(), ..Default::default() };
+        // The first read only remembers what waits already.
+        apply_outcome(&mut app, Outcome::Memory { result: Ok(learn(&["n2"])), open: false });
+        assert!(app.lines.is_empty());
+        apply_outcome(&mut app, Outcome::Memory { result: Ok(learn(&["n2"])), open: false });
+        assert!(app.lines.is_empty(), "the same suggestion is not new");
+        apply_outcome(&mut app, Outcome::Memory { result: Ok(learn(&["n2", "n3"])), open: false });
+        assert_eq!(app.lines, [notes::WANTS_MEMORY]);
+    }
+
+    #[test]
+    fn the_background_commands_open_only_for_their_chat() {
+        let mut app = test_app();
+        apply_outcome(&mut app, Outcome::Jobs { session: "other".into(), result: Ok(Vec::new()) });
+        assert!(app.lines.is_empty() && app.picker.is_none());
+        apply_outcome(&mut app, Outcome::Jobs { session: "s".into(), result: Ok(Vec::new()) });
+        assert_eq!(app.lines, [notes::NO_JOBS]);
+        let job = notes::Job { id: "cmd_1".into(), command: "npm run dev".into(), running: true, exit: String::new() };
+        apply_outcome(&mut app, Outcome::Jobs { session: "s".into(), result: Ok(vec![job]) });
+        assert_eq!(app.picker.as_ref().expect("the list opens").rows[0].value, "/jobs stop cmd_1");
+    }
+
+    #[test]
+    fn the_question_about_a_skill_covers_none_of_it() {
+        let mut app = test_app();
+        app.lines = (0..60).map(|n| format!("line {n}")).collect();
+        let body = (1..=8).map(|n| format!("S{n}")).chain(["LAST-STEP push --force".to_string()]).collect::<Vec<_>>().join("\n");
+        app.memory = notes::read_memory(&json!({ "drafts": [{ "id": "d1", "name": "ship", "description": "Ships", "body": body, "replaces": true }] }));
+        memory_cmd(&mut app, "draft d1");
+        for (width, height) in [(90, 30), (130, 40)] {
+            let shown = screen(&app, width, height).0.join("\n");
+            for text in ["S1", "S8", "LAST-STEP push --force", "replaces it", "Save this skill?", "Not now"] {
+                assert!(shown.contains(text), "{text} is not on a screen of {width}x{height}:\n{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_suggestion_asks_before_it_is_kept_or_forgotten() {
+        let mut app = test_app();
+        memory_cmd(&mut app, "decide n2");
+        assert!(app.picker.is_none(), "nothing is asked about a note that was not read");
+        app.lines.clear();
+        app.memory = notes::read_memory(&json!({
+            "kept": [{ "id": "n1", "text": "Use npm" }],
+            "waiting": [{ "id": "n2", "text": "Use pnpm", "replaces": "n1" }],
+            "drafts": [{ "id": "d1", "name": "ship", "description": "Ships", "body": "Step one\u{1b}[2J\nStep two" }],
+        }));
+        memory_cmd(&mut app, "draft d1");
+        assert!(app.lines[0].contains("Step one") && app.lines[0].contains("\nStep two") && !app.lines[0].contains('\u{1b}'), "{}", app.lines[0]);
+        app.picker = None;
+        memory_cmd(&mut app, "decide n2");
+        assert!(app.lines[1].contains("Use pnpm") && app.lines[1].contains("Use npm"), "the note it replaces is named");
+        app.lines.clear();
+        let picker = app.picker.take().expect("a question opens");
+        assert_eq!((picker.kind, picker.rows[0].label.as_str(), picker.rows[1].value.as_str()), (Kind::Confirm, "Not now", "memory keep n2"));
+        memory_cmd(&mut app, "forget n1");
+        let picker = app.picker.take().expect("forgetting asks too");
+        assert_eq!(picker.rows[1].value, "memory forget n1");
+        memory_cmd(&mut app, "delete n1");
+        assert_eq!(app.lines, [notes::MEMORY_USAGE]);
     }
 
     #[test]

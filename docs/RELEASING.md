@@ -22,7 +22,8 @@ These three are yours to do. Nothing here does them for you.
 
 2. **Give it to GitHub**, if GitHub makes the releases. In the repository: Settings, Environments, New environment,
    name it `release`. Under "Required reviewers" add yourself, so that a pushed tag alone cannot use the key. Then add
-   the secret `INFAIX_UPDATE_KEY` there, with the whole text of `update-key.pem`.
+   the secret `INFAIX_UPDATE_KEY` there, with the whole text of `update-key.pem`. Lost line breaks do not matter. If a part is missing, the
+   build page says how many characters arrived; a whole key has 64 between its first and last line.
 
 3. **Choose a licence** and put it in a file named `LICENSE`. The installer shows it when it is there. Without one,
    nobody is allowed to do anything with InfaixCode beyond what GitHub's terms say.

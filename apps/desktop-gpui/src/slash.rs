@@ -195,10 +195,18 @@ impl Shell {
         self.slash = State { seen: text, ..State::default() };
     }
 
+    /// The row the list shows as picked. The list can shrink while it is open, so the pick is kept inside it, as it is drawn.
+    fn picked_row(&self, cx: &App) -> Option<Row> {
+        let rows = self.slash_rows(cx);
+        let at = self.slash.pick.min(rows.len().checked_sub(1)?);
+        rows.into_iter().nth(at)
+    }
+
     pub(crate) fn walk_slash(&mut self, by: isize, cx: &mut Context<Self>) -> bool {
         let count = self.slash_rows(cx).len() as isize;
         if count > 0 {
-            self.slash.pick = (self.slash.pick as isize + by).rem_euclid(count) as usize;
+            let at = self.slash.pick.min(count as usize - 1) as isize;
+            self.slash.pick = (at + by).rem_euclid(count) as usize;
             self.slash.walked = true;
             cx.notify();
         }
@@ -213,7 +221,7 @@ impl Shell {
 
     /// Tab: puts the row into the box without running it.
     pub(crate) fn fill_slash(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(row) = self.slash_rows(cx).into_iter().nth(self.slash.pick) else { return false };
+        let Some(row) = self.picked_row(cx) else { return false };
         let text = if row.ready { row.fill } else { format!("{} ", row.fill) };
         self.composer.update(cx, |input, cx| input.set_text(&text, cx));
         cx.notify();
@@ -223,7 +231,7 @@ impl Shell {
     /// Enter. True when the message box held a command and nothing is left to send.
     pub(crate) fn enter_slash(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut text = self.composer.read(cx).text().trim().to_string();
-        if let Some(row) = self.slash_rows(cx).into_iter().nth(self.slash.pick) {
+        if let Some(row) = self.picked_row(cx) {
             if !row.ready || (row.guess && !self.slash.walked) {
                 return self.fill_slash(cx);
             }
@@ -285,8 +293,7 @@ impl Shell {
             "mode" => {
                 need("ask, auto-edit or plan")?;
                 let (id, label, _) = prefs::MODES.iter().find(|(id, ..)| mode_word(id) == value || *id == value).ok_or("Modes are ask, auto-edit and plan.")?;
-                self.prefs.mode = id.to_string();
-                self.save_prefs();
+                self.set_mode(id);
                 self.toast(format!("Mode: {label}"), Tone::Ok);
             }
             "compact" => self.compact_now(),

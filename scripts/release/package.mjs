@@ -255,18 +255,40 @@ export function takeKey(env = process.env) {
   return { text, file };
 }
 
+/**
+ * The private key out of what was pasted. A web form can lose the line breaks or the first and last line, and none of that
+ * changes the key. What cannot be used is described by its shape only, never by its content.
+ */
+export function readPrivateKey(text) {
+  const plain = String(text).replace(/^\uFEFF/, "").replace(/\\r|\\n/g, "\n").trim().replace(/^["'`]+|["'`]+$/g, "").trim();
+  const body = plain.replace(/-+\s*(BEGIN|END)[A-Z ]*-+/g, "").replace(/\s+/g, "");
+  const wrong = (what) => new Error(`INFAIX_UPDATE_KEY is not the private update key: ${what}. Copy the whole file update-key.pem again.`);
+  if (!body) throw wrong(plain ? "it has only the BEGIN and END lines" : "it is empty");
+  if (/PUBLIC KEY/.test(plain)) throw wrong("it is the public half, from update-key.pub");
+  if (/^[A-Za-z]:[\\/]|\.pem$/i.test(plain)) throw wrong("it is the name of the file, not what is in it");
+  if (!/^[A-Za-z0-9+/]+=*$/.test(body)) throw wrong(`it has characters that no key has (${body.length} characters in all)`);
+  try {
+    return createPrivateKey({ key: Buffer.from(body, "base64"), format: "der", type: "pkcs8" });
+  } catch {
+    throw wrong(`a part is missing or was changed (${body.length} characters without the first and last line; a whole one has 64)`);
+  }
+}
+
 function updateKeys(given, test, publicFile, publicOnly) {
   if (test) return {};
   if (!fs.existsSync(publicFile)) throw new Error("There is no update key yet. Make one with: npm run release:key. To only try the installer, add --test.");
   if (publicOnly) return {};
-  const text = given.text ?? (given.file && fs.readFileSync(given.file, "utf8"));
-  if (!text) throw new Error("The private update key is missing. Set INFAIX_UPDATE_KEY_FILE to where it is. To only try the installer, add --test.");
-  let secret;
-  try {
-    secret = createPrivateKey(text);
-  } catch {
-    throw new Error("INFAIX_UPDATE_KEY is not a private key in PEM form.");
+  let text = given.text;
+  if (!text && given.file) {
+    try {
+      text = fs.readFileSync(given.file, "utf8");
+    } catch {
+      // Its own message would name the path, and somebody may have put the key itself there.
+      throw new Error("The file named in INFAIX_UPDATE_KEY_FILE cannot be read. It takes a path; the text of the key belongs in INFAIX_UPDATE_KEY.");
+    }
   }
+  if (!text) throw new Error("The private update key is missing. Set INFAIX_UPDATE_KEY_FILE to where it is. To only try the installer, add --test.");
+  const secret = readPrivateKey(text);
   const open = createPublicKey(fs.readFileSync(publicFile, "utf8"));
   if (!createPublicKey(secret).equals(open)) throw new Error("The private update key does not belong to update-key.pub. Installed copies would refuse this release.");
   return { secret, open };
@@ -351,6 +373,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     main();
   } catch (err) {
     console.error(`\nNot packaged: ${err.message}`);
+    // On GitHub also on the page of the run, where it can be read without opening the log.
+    if (process.env.GITHUB_ACTIONS) console.log(`::error title=Not packaged::${err.message.replace(/%/g, "%25").replace(/\r?\n/g, "%0A")}`);
     process.exitCode = 1;
   }
 }

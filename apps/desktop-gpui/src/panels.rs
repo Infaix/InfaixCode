@@ -7,6 +7,12 @@ use crate::menubar::What;
 use crate::studio::{Shelf, outline, s};
 use widgets::{control, glass, toggle};
 
+/// A registry tool is there when a listed tool server runs the same command with the same arguments. The engine's add checks it the same way.
+pub(crate) fn tool_is_listed(listed: &[Value], row: &Value) -> bool {
+    let command = row["command"].as_str().unwrap_or("");
+    !command.is_empty() && listed.iter().any(|server| server["command"].as_str() == Some(command) && server["args"] == row["args"])
+}
+
 fn note(t: &Theme, text: impl Into<SharedString>) -> gpui::Div {
     div().px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(t.muted).child(text.into())
 }
@@ -745,7 +751,12 @@ impl Shell {
         let tool = self.studio.shelf == Shelf::Tools;
         let id = s(row, "id").to_string();
         let working = self.studio.ext_busy.as_deref() == Some(&id);
-        let there = row["installed"].as_bool() == Some(true) || self.studio.installed.iter().flatten().any(|known| s(known, "id").eq_ignore_ascii_case(&id));
+        // Tool servers are listed by the engine's tool list, not by the extensions list.
+        let there = if tool {
+            tool_is_listed(self.servers.as_deref().unwrap_or_default(), row)
+        } else {
+            row["installed"].as_bool() == Some(true) || self.studio.installed.iter().flatten().any(|known| s(known, "id").eq_ignore_ascii_case(&id))
+        };
         let facts = if tool {
             format!("{} {}", s(row, "command"), row["args"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
         } else {

@@ -12,6 +12,7 @@ import { headTail } from "./output.ts";
 import { parseToolArguments } from "./tool-args.ts";
 import { SAVED_NOTE, createToolHost, savedNote } from "./tools.ts";
 import type { AgentRunOptions, ToolHost, ToolResult } from "./types.ts";
+import { hasPictures } from "#platform";
 
 export type { AgentUsage } from "./gate-client.ts";
 
@@ -145,6 +146,8 @@ class AgentRun {
   private readonly fallbacks: NonNullable<AgentRunOptions["fallbacks"]>;
   /** What each model said that could not go on. */
   private readonly failed: string[] = [];
+  /** Models that refused a picture in this run. */
+  private readonly blind = new Set<string>();
   private requests = 0;
   private outputTokens = OUTPUT_TOKENS;
   private canGrowOutput = true;
@@ -324,7 +327,7 @@ class AgentRun {
         return await callGate(this.opts, this.messages, tools, this.outputTokens, (text) => {
           shown += text;
           this.emit("message.assistant.delta", { text });
-        });
+        }, !this.blind.has(this.opts.model));
       } catch (err) {
         if (shown) {
           // Close the half-written answer, so clients and the stored history keep what the user saw.
@@ -336,6 +339,11 @@ class AgentRun {
         }
         this.throwIfAborted();
         if (!(err instanceof GateError)) throw err;
+        if (err.blind && !this.blind.has(this.opts.model) && this.messages.some((message) => message.role === "user" && hasPictures(message.content ?? ""))) {
+          this.blind.add(this.opts.model);
+          this.emit("agent.note", { text: `${modelText(this.opts.model)} cannot see pictures, so it only gets their names. Choose a model that can see to have them looked at.` });
+          continue;
+        }
         if (this.outputTokens > OUTPUT_TOKENS && err.refused) {
           // The larger output limit was refused (budget, or more than the model allows): go back to the normal one.
           this.outputTokens = OUTPUT_TOKENS;

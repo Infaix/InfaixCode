@@ -419,11 +419,17 @@ impl Shell {
             }
             let id = line.id;
             // A command expands to pages of instructions. The start is enough to recognise it.
-            let (long, open) = (line.text.len() > 1500, self.open_tools.contains(&id));
+            let open = self.open_tools.contains(&id);
             col = col.child(match line.who {
-                Who::You => div()
+                Who::You => {
+                    let (words, pictures) = attach::pictures(&line.text);
+                    let long = words.len() > 1500;
+                    div()
                     .flex()
-                    .justify_end()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(6.))
+                    .children(self.sent_pictures(t, id, pictures))
                     .child(
                         div()
                             .max_w(relative(0.88))
@@ -435,7 +441,7 @@ impl Shell {
                             .border_color(t.line)
                             .line_height(relative(1.5))
                             .when(Some(id) == self.pending.as_ref().map(|(line, _)| *line), |el| el.opacity(0.7))
-                            .child(if long && !open { format!("{}...", line.text.chars().take(600).collect::<String>()) } else { line.text.clone() })
+                            .child(if long && !open { format!("{}...", words.chars().take(600).collect::<String>()) } else { words })
                             .when(long, |el| {
                                 el.child(ghost(t, SharedString::from(format!("more-{id}")), if open { "Show less" } else { "Show all" }).mt(px(8.)).on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.open_tools.remove(&id) {
@@ -445,7 +451,8 @@ impl Shell {
                                 })))
                             }),
                     )
-                    .into_any_element(),
+                    .into_any_element()
+                }
                 Who::Agent => div()
                     .flex()
                     .flex_col()
@@ -713,9 +720,10 @@ impl Shell {
                     .shadow_md()
                     // Files can be dropped anywhere on the box.
                     .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _, cx| {
-                        this.attach_files(paths.paths());
+                        this.attach_files(paths.paths(), cx);
                         cx.notify();
                     }))
+                    .on_action(cx.listener(|this, _: &input::Paste, _, cx| this.paste_files(cx)))
                     .drag_over::<gpui::ExternalPaths>({
                         let edge = t.accent;
                         move |style, _, _, _| style.border_color(edge)
@@ -728,6 +736,7 @@ impl Shell {
                     })
                     .children(self.slash_list(t, cx))
                     .children(self.mention_list(t, cx))
+                    .children(self.later_bar(t, cx))
                     .children(self.waiting_list(t, cx))
                     .child(
                         div()
@@ -792,7 +801,7 @@ impl Shell {
                                         cx.notify();
                                     })),
                             )
-                            .child(icon_button(t, "attach", "Attach files", Icon::Clip, t.text).tooltip(tip(t, "Attach text files. You can also drop them on this box")).on_click(cx.listener(|this, _, _, cx| {
+                            .child(icon_button(t, "attach", "Attach files", Icon::Clip, t.text).tooltip(tip(t, "Attach files, PDFs, documents or pictures. You can also drop or paste them here")).on_click(cx.listener(|this, _, _, cx| {
                                 this.pick_files(cx);
                                 cx.notify();
                             })))

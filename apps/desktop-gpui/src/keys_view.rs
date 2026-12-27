@@ -149,10 +149,16 @@ impl Shell {
             }
             ("effort", answer) => self.effort_answer(answer),
             ("steer", answer) => self.steer_answer(&kind, answer),
+            ("later-stop", answer) => self.stopped_waiting(&kind, answer, cx),
+            ("later", answer) => self.later_answer(&kind, answer, cx),
+            ("waits-mode", Err(err)) => self.toast(format!("Chats that wait for a model keep their old mode. {err}"), Tone::Danger),
+            ("said", answer) => self.said_answer(&kind, answer, cx),
+            ("attach", answer) => self.attach_answer(&kind, answer),
             ("agents" | "box" | "agents-set", answer) => self.agents_answer(&what, answer),
             ("taken", answer) => self.taken_answer(&kind, answer, cx),
             ("waiting", Ok(body)) if self.session.as_ref() == Some(&kind) => {
                 let row = |row: &Value| Some((row["id"].as_str()?.to_string(), row["text"].as_str()?.to_string()));
+                self.take_later(&body["later"]);
                 self.waiting = body["waiting"].as_array().into_iter().flatten().filter_map(row).collect();
             }
             ("waiting", _) => {}
@@ -163,6 +169,7 @@ impl Shell {
             ("settings", Ok(body)) => {
                 self.compact_at = body["compactAt"].as_f64().unwrap_or(self.compact_at);
                 self.agents.checks = body["checks"].as_bool().unwrap_or(true);
+                self.order.always_wait = body["waitAtLimits"].as_bool().unwrap_or(false);
             }
             ("mine", Ok(_)) if !self.prefs.models_shared => {
                 // Once: bring the ones this app remembers from before they were shared.

@@ -438,7 +438,11 @@ impl Shell {
                 let (fresh, licensed) = (if repos.fresh { "1" } else { "" }, if repos.licensed { "1" } else { "" });
                 self.ide_get("packs/search", &[("q", &query), ("kind", kind), ("language", language), ("sort", sort), ("fresh", fresh), ("licensed", licensed), ("page", &page)], Tag::Found)
             }
-            Shelf::Tools => self.ide_get("extensions/tools", &[("q", &query)], Tag::ToolsFound),
+            Shelf::Tools => {
+                // The tools listed as installed come from the engine's tool list, which may not have been read yet.
+                self.reload("tools");
+                self.ide_get("extensions/tools", &[("q", &query)], Tag::ToolsFound);
+            }
             Shelf::Installed => self.load_installed(),
         }
     }

@@ -25,7 +25,7 @@ import {
 } from "#platform";
 import { acquireLock, releaseLock, removeDiscovery, writeDiscovery } from "./discovery.ts";
 import { sweepOutputs } from "./outputs.ts";
-import { createHandler, checkerFor, jobsFor, mcpFor, missionsFor, teamFor, type EngineState } from "./server.ts";
+import { createHandler, checkerFor, jobsFor, mcpFor, missionsFor, teamFor, waitsFor, type EngineState } from "./server.ts";
 import { stopChecks } from "./missions.ts";
 import { anyRun, shutdownRuns } from "./supervisor.ts";
 
@@ -126,6 +126,7 @@ async function main(): Promise<void> {
   // Missions are persistent: the ones that were running when the engine stopped carry on.
   sweepOutputs();
   tidyDaily(db, anyRun);
+  waitsFor(state).resume();
   missionsFor(state).resumeAll();
   teamFor(state).start();
 
@@ -135,6 +136,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     teamFor(state).close();
     mcpFor(state).close();
+    waitsFor(state).close();
     shutdownRuns(deps);
     stopChecks();
     jobsFor(state).close();

@@ -41,6 +41,13 @@ export class Selector {
     });
   }
 
+  /** When one of these can be asked: now, at a time, or not before something else changes. */
+  nextAt(order: string[], now = Date.now()): "now" | string | undefined {
+    const rows = this.state(order, now);
+    if (rows.some((row) => !row.why)) return "now";
+    return rows.flatMap((row) => row.until ?? []).sort()[0];
+  }
+
   rest(model: string, why: Why, retryAt?: string, now = Date.now()): void {
     // A cap of yours says nothing about the model.
     if (why === "your_limit") return;

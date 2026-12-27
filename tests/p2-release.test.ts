@@ -14,7 +14,7 @@ import { VERSION } from "../packages/platform/src/index.ts";
 // @ts-expect-error plain JavaScript, so it runs before anything is set up
 import { PLACES, agreed, setVersion } from "../scripts/release/version.mjs";
 // @ts-expect-error plain JavaScript
-import { MIN_WINDOWS_BUILD, manifest, mayShip, neededLibraries, notes, sources, takeKey, wanted } from "../scripts/release/package.mjs";
+import { MIN_WINDOWS_BUILD, manifest, mayShip, neededLibraries, notes, readPrivateKey, sources, takeKey, wanted } from "../scripts/release/package.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const windows = process.platform === "win32";
@@ -305,6 +305,19 @@ describe("an update from a release", { timeout: 60_000 }, () => {
 });
 
 describe("the key for updates", () => {
+  it("is read however it was pasted, and a wrong one says what is wrong without showing it", () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const pem = privateKey.export({ type: "pkcs8", format: "pem" }) as string;
+    const [first, body, last] = pem.trim().split("\n");
+    for (const text of [pem, pem.trim(), pem.replaceAll("\n", "\r\n"), `${first} ${body} ${last}`, first + body + last, body, `"${pem}"`, pem.replaceAll("\n", "\\n"), `\ufeff  ${pem}\n\n`, `${first}\n${body.slice(0, 30)}\n${body.slice(30)}\n${last}`]) assert.ok(readPrivateKey(text).equals(privateKey));
+    const says = (text: string, wanted: RegExp) => assert.throws(() => readPrivateKey(text), (err: Error) => wanted.test(err.message) && !err.message.includes(body.slice(8, 20)));
+    says("", /empty/);
+    says(`${first}\n${last}`, /only the BEGIN/);
+    says(publicKey.export({ type: "spki", format: "pem" }) as string, /public half/);
+    says("C:\\Users\\me\\update-key.pem", /name of the file/);
+    says(pem.replace(body, body.slice(0, 40)), /40 characters/);
+    says(pem.replace(body, `${body.slice(0, 20)}...`), /characters that no key has/);
+  });
   it("is never made inside the repository, and never twice", () => {
     const run = (file: string) => spawnSync(process.execPath, [path.join(ROOT, "scripts/release/key.mjs"), file], { encoding: "utf8" });
     const inside = run(path.join(ROOT, "key.pem"));

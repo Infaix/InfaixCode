@@ -3,7 +3,7 @@ import { redactSecrets } from "#security";
 import { readCompletionStream } from "./stream.ts";
 import type { StreamHooks } from "./stream.ts";
 import { failureOf, failureOfError } from "./failure.ts";
-import { isVariant, lmModels, lmRoom, runsElsewhere, tidyVariants } from "./local.ts";
+import { isVariant, lmModels, lmRoom, lmSees, runsElsewhere, tidyVariants } from "./local.ts";
 import type { Fill } from "./validate.ts";
 import { lmLevels, ollamaLevels, openRouterLevels, withLevel } from "./effort.ts";
 import type { Levels } from "./effort.ts";
@@ -18,6 +18,8 @@ export interface ProviderModel extends Levels {
   local: boolean;
   /** Context window in tokens, when the provider says. */
   contextTokens?: number;
+  /** Whether the model reads pictures: true yes, false no, absent when the provider does not say. */
+  sees?: boolean;
 }
 
 export interface AccountContext {
@@ -151,6 +153,18 @@ export function contextTokens(model: Record<string, unknown>): { contextTokens?:
   return sizes.length ? { contextTokens: Math.min(...sizes) } : {};
 }
 
+/** OpenRouter lists `architecture.input_modalities`. Undefined when the list is not there. */
+function openRouterSees(model: Record<string, unknown>): boolean | undefined {
+  const architecture = (model.architecture ?? {}) as { input_modalities?: unknown };
+  return Array.isArray(architecture.input_modalities) ? architecture.input_modalities.includes("image") : undefined;
+}
+
+/** Ollama's /api/show lists what a model can do, and "vision" is reading pictures. Undefined when the list is not there. */
+export function ollamaSees(info: unknown): boolean | undefined {
+  const list = (info as { capabilities?: unknown } | undefined)?.capabilities;
+  return Array.isArray(list) ? list.includes("vision") : undefined;
+}
+
 async function getJson(url: string, headers: Record<string, string>): Promise<Record<string, unknown>> {
   const response = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
   if (!response.ok) {
@@ -174,7 +188,7 @@ export async function listModels(kind: string, account: AccountContext): Promise
   assertKeyOrigin(kind, account);
   const local = isLocalProvider(kind, account.baseUrl);
   if (kind === "echo") {
-    return [{ model: "echo", priceIn: 0, priceOut: 0, free: true, classification: "local", local: true }];
+    return [{ model: "echo", priceIn: 0, priceOut: 0, free: true, classification: "local", local: true, sees: true }];
   }
   if (kind === "ollama") {
     const root = account.baseUrl.replace(/\/v1\/?$/, "");
@@ -191,6 +205,7 @@ export async function listModels(kind: string, account: AccountContext): Promise
         const near = nearby && !runsElsewhere(model);
         return {
           ...ollamaLevels(about[at]),
+          sees: ollamaSees(about[at]),
           model: model.name as string,
           priceIn: near ? 0 : null,
           priceOut: near ? 0 : null,
@@ -210,6 +225,7 @@ export async function listModels(kind: string, account: AccountContext): Promise
       free: near,
       classification: near ? "local" : "unclassified",
       contextTokens: lmRoom(row),
+      sees: lmSees(row),
       ...lmLevels(row),
       local,
     }));
@@ -228,6 +244,7 @@ export async function listModels(kind: string, account: AccountContext): Promise
           ...prices,
           ...contextTokens(model),
           ...openRouterLevels(model),
+          sees: openRouterSees(model),
           local: false,
         };
       });
@@ -386,15 +403,31 @@ export interface ChatResult {
   json: Record<string, unknown>;
 }
 
+/** The text of a message, and how many pictures it carries. Content is a string, or a list of text and image_url parts. */
+function contentOf(content: unknown): { text: string; pictures: number } {
+  if (typeof content === "string") return { text: content, pictures: 0 };
+  if (!Array.isArray(content)) return { text: "", pictures: 0 };
+  const texts: string[] = [];
+  let pictures = 0;
+  for (const part of content as Array<{ type?: unknown; text?: unknown } | null>) {
+    if (part?.type === "image_url") pictures += 1;
+    else if (part?.type === "text" && typeof part.text === "string") texts.push(part.text);
+  }
+  return { text: texts.join("\n"), pictures };
+}
+
 function echoReply(body: Record<string, unknown>): Record<string, unknown> {
-  const messages = (body.messages ?? []) as Array<{ role?: string; content?: string | null }>;
+  const messages = (body.messages ?? []) as Array<{ role?: string; content?: unknown }>;
   const last = messages[messages.length - 1];
   const lastUser = [...messages].reverse().find((message) => message.role === "user");
-  const text = typeof lastUser?.content === "string" ? lastUser.content.split(ADDED)[0].trim() : "";
+  const spoken = contentOf(lastUser?.content);
+  const text = spoken.text.split(ADDED)[0].trim();
+  // What the echo says back: its words, and a count of the pictures it was sent.
+  const shown = [text, spoken.pictures ? `[${spoken.pictures} pictures]` : ""].filter(Boolean).join(" ");
   const usage = { prompt_tokens: 12, completion_tokens: 24, total_tokens: 36 };
 
   if (last?.role === "tool") {
-    const output = typeof last.content === "string" ? last.content.slice(0, 1500) : "";
+    const output = contentOf(last.content).text.slice(0, 1500);
     return {
       id: "echo",
       object: "chat.completion",
@@ -458,8 +491,8 @@ function echoReply(body: Record<string, unknown>): Record<string, unknown> {
         index: 0,
         message: {
           role: "assistant",
-          content: text
-            ? `Echo mode (no model configured). You said: ${text}\n\nAdd a provider with \`infaix providers add ollama\` (or openrouter/deepseek/nvidia) to use a real model.`
+          content: shown
+            ? `Echo mode (no model configured). You said: ${shown}\n\nAdd a provider with \`infaix providers add ollama\` (or openrouter/deepseek/nvidia) to use a real model.`
             : "Echo mode (no model configured).",
         },
         finish_reason: "stop",

@@ -104,7 +104,7 @@ fn run_headless_inner(client: &Client, args: &CliArgs) -> Result<i32, String> {
                         }
                     }
                     // Beside the answer, so a script that reads the answer is not disturbed.
-                    "model.switched" if args.output_format == OutputFormat::Text => {
+                    "agent.note" | "model.switched" if args.output_format == OutputFormat::Text => {
                         eprintln!("{}", tame(payload.get("text").and_then(Value::as_str).unwrap_or(""), told));
                     }
                     "message.assistant.final" => {

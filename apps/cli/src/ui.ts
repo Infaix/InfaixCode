@@ -350,6 +350,7 @@ export async function runRepl(client: EngineClient, opts?: { sessionId?: string 
         if (next !== undefined) lastCtxPct = next;
         break;
       }
+      case "agent.note":
       case "model.switched":
         console.log(dim(`[${String((payload as { text?: string }).text ?? "")}]`));
         break;

@@ -26,6 +26,7 @@ import { chosenLevel, levelsFor, outputRoom } from "./effort.ts";
 import { checkBudget, settleUnfinished, recordUsage, release, reserve, incrementGrantUsage, getGrant } from "./ledger.ts";
 import { resolveProviderKey, resolveRowKey } from "./credentials.ts";
 import { PROVIDER_KIND, checkKey, clampMaxTokens, forwardBody, parseFill, parseGrant } from "./validate.ts";
+import { PICTURE_CHARS, checkPictures } from "./pictures.ts";
 import { AutoSync } from "./autosync.ts";
 import { connectLocal, download, isLocalKind, localRoom, localView, lookUp, readyLocal, stopDownload } from "./local.ts";
 import type { LocalKind } from "./local.ts";
@@ -82,13 +83,17 @@ function safeEqual(left: string, right: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+const JSON_LIMIT = 10 * 1024 * 1024;
+/** Chat requests may carry up to 20 MB of pictures, which is about 27 MB as base64, plus the text. */
+const CHAT_LIMIT = 30 * 1024 * 1024;
+
+async function readBody(req: IncomingMessage, limit = JSON_LIMIT): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buffer = chunk as Buffer;
     size += buffer.length;
-    if (size > 10 * 1024 * 1024) throw new ApiError(ErrorCodes.BAD_REQUEST, "request body too large", 413);
+    if (size > limit) throw new ApiError(ErrorCodes.BAD_REQUEST, "request body too large", 413);
     chunks.push(buffer);
   }
   if (chunks.length === 0) return {};
@@ -283,7 +288,8 @@ async function handleAdmin(req: IncomingMessage, res: ServerResponse, segments: 
   if (action === "models" && method === "GET") {
     sendJson(res, 200, listModelRows(db).map((row) => {
       const { efforts, effortDefault } = levelsFor(db, row);
-      return { ...row, efforts: efforts ?? null, effort_default: effortDefault ?? null, effort: chosenLevel(db, row) ?? null };
+      // Stored as 1 or 0. Listed as a yes or no, and null while the provider has not said.
+      return { ...row, sees: row.sees === null ? null : row.sees === 1, efforts: efforts ?? null, effort_default: effortDefault ?? null, effort: chosenLevel(db, row) ?? null };
     }));
     return;
   }
@@ -406,7 +412,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
   const routeToken = lookupRouteToken(db, token);
   if (!routeToken) throw new ApiError(ErrorCodes.UNAUTHORIZED, "valid route token required", 401);
 
-  const body = await readBody(req);
+  const body = await readBody(req, CHAT_LIMIT);
   const model = typeof body.model === "string" ? body.model : "";
   if (!model) throw new ApiError(ErrorCodes.BAD_REQUEST, "'model' is required");
   const route = resolveRoute(db, model);
@@ -419,13 +425,22 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     });
   }
 
+  // Pictures are checked before any price, reservation or upstream call.
+  const pictures = checkPictures(body.messages);
+  if (pictures.count > 0 && route.sees === 0) {
+    throw new ApiError(ErrorCodes.BAD_REQUEST, `${model} cannot see pictures.`, 400, { model, why: "no_pictures" });
+  }
+
   // The estimate and the upstream request must use the same output cap, or the budget check can be bypassed.
   const level = gap ? undefined : chosenLevel(db, route);
   const maxTokens = gap ? Math.min(clampMaxTokens(body.max_tokens), 1024) : outputRoom(level, clampMaxTokens(body.max_tokens), route.context_tokens);
   const fill = gap ? parseFill(body) : undefined;
   if (fill && !fillStyle(route.kind, route.base_url)) throw new ApiError(ErrorCodes.BAD_REQUEST, "this model cannot fill gaps", 422);
   // Tool descriptions are sent, and billed, with every request. Counted in bytes: one sign of Chinese is a token by itself.
-  const promptChars = fill ? Buffer.byteLength(fill.prompt + fill.suffix) : Buffer.byteLength(JSON.stringify(body.messages ?? [])) + Buffer.byteLength(JSON.stringify(body.tools ?? []));
+  // A picture's base64 is left out, and a fixed allowance counted instead: its size in text says nothing about its cost.
+  const promptChars = fill
+    ? Buffer.byteLength(fill.prompt + fill.suffix)
+    : Buffer.byteLength(JSON.stringify(body.messages ?? [])) - pictures.chars + pictures.count * PICTURE_CHARS + Buffer.byteLength(JSON.stringify(body.tools ?? []));
   // Asked again here, not only when the switch was set: the address decides, whatever the row says.
   const plan = Boolean(route.plan) && planAllowed(route.kind, route.base_url);
   const estimatedCostUsd = plan ? 0 : estimateCost(

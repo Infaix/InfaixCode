@@ -136,6 +136,8 @@ impl Shell {
                 self.learn.offer = Some(about.to_string());
                 self.toast(format!("The skill was not written: {err}"), Tone::Danger);
             }
+            // Saved skills are read after the engine has answered, or the new one is missing from the list.
+            ("learn-done", Ok(_)) => self.send_cmd(Cmd::Skills { root: self.project_root.clone() }),
             ("learn-done", Err(err)) => self.toast(err, Tone::Danger),
             _ => {}
         }
@@ -299,9 +301,9 @@ impl Shell {
                             .gap(px(8.))
                             // Saving needs the text on screen first: agents will follow it later.
                             .child(primary(t, SharedString::from(format!("draft-yes-{id}")), "Save skill", open).on_click(cx.listener(move |this, _, _, cx| {
+                                // The list is read once the engine has written the skill, in learn_answer.
                                 if this.learn.open.as_deref() == Some(yes.as_str()) {
                                     this.learn("draft", json!({ "id": yes, "keep": true }));
-                                    this.send_cmd(Cmd::Skills { root: this.project_root.clone() });
                                 }
                                 cx.notify();
                             })))

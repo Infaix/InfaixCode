@@ -26,6 +26,8 @@ export interface ModelRow {
   verified_at: string | null;
   updated_at: string | null;
   context_tokens: number | null;
+  /** 1 when the model reads pictures, 0 when it does not, null when the provider does not say. */
+  sees: number | null;
   /** Levels of thinking as JSON, the provider's default, and what the user chose. */
   efforts: string | null;
   effort_default: string | null;
@@ -89,6 +91,11 @@ export function openGateDb(file: string = gateDbPath()): DatabaseSync {
     db.exec("ALTER TABLE models ADD COLUMN context_tokens INTEGER");
     db.exec("UPDATE models SET updated_at = NULL");
   }
+  if (!modelCols.some((c) => c.name === "sees")) {
+    // Same as the size above: old rows count as stale, so the next sync says whether they see pictures.
+    db.exec("ALTER TABLE models ADD COLUMN sees INTEGER");
+    db.exec("UPDATE models SET updated_at = NULL");
+  }
   if (!modelCols.some((c) => c.name === "efforts")) {
     for (const column of ["efforts", "effort_default", "effort"]) db.exec(`ALTER TABLE models ADD COLUMN ${column} TEXT`);
     db.exec("UPDATE models SET updated_at = NULL");
@@ -115,8 +122,8 @@ function seedEcho(db: DatabaseSync): void {
     now,
   );
   db.prepare(
-    "INSERT INTO models (provider_id, model, price_in, price_out, free, classification, verified_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-  ).run("echo", "echo", 0, 0, 1, "local", now, now);
+    "INSERT INTO models (provider_id, model, price_in, price_out, free, classification, verified_at, updated_at, sees) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  ).run("echo", "echo", 0, 0, 1, "local", now, now, 1);
 }
 
 export function listProviders(db: DatabaseSync): ProviderRow[] {
@@ -179,13 +186,13 @@ export function deleteProvider(db: DatabaseSync, id: string): void {
 export function upsertModels(db: DatabaseSync, providerId: string, models: ProviderModel[]): number {
   const now = new Date().toISOString();
   const statement = db.prepare(
-    "INSERT INTO models (provider_id, model, price_in, price_out, free, classification, verified_at, updated_at, context_tokens, efforts, effort_default) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
-      "ON CONFLICT(provider_id, model) DO UPDATE SET price_in=excluded.price_in, price_out=excluded.price_out, free=excluded.free, classification=excluded.classification, verified_at=excluded.verified_at, updated_at=excluded.updated_at, context_tokens=excluded.context_tokens, efforts=excluded.efforts, effort_default=excluded.effort_default",
+    "INSERT INTO models (provider_id, model, price_in, price_out, free, classification, verified_at, updated_at, context_tokens, efforts, effort_default, sees) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+      "ON CONFLICT(provider_id, model) DO UPDATE SET price_in=excluded.price_in, price_out=excluded.price_out, free=excluded.free, classification=excluded.classification, verified_at=excluded.verified_at, updated_at=excluded.updated_at, context_tokens=excluded.context_tokens, efforts=excluded.efforts, effort_default=excluded.effort_default, sees=excluded.sees",
   );
   db.exec("BEGIN");
   try {
     for (const model of models) {
-      statement.run(providerId, model.model, model.priceIn, model.priceOut, model.free ? 1 : 0, model.classification, now, now, model.contextTokens ?? null, model.efforts ? JSON.stringify(model.efforts) : null, model.effortDefault ?? null);
+      statement.run(providerId, model.model, model.priceIn, model.priceOut, model.free ? 1 : 0, model.classification, now, now, model.contextTokens ?? null, model.efforts ? JSON.stringify(model.efforts) : null, model.effortDefault ?? null, model.sees === undefined ? null : model.sees ? 1 : 0);
     }
     db.exec("COMMIT");
   } catch (err) {

@@ -3,6 +3,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { ADDED, createEvent, ulid } from "#contracts";
 import type { RunRequest } from "#contracts";
+import { picturePath, replacePictures } from "#platform";
 import { ModelError, buildSystemPrompt, compactHistory, conversationText, runAgent, runHooks, runOutsideAgent } from "#runtime";
 import type { AgentRunOptions, ApprovalRequest, ExtraTool, HookConfig, HookEvent, ToolHookOutcome } from "#runtime";
 import { redactSecrets } from "#security";
@@ -236,7 +237,10 @@ async function start(req: RunRequest): Promise<void> {
       return;
     }
     if (req.outside) {
-      const before = conversationText(req.history);
+      // It opens files by itself, so it gets to know where the picture is.
+      const pointed = (text: string) => replacePictures(text, (name, id) => `\n\n[Picture "${name}": ${picturePath(id)}]`);
+      options.text = pointed(options.text);
+      const before = pointed(conversationText(req.history));
       const whole = before ? `This is what was said in this chat before you joined it:\n\n${before}\n\nThe user now says:\n\n${options.text}` : options.text;
       send({ type: "done", result: await runOutsideAgent({ ...req.outside, whole }, options) });
       return;

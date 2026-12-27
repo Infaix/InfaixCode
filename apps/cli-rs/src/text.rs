@@ -131,6 +131,17 @@ pub fn wrap_segments(row: &[Seg], width: usize) -> Vec<Vec<Seg>> {
 }
 
 /// For plain output: a model or an error must not steer the terminal. Files and pipes get the text as it is.
+/// Pictures of a message by name. Stored messages hold a mark with a long fingerprint instead.
+pub fn picture_names(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find("](infaix-picture:") {
+        let Some(end) = rest[at..].find(')') else { break };
+        out.push_str(&rest[..=at]);
+        rest = &rest[at + end + 1..];
+    }
+    out + rest
+}
+
 pub fn tame(text: &str, terminal: bool) -> String {
     if terminal { text.chars().filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t')).collect() } else { text.to_string() }
 }
@@ -480,6 +491,13 @@ mod tests {
 
     fn texts(rows: &[Vec<Seg>]) -> Vec<String> {
         rows.iter().map(|row| row.iter().map(|s| s.text.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn pictures_show_by_name() {
+        let mark = format!("look\n\n[Attached picture: a.png](infaix-picture:{}.png)\nand", "ab".repeat(32));
+        assert_eq!(picture_names(&mark), "look\n\n[Attached picture: a.png]\nand");
+        assert_eq!(picture_names("x](infaix-picture:never ends"), "x](infaix-picture:never ends");
     }
 
     #[test]

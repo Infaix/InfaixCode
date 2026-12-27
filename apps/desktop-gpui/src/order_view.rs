@@ -52,6 +52,10 @@ pub(crate) struct Order {
     pub in_use: bool,
     /// After a model could not answer: the note about it and the way on. AUTO asks the whole order again.
     pub stuck: Option<Stuck>,
+    /// This chat goes on by itself at this time of day.
+    pub later: Option<String>,
+    /// Always wait at a limit, without asking.
+    pub always_wait: bool,
 }
 
 impl Order {
@@ -231,17 +235,145 @@ impl Shell {
         let stuck = self.order.stuck.as_ref().filter(|stuck| stuck.line == line)?;
         let route = stuck.route.clone();
         let text = if route == AUTO { "Try again now".to_string() } else { format!("Go on with {}", self.model_name(&route)) };
-        Some(
+        let waits = self.session.is_some() && self.order.later.is_none();
+        let button = 
             ghost(t, "go-on", text)
-                .self_start()
                 .text_color(t.text)
                 .tooltip(tip(t, if route == AUTO { "Asks every model in your order again, also those that said to wait" } else { "Asks this model to continue from here. It gets the whole conversation" }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.go_on(route.clone(), cx);
                     cx.notify();
+                }));
+        let wait = waits.then(|| {
+            ghost(t, "wait-on", "Wait and go on")
+                .text_color(t.text)
+                .tooltip(tip(t, "The chat goes on by itself as soon as the model can be asked again, also after a restart. The computer must be on"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.wait_on(cx);
+                    cx.notify();
                 }))
+        });
+        Some(div().flex().flex_wrap().gap(px(8.)).child(button).children(wait).into_any_element())
+    }
+
+    /// Also for chats that wait: they start later, and must not do more than you allow by then.
+    pub(crate) fn set_mode(&mut self, mode: &str) {
+        self.prefs.mode = mode.to_string();
+        self.save_prefs();
+        self.send_cmd(Cmd::Side { method: "PUT", path: "/v1/waits/mode".into(), body: json!({ "mode": mode, "sessionId": self.session }), what: "waits-mode".into() });
+    }
+
+    /// The engine keeps the words and sends them when the model can be asked again.
+    pub(crate) fn wait_on(&mut self, cx: &mut Context<Self>) {
+        let (Some(session), Some(stuck)) = (self.session.clone(), self.order.stuck.clone()) else { return };
+        if !self.attaching.is_empty() {
+            return self.toast("A file is still being read. Try again in a moment.", Tone::Info);
+        }
+        if stuck.unsent && stuck.say.starts_with('/') && self.skill_in(&stuck.say).is_none() {
+            return self.toast("A command cannot wait. Send it again later.", Tone::Info);
+        }
+        let model = if stuck.route == AUTO { AUTO.to_string() } else { self.selected_model().unwrap_or_default() };
+        // A message that was not sent waits with everything that belongs to it.
+        let files = if stuck.unsent { std::mem::take(&mut self.attached) } else { Vec::new() };
+        let (text, skills) = if stuck.unsent { self.whole_message(stuck.say.clone(), &files, cx) } else { (stuck.say.clone(), Vec::new()) };
+        if stuck.unsent {
+            // One that waits already goes out together with this one, and then comes back as the engine has it.
+            self.waited = Some((session.clone(), attach::Sent { words: stuck.say.clone(), files, whole: text.clone() }));
+        }
+        // Next to other models it may only read, now as well as later.
+        let mode = if self.tab == Tab::Chat && !self.chats.rivals.is_empty() { "plan".to_string() } else { self.prefs.mode.clone() };
+        self.take_from_box(&stuck.say, cx);
+        self.send_cmd(Cmd::Side { method: "POST", path: format!("/v1/sessions/{session}/wait"), body: json!({ "model": model, "mode": mode, "text": text, "skills": skills }), what: format!("later {session}") });
+    }
+
+    pub(crate) fn later_answer(&mut self, session: &str, answer: Result<Value, String>, cx: &mut Context<Self>) {
+        let here = self.session.as_deref() == Some(session);
+        match answer {
+            Ok(_) if !here => {}
+            Ok(body) => {
+                // The words wait at the engine now, so the note and its buttons go.
+                if body["time"].is_string() && let Some(stuck) = self.order.stuck.take_if(|stuck| stuck.unsent) {
+                    self.lines.retain(|line| line.id != stuck.line);
+                }
+                self.take_later(&body);
+            }
+            Err(err) => {
+                if let Some((_, sent)) = self.waited.take_if(|(id, _)| id == session) {
+                    self.words_back(session, &(sent.words + &attach::packed(&sent.files)), cx);
+                }
+                self.toast(format!("The chat does not wait. {err}"), Tone::Danger);
+            }
+        }
+    }
+
+    /// "Stop waiting" was answered: what never reached the chat is yours again.
+    pub(crate) fn stopped_waiting(&mut self, session: &str, answer: Result<Value, String>, cx: &mut Context<Self>) {
+        match answer {
+            Ok(body) => {
+                if let Some(text) = body["text"].as_str() {
+                    let text = self.as_written(session, text);
+                    self.words_back(session, &text, cx);
+                }
+                if self.session.as_deref() == Some(session) {
+                    self.order.later = None;
+                }
+            }
+            Err(err) => self.toast(format!("The chat still waits. {err}"), Tone::Danger),
+        }
+    }
+
+    fn words_back(&mut self, session: &str, text: &str, cx: &mut Context<Self>) {
+        if self.session.as_deref() == Some(session) { self.back_in_box(text, cx) } else { self.give_back(session, text) }
+    }
+
+    /// A message that comes back from the engine, the way you wrote it: with "/skill" and "@" names, without what they added.
+    pub(crate) fn as_written(&mut self, session: &str, text: &str) -> String {
+        match self.waited.take_if(|(id, sent)| id == session && sent.whole.trim() == text.trim()) {
+            Some((_, sent)) => sent.words + &attach::packed(&sent.files),
+            None => text.to_string(),
+        }
+    }
+
+    pub(crate) fn take_later(&mut self, body: &Value) {
+        self.order.later = body["time"].as_str().filter(|_| body["starting"] != true).map(str::to_string);
+    }
+
+    /// Above the message box while the chat waits for a model.
+    pub(crate) fn later_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let at = self.order.later.as_ref()?;
+        let session = self.session.clone()?;
+        Some(
+            div()
+                .id("later")
+                .role(gpui::Role::Status)
+                .px(px(12.))
+                .pt(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(12.))
+                .child(div().flex_1().min_w_0().text_color(t.muted).child(format!("Waiting for a model. This chat goes on by itself at about {at}.")))
+                .child(ghost(t, "stop-waiting", "Stop waiting").text_size(px(12.)).on_click(cx.listener(move |this, _, _, cx| {
+                    this.send_cmd(Cmd::Side { method: "DELETE", path: format!("/v1/sessions/{session}/wait"), body: Value::Null, what: format!("later-stop {session}") });
+                    cx.notify();
+                })))
                 .into_any_element(),
         )
+    }
+
+    pub(crate) fn wait_setting(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.order.always_wait;
+        self.setting_row(
+            t,
+            "Wait when models are at their limit",
+            "The chat waits and goes on by itself as soon as a model can be asked again, also overnight. It keeps the same permissions and spending limits, and gives up after two days. Leave the computer on.",
+            widgets::toggle(t, "always-wait", "Wait when models are at their limit", on).on_click(cx.listener(move |this, _, _, cx| {
+                this.order.always_wait = !on;
+                this.send_cmd(Cmd::Side { method: "PUT", path: "/v1/settings".into(), body: json!({ "waitAtLimits": !on }), what: "settings".into() });
+                cx.notify();
+            })),
+        )
+        .into_any_element()
     }
 
     pub(crate) fn model_name(&self, route: &str) -> String {

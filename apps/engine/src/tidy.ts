@@ -1,7 +1,9 @@
 // Keeps the engine's own files from growing for ever. Chats stay; only what was kept to undo old changes, and the long
 // output of old steps, goes. Runs at start and once a day, and only while no agent works.
+import fs from "node:fs";
 import type { Db } from "#store";
 import { pruneCheckpoints } from "#store";
+import { dataPath, tidyPictures } from "#platform";
 import { checkpointBlobDir } from "./harness.ts";
 
 /** Undo points older than this are removed. */
@@ -24,6 +26,14 @@ export function tidy(db: Db, now = Date.now()): { undo: number; files: number; o
     )
     .run(KEPT_CHARS, before(KEEP_OUTPUT_DAYS, now), KEPT_CHARS + 600);
   const outputs = Number(cut.changes);
+  const kept = db.prepare("SELECT 1 FROM events WHERE type = 'message.user' AND instr(payload_json, ?) > 0 LIMIT 1");
+  let waiting = "";
+  try {
+    waiting = fs.readFileSync(dataPath("waits.json"), "utf8");
+  } catch {
+    // nothing waits
+  }
+  tidyPictures((id) => waiting.includes(id) || kept.get(id) !== undefined);
   if (gone.checkpoints + outputs > 0) db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   db.exec("PRAGMA optimize");
   return { undo: gone.checkpoints, files: gone.blobs, outputs };

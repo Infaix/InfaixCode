@@ -14,9 +14,13 @@ Every release needs its own part here. The update button shows these lines, so w
 - See which skills were used and in which chats, optional achievements, and an optional pet that shows what your agents do
 - Menus and lists look like light glass, and small text is easier to read
 - The Infaix skills update themselves from GitHub when the app starts. You can turn that off in Settings, Skills
+- Attach pictures, PDFs, and Word, Excel, PowerPoint and LibreOffice files, or paste a screenshot. Models that can see get the picture, others are told its name
+- Wait and go on: when a model is at its limit, the chat can wait and go on by itself, also after a restart. Turn it on for every chat in Settings, Models
+- Command line: `/memory` shows and changes what the agent remembers, `/jobs` lists and stops background commands
 - Fixed: Send stayed stuck after summarising a chat, and very long chats opened without their newest messages
 - Fixed: the agent can no longer damage files saved in an older text encoding, or replace a file it read only in part
 - Fixed: saved keys stayed as plain text on computers with many PowerShell modules
+- Fixed: a message in the Cowork room was lost when it could not be sent
 - Fixed about fifty more bugs found in a review of the whole app
 
 ## 1.0.0

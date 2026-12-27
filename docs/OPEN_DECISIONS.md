@@ -257,6 +257,15 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 
 ---
 
+### OD-44 — Chats that go on by themselves after a limit
+- **Issue:** the design for model switching left waiting overnight for later. Cedric asked on 2026-12-27 to expand the app.
+- **What was built:** when no model can be asked, a button lets the chat wait; a setting does it for every chat (off by default). It keeps the permission mode, the trust of the folder and all spending caps, stops with Stop or a new message, and gives up after 12 tries or two days. A cap of the user is never waited for.
+- **Risk:** work goes on while nobody looks. An action that needs a yes still waits for one.
+- **Options:** (a) keep as built; (b) only by button, no setting; (c) also on by default.
+- **Recommendation:** (a). **Status:** open.
+
+---
+
 ### OD-43 — Newer skills from GitHub at every start
 - **Issue:** Cedric asked on 2026-12-27 for the app to update the Infaix skills and to sync them on launch.
 - **What was built:** when an app or the command line connects, at most every half hour, the engine asks GitHub for the newest commit of `Infaix/Skills` and takes its text (`SKILL.md`, guides, licences, search words) into `~/.infaix/extensions/infaix-skills`. Scripts and quarantine stay out. A version with hidden characters, or one that is not complete, is refused and the old one stays. On by default, with a switch in Settings, Skills.

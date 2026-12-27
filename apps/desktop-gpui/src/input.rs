@@ -49,6 +49,8 @@ pub struct TextInput {
     last_layout: Option<Laid>,
     /// Rows the box may grow to. One means a single-line field.
     max_rows: usize,
+    /// The view around it takes files and pictures from the clipboard.
+    takes_files: bool,
     /// Holds an API key: shown as stars, never copied out, and only plain characters go in.
     secret: bool,
     /// How far the text is moved so the caret stays visible.
@@ -297,7 +299,12 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let item = cx.read_from_clipboard();
+        // Text wins when there is both, as from a word processor.
+        if self.takes_files && item.as_ref().is_some_and(|item| !item.entries().is_empty() && !item.entries().iter().any(|entry| matches!(entry, gpui::ClipboardEntry::String(_)))) {
+            return cx.propagate();
+        }
+        if let Some(text) = item.and_then(|item| item.text()) {
             let text = text.replace("\r\n", "\n").replace('\r', "\n");
             let text = if self.max_rows > 1 { text } else { text.replace('\n', " ") };
             self.replace_text_in_range(None, &text, window, cx);
@@ -820,6 +827,7 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             max_rows: 1,
+            takes_files: false,
             secret: false,
             scroll: Point::default(),
             is_selecting: false,
@@ -830,6 +838,10 @@ impl TextInput {
     /// A box that wraps, where Enter makes a new line, and that grows to this many rows before it scrolls.
     pub fn multiline(placeholder: &str, rows: usize, cx: &mut Context<Self>) -> Self {
         Self { max_rows: rows.max(2), ..Self::new(placeholder, cx) }
+    }
+
+    pub fn with_files(self) -> Self {
+        Self { takes_files: true, ..self }
     }
 
     pub fn secret(placeholder: &str, cx: &mut Context<Self>) -> Self {

@@ -1,6 +1,7 @@
 // One model request through the spend gate: sends it, reads the JSON or SSE reply, and reports failures as errors.
 import type { Failure, Why } from "#contracts";
 import type { AgentRunOptions } from "./types.ts";
+import { withPictures } from "#platform";
 
 export interface ChatMessage {
   role: string;
@@ -62,6 +63,24 @@ export class GateError extends Error {
     );
   }
 
+  /** The model takes no pictures. Providers say so in many ways, always before it ran. A picture that is too large, or a
+   *  model that is gone, is something else: asking again without the picture would hide it. */
+  get blind(): boolean {
+    // The gate knows it from the provider's list.
+    if ((this.why as string | undefined) === "no_pictures") return true;
+    // OpenRouter says it with a 404, which otherwise means that the model is gone.
+    if (this.why && (this.why as string) !== "gone" || ![400, 404, 415, 422].includes(this.status) && !/provider returned 4(00|04|15|22)\b/.test(this.message)) return false;
+    const eyes = "(image|vision|picture|multi-?modal)";
+    return [
+      /no_pictures|content (must|should) be a (valid )?string|unknown (variant|content type|part type)[^.]{0,20}image_url/i,
+      new RegExp(`(not|n't|no|without) (currently |yet )?(support\\w*|accept\\w*|allow\\w*|capable of|a)( for| of| any)?( \\w+){0,2} ${eyes}`, "i"),
+      new RegExp(`${eyes}\\w*( \\w+){0,2} (is|are) (not|un)\\s?(supported|enabled|available|allowed|accepted)`, "i"),
+      new RegExp(`no endpoints found that support ${eyes}`, "i"),
+      new RegExp(`(no|not have|not have any|lacks?) ${eyes} (capabilit|support|input)`, "i"),
+      /at most 0 image|image_url is only supported by/i,
+    ].some((said) => said.test(this.message));
+  }
+
   /** Refused before the model ran, so asking again with a smaller output limit cannot pay twice. */
   get refused(): boolean {
     return this.status === 402 || /provider returned 4(00|13|22)\b/.test(this.message);
@@ -118,6 +137,8 @@ export async function callGate(
   maxTokens: number,
   /** Called with each piece of the answer as it arrives. */
   onText: (text: string) => void = () => {},
+  /** False once the model has said that it cannot see. */
+  sees = true,
 ): Promise<GateTurn> {
   const response = await fetch(`${opts.gateUrl.replace(/\/$/, "")}/v1/chat/completions`, {
     method: "POST",
@@ -126,7 +147,7 @@ export async function callGate(
       authorization: `Bearer ${opts.routeToken}`,
       "x-infaix-session": opts.sessionId,
     },
-    body: JSON.stringify({ model: opts.model, messages, tools, stream: true, max_tokens: maxTokens, temperature: 0.2 }),
+    body: JSON.stringify({ model: opts.model, messages: withPictures(messages, sees), tools, stream: true, max_tokens: maxTokens, temperature: 0.2 }),
     signal: opts.signal,
   });
   if (!response.ok) throw new GateError(response.status, await response.text());

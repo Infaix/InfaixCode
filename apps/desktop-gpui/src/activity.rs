@@ -128,7 +128,8 @@ impl Shell {
             self.activity = Activity { only: self.activity.only, of: self.session.clone(), stale: true, ..Default::default() };
         }
         let Some(session) = self.session.clone() else { return };
-        if self.activity.loading || !std::mem::take(&mut self.activity.stale) || !matches!(self.engine, Engine::Ready) {
+        // Without an engine nothing can be sent, so the change stays marked until it can be.
+        if self.activity.loading || !matches!(self.engine, Engine::Ready) || !std::mem::take(&mut self.activity.stale) {
             return;
         }
         self.activity.loading = true;
@@ -147,7 +148,17 @@ impl Shell {
                 self.activity.loading = false;
                 // An answer for the session you left is fetched again for the one you are in.
                 if self.activity.of == self.session {
-                    self.activity.trace = serde_json::from_value(body).ok();
+                    // An answer that cannot be read must say so, or the list stays on "Loading" for good.
+                    match serde_json::from_value(body) {
+                        Ok(trace) => {
+                            self.activity.trace = Some(trace);
+                            self.load_errors.remove("trace");
+                        }
+                        Err(err) => {
+                            self.activity.trace = None;
+                            self.load_errors.insert("trace", format!("Could not read the activity: {err}"));
+                        }
+                    }
                 }
             }
             "checkpoints" => self.activity.checkpoints = serde_json::from_value(body).unwrap_or_default(),

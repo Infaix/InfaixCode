@@ -39,6 +39,9 @@ While an agent works, the part above the message box shows the time, the tokens,
 | `/model`, `/effort`, `/mode`, `/skills` | Lists to pick from |
 | `/use <skill> <task>` | The agent has to use this skill |
 | `/update` | A new InfaixCode, fresh models, newer extensions |
+| `/memory` | What the agent remembers for this folder, and the suggestions that wait for your answer. Choosing a note asks before it is forgotten |
+| `/memory add <text>` | Saves a note for this folder |
+| `/jobs` | The commands running in the background in this chat. Choosing a running one asks before it is stopped |
 | `infaix model`, `infaix effort`, `infaix skills` | The same without the full screen |
 | `infaix update [check]`, `infaix update models`, `infaix update skills` | Look, or install after a question. `--yes` answers it in a script |
 | `infaix -p "…" --skill NAME --stdin` | One task with a skill, and text from a pipe |
