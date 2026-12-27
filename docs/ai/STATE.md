@@ -39,12 +39,13 @@ New agent? Read `docs/ai/HANDOFF.md` first — it is the start-here guide (first
 
 ## Session log (newest first, append only)
 
-### 2026-12-27 (2) — Claude: review of the whole app, skills that update themselves (UNCOMMITTED)
+### 2026-12-27 (2) — Claude: review of the whole app, skills that update themselves (`58564a8`)
 - **Cedric asked** for a review by Haiku swarms with Sonnet commanders. Five commanders with four Haiku reviewers each read a frozen copy and reported 61 findings; each was checked in the code before it was fixed. Two were duplicates.
 - **The third release build** failed on one test, and that was a bug in the app: `Add-Type` makes PowerShell look through every installed module, so encrypting a key took over 20 s and the key stayed in plain text. It now loads the assembly directly (400 extra modules: over 40 s before, 0.3 s after).
 - **Worst ones fixed:** an installed update stopped halfway while dictation ran (`waitFor` was not imported); a text such as `"token=abcdefgh"` broke the turn (secrets were hidden in the JSON as a whole); the agent damaged files that are not UTF-8 and could replace a file it had read in part; chats over 2,000 events opened without the newest ones; Send stayed stuck after summarising or writing a skill; Stop did nothing while a turn was being prepared; OpenAI's thinking models were asked in words they refuse; editors (ACP) always got the echo model. Tests: `tests/p2-review.test.ts`, `buffer.rs`, `main.rs`.
 - **Skills:** built-in Infaix/Skills at `7b2d5a7`, now with the guides they point to and the registry's search words (`scripts/import-skills.mjs`). `skill-sync.ts` fetches newer ones when an app connects. OD-43. Tests set `INFAIX_SKILL_SYNC=0` through `tests/helpers.ts`.
 - **Second review** of the fixes by two other agents: nine more points, eight fixed. Left: after `infaix -r` the command line can miss events when its stream breaks before the first one arrives. The last changes (request numbers for rewrites, "New chat" waits while a message is sent, switching skill updates off during a sync) have had no review.
+- **After the push** (not in the 1.0.1 build): skill updates refuse every kind of hidden character, not a short list, and the switch is read again when the time comes. Open: the skills are not signed (OD-43).
 - **Not looked into:** activity tab stuck on "Loading" (`activity.rs:131`), slash menu index (`slash.rs:226`), a room message lost when sending fails (`room_view.rs:167`), a saved skill missing until restart (`learn_view.rs:303`), agent tools never shown as installed (`panels.rs:748`). A reviewer named them without checking.
 - **The daily cap** now uses your local day, the same one the app shows as "today". It used the UTC day before.
 

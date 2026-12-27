@@ -17,7 +17,10 @@ const MAX_TOTAL = 12_000_000;
 /** Fewer than this is no newer version but a damaged one. */
 const MIN_SKILLS = 20;
 /** Characters that hide text or turn it around, so what you read is not what the model reads. */
-const HIDDEN = /[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\u{e0000}-\u{e007f}]/u;
+const HIDDEN = /[\p{Cf}\p{Co}\p{Default_Ignorable_Code_Point}]/u;
+/** Pictures such as a family or a red heart are made with two of these, right after the picture. */
+const IN_EMOJI = /(?<=[\p{Extended_Pictographic}\p{Emoji_Modifier}\ufe0f])\u200d(?=\p{Extended_Pictographic})|(?<=[\p{Emoji}])\ufe0f/gu;
+export const hidesText = (text: string): boolean => HIDDEN.test(text.replace(/^\ufeff/, "").replace(IN_EMOJI, ""));
 
 export interface SkillSync {
   /** The version in use, and whether it is newer than the one that came with the app. */
@@ -59,7 +62,7 @@ export function readSkills(data: Buffer): Map<string, string> {
     if (parts[0] !== "skills" || (parts[1] !== "official" && parts[1] !== "third-party") || parts.length < 4 || parts.includes("scripts")) continue;
     if (!/(\.md|\/(LICENSE|NOTICE)[^/]*)$/.test(name) || !parts.every(fileName)) continue;
     const content = text(name, MAX_FILE);
-    if (HIDDEN.test(content)) throw wrong(`${parts.slice(1).join("/")} has hidden characters`);
+    if (hidesText(content)) throw wrong(`${parts.slice(1).join("/")} has hidden characters`);
     if ((total += content.length) > MAX_TOTAL) throw wrong("it is larger than this app accepts");
     files.set(parts.slice(1).join("/"), content);
   }
@@ -150,11 +153,12 @@ export function syncSkills(): Promise<boolean> {
 }
 
 /** For when an app connects: at most every half hour, and never in the way of anything. */
-export function syncOnLaunch(on: boolean, changed: () => void): void {
-  if (!on || process.env.INFAIX_SKILL_SYNC === "0" || running || Date.now() - last.at < EVERY_MS) return;
+export function syncOnLaunch(on: () => boolean, changed: () => void): void {
+  if (!on() || process.env.INFAIX_SKILL_SYNC === "0" || running || Date.now() - last.at < EVERY_MS) return;
   // The app asks for a lot at first. This can wait.
   const timer = setTimeout(() => {
-    syncSkills().then((isNew) => isNew && changed(), () => undefined);
+    // It may have been switched off since.
+    if (on()) syncSkills().then((isNew) => isNew && changed(), () => undefined);
   }, 4_000);
   timer.unref();
   last = { ...last, at: Date.now() };

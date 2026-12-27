@@ -853,7 +853,7 @@ export function createHandler(state: EngineState) {
         // "now" asks for what happens from here on, without the past.
         if (since !== "now") for (const event of listEvents(state.db, { since, limit: 1000 })) write(event);
         state.listeners.add(write);
-        syncOnLaunch(getSettings(state.db).syncSkills, () => state.broadcast(createEvent("skills.synced", { commit: skillSyncState().commit }, {})));
+        syncOnLaunch(() => getSettings(state.db).syncSkills, () => state.broadcast(createEvent("skills.synced", { commit: skillSyncState().commit }, {})));
         const ping = setInterval(() => {
           if (!closed) {
             try {

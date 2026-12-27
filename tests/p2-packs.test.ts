@@ -9,7 +9,7 @@ import { getSecret, isWindows, listSecretNames, sealSecrets, secretsProtected, s
 import { addPack, enablePack, listPacks, readArchive, readRepo, removePack } from "../apps/engine/src/packs.ts";
 import { expandCommand, loadCommands } from "../apps/engine/src/commands.ts";
 import { listSkills, findSkills, useSynced } from "../apps/engine/src/skills.ts";
-import { dropSynced, keepSkills, readSkills, skillSyncState, syncSkills } from "../apps/engine/src/skill-sync.ts";
+import { dropSynced, hidesText, keepSkills, readSkills, skillSyncState, syncOnLaunch, syncSkills } from "../apps/engine/src/skill-sync.ts";
 
 /** A small zip file, the way GitHub makes them: one folder with everything in it. */
 function zip(files: Record<string, string>): Buffer {
@@ -164,9 +164,27 @@ describe("newer Infaix skills", () => {
   it("a version that looks wrong is refused and changes nothing", () => {
     assert.throws(() => readSkills(zip({ "k/skills/official/a/SKILL.md": skill("a") })), /not complete/);
     assert.throws(() => readSkills(many({ "k/skills/official/s2/note.md": "do \u202eevil" })), /hidden characters/);
+    for (const text of ["a\u00adb", "a\u034fb", "x\u{e0100}", "\u3164", "a\u200db", "\ue000", "a\ufe0f"]) assert.ok(hidesText(text), JSON.stringify(text));
+    for (const text of ["\ufeff# Title", "\u2764\ufe0f \u{1f468}\u200d\u{1f469}\u200d\u{1f467} \u26a0\ufe0f 1\ufe0f\u20e3", "é ü 日本 →"]) assert.ok(!hidesText(text), text);
     assert.throws(() => readSkills(Buffer.from("nope")), /damaged/);
     assert.throws(() => keepSkills("../../x", new Map()), /no version/);
     assert.equal(skillSyncState().commit, "d".repeat(40));
+  });
+  it("are not fetched when it was switched off before the time came", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const [real, before] = [globalThis.fetch, process.env.INFAIX_SKILL_SYNC];
+    let [asked, on] = [0, true];
+    globalThis.fetch = (async () => (asked++, new Response("{}"))) as typeof fetch;
+    delete process.env.INFAIX_SKILL_SYNC;
+    try {
+      syncOnLaunch(() => on, () => {});
+      on = false;
+      t.mock.timers.tick(5_000);
+      assert.equal(asked, 0);
+    } finally {
+      globalThis.fetch = real;
+      if (before !== undefined) process.env.INFAIX_SKILL_SYNC = before;
+    }
   });
   it("come from GitHub, but not when it was switched off meanwhile", async () => {
     const real = globalThis.fetch;
