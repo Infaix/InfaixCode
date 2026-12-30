@@ -62,7 +62,7 @@ start, and people have to press "More info" and "Run anyway". With one, set `INF
    program.
 5. Look at the draft on GitHub, try the installer, and press **Publish release**. From then on installed copies see it.
 
-To make the same files on your own computer instead (NSIS 3 and the Node version in `packaging/node.json` are needed):
+To make the same files on your own computer instead (NSIS 3, Rust, the Visual Studio C++ Build Tools and the Node version in `packaging/node.json` are needed):
 
 ```powershell
 $env:INFAIX_UPDATE_KEY_FILE = "$env:USERPROFILE\InfaixCode-release\update-key.pem"; npm run package:windows

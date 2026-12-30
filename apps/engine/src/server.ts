@@ -23,8 +23,7 @@ import {
   listSessions,
   putSettings,
   deleteSession,
-  renameSession,
-} from "#store";
+  renameSession, newestEventId } from "#store";
 import type { Db } from "#store";
 import { redactSecrets } from "#security";
 import { GateError, callGate } from "#runtime";
@@ -216,12 +215,21 @@ async function gateAdmin<T>(
   pathname: string,
   init: { method?: string; body?: string } = {},
 ): Promise<T> {
-  const response = await fetch(`${state.gateUrl}/admin${pathname}`, {
-    method: init.method ?? "GET",
-    headers: { authorization: `Bearer ${state.gateAdminToken}`, "content-type": "application/json" },
-    body: init.body,
-  });
-  const text = await response.text();
+  let response: Response;
+  let text: string;
+  try {
+    response = await fetch(`${state.gateUrl}/admin${pathname}`, {
+      method: init.method ?? "GET",
+      headers: { authorization: `Bearer ${state.gateAdminToken}`, "content-type": "application/json" },
+      body: init.body,
+      // A turn waits for its route, and its chat takes no other message meanwhile. The rest may ask every provider.
+      signal: AbortSignal.timeout(pathname === "/routes" ? 30_000 : 300_000),
+    });
+    text = await response.text();
+  } catch (err) {
+    if ((err as Error).name !== "TimeoutError") throw err;
+    throw new ApiError(ErrorCodes.PROVIDER_ERROR, "The spend gate did not answer in time. Try again.", 504);
+  }
   if (!response.ok) {
     let message = text.slice(0, 400);
     let code: string = ErrorCodes.PROVIDER_ERROR;
@@ -373,15 +381,25 @@ async function tryModel(state: EngineState, model: string): Promise<{ ok: boolea
   }
 }
 
+/** What may wait for a client that does not read. */
+const MAX_UNREAD = 64_000_000;
+
 /** Routes that can make a model usable again. */
 const WAKES = /^\/v1\/(models\/sync|keys\/reload|providers(\/.*)?)$/;
+
+/** The page only runs its own files, and no other page can show it in a frame and steal a click on Allow. */
+const PAGE_HEADERS = {
+  "content-security-policy": "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
 
 function serveStatic(pathname: string, res: ServerResponse): boolean {
   const entry = STATIC_FILES[pathname];
   if (!entry) return false;
   try {
     const content = fs.readFileSync(path.join(PUBLIC_DIR, entry.file));
-    res.writeHead(200, { "content-type": entry.type, "cache-control": "no-store" });
+    res.writeHead(200, { "content-type": entry.type, "cache-control": "no-store", ...PAGE_HEADERS });
     res.end(content);
     return true;
   } catch {
@@ -921,6 +939,8 @@ export function createHandler(state: EngineState) {
         let closed = false;
         const write = (event: InfaixEvent) => {
           if (closed) return;
+          // It has stopped reading, for example in a computer that sleeps. It asks for the rest when it is back.
+          if (res.writableLength > MAX_UNREAD) return void res.destroy();
           try {
             res.write(`id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`);
           } catch {
@@ -928,7 +948,19 @@ export function createHandler(state: EngineState) {
           }
         };
         // "now" asks for what happens from here on, without the past.
-        if (since !== "now") for (const event of listEvents(state.db, { since, limit: 1000 })) write(event);
+        if (since === "now") {
+          // Where "now" is, so a connection that breaks before the first event can still go on from here.
+          const newest = newestEventId(state.db);
+          if (newest) res.write(`id: ${newest}\n\n`);
+        } else {
+          for (let from = since; ; ) {
+            const page = listEvents(state.db, { since: from, limit: 1000 });
+            page.forEach(write);
+            // Without a place to start from it is only the first part, not everything there ever was.
+            if (!since || page.length < 1000 || closed || res.destroyed) break;
+            from = page[page.length - 1].id;
+          }
+        }
         state.listeners.add(write);
         syncOnLaunch(() => getSettings(state.db).syncSkills, () => state.broadcast(createEvent("skills.synced", { commit: skillSyncState().commit }, {})));
         const ping = setInterval(() => {
@@ -1560,6 +1592,8 @@ export function createHandler(state: EngineState) {
 
       throw new ApiError(ErrorCodes.NOT_FOUND, "not found", 404);
     } catch (err) {
+      // An answer that has begun cannot turn into an error any more.
+      if (res.headersSent) return void res.destroy();
       const status = err instanceof ApiError ? err.status : 500;
       const body = errorBody(err);
       if (body.error.message) body.error.message = redactSecrets(body.error.message);

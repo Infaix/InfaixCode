@@ -528,6 +528,9 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     },
   };
   let localDone = () => undefined as void;
+  // Whether the provider has answered, and whether that is in the books.
+  let billed = false;
+  let booked = false;
   try {
     const account = { kind: route.kind, baseUrl: route.base_url, apiKey: key.value };
     // Before every attempt, so repeats count too.
@@ -543,14 +546,15 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     const result = fill
       ? await fillIn(route.kind, account, route.model, fill, maxTokens, controller.signal)
       : await chat(route.kind, account, forwardBody(body, ready?.model ?? route.model, maxTokens), controller.signal, routeToken.session_id, body.stream ? hooks : undefined, pace, level);
+    billed = true;
     const usage = (result.json.usage ?? {}) as Record<string, unknown>;
-    const inputTokens = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || Math.ceil(promptChars / 4);
-    const outputTokens = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || estimateOutputTokens(result.json);
+    const inputTokens = counted(usage.prompt_tokens ?? usage.input_tokens) || Math.ceil(promptChars / 4);
+    const outputTokens = counted(usage.completion_tokens ?? usage.output_tokens) || estimateOutputTokens(result.json);
     const costUsd = plan || route.price_in === null || route.price_out === null ? 0 : inputTokens * route.price_in + outputTokens * route.price_out;
     // Prefix-cache hits (DeepSeek reports prompt_cache_hit_tokens, OpenAI-style APIs cached_tokens). Billed at the full
     // input price above, so the budget errs high; the count is passed on so the app can show cache use.
     const details = usage.prompt_tokens_details as Record<string, unknown> | undefined;
-    const cacheReadTokens = Number(usage.prompt_cache_hit_tokens ?? details?.cached_tokens ?? 0) || 0;
+    const cacheReadTokens = counted(usage.prompt_cache_hit_tokens ?? details?.cached_tokens);
     const estimated = !result.json.usage;
     const meta = {
       provider: route.kind,
@@ -573,6 +577,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
       estimated,
       cachedTokens: cacheReadTokens,
     });
+    booked = true;
     if (eligibility.classification === "paid_approved" && eligibility.grantId) {
       incrementGrantUsage(db, eligibility.grantId, costUsd);
     }
@@ -590,7 +595,7 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
   } catch (err) {
     try {
       const answered = err instanceof ApiError && (err.details as { answered?: boolean } | undefined)?.answered === true;
-      if (replied || answered || (controller.signal.aborted && !(err instanceof ApiError))) {
+      if (!booked && (billed || replied || answered || (controller.signal.aborted && !(err instanceof ApiError)))) {
         // Answered with something unreadable, stopped, or broken off while the provider was working. It may still bill, so count the reserved amount: the budget errs high.
         recordUsage(db, {
           id: reservationId,
@@ -614,6 +619,12 @@ async function handleChat(req: IncomingMessage, res: ServerResponse, gap = false
     localDone();
     res.off("close", onClose);
   }
+}
+
+/** A number of tokens as a provider said it. A negative one would give money back to the budget. */
+function counted(value: unknown): number {
+  const count = Number(value ?? 0);
+  return Number.isFinite(count) && count > 0 ? count : 0;
 }
 
 /** For replies without a usage report. Counts reasoning and tool arguments too, which are billed like text. */

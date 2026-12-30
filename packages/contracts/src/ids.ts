@@ -17,6 +17,8 @@ function encodeTime(time: number): string {
 
 export function ulid(now: number = Date.now()): string {
   let random: number[];
+  // The clock can be set back. Ids still have to sort after the ones before them: clients ask for what came after an id.
+  now = Math.max(now, lastTime);
   if (now === lastTime && lastRandom.length > 0) {
     random = lastRandom.slice();
     for (let i = random.length - 1; i >= 0; i--) {

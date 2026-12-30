@@ -113,7 +113,11 @@ impl Shell {
     pub(crate) fn learn_event(&mut self, kind: &str, event: &Value) {
         let session = event["sessionId"].as_str();
         match kind {
-            "learn.updated" => self.load_notes(),
+            "learn.updated" => {
+                self.load_notes();
+                // The agent can have written a skill too: "/" has to show it.
+                self.reload("skills");
+            }
             "jobs.updated" if session.is_some() && session == self.session.as_deref() => self.learn.jobs = read_running(&event["payload"]),
             "skill.offer" => self.learn.offer = session.map(str::to_string),
             _ => {}

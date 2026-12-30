@@ -80,7 +80,7 @@ export function cleanEnv(): Record<string, string | undefined> {
   return env;
 }
 
-function logLine(message: string): void {
+export function logLine(message: string): void {
   try {
     ensureDir(path.dirname(logPath("worker")));
     fs.appendFileSync(logPath("worker"), `${new Date().toISOString()} ${redactSecrets(message)}\n`, "utf8");
@@ -119,7 +119,12 @@ export function startRun(
     run.finished = true;
     for (const answer of run.asked.values()) answer(false);
     const unread = [...run.unread.values()];
-    onFinish?.(unread.length ? { ...result, unread } : result);
+    // Whatever goes wrong in there, this run has ended: a chat that still counted as working could never be used again.
+    try {
+      onFinish?.(unread.length ? { ...result, unread } : result);
+    } catch (err) {
+      logLine(`[supervisor] after the turn: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+    }
     if (runs.get(request.sessionId) === run) runs.delete(request.sessionId);
     parent?.children.delete(request.sessionId);
     for (const child of run.children) abortRun(deps, child);

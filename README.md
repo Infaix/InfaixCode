@@ -1,5 +1,6 @@
 # InfaixCode
- own AI coding harness, designed from the OpenCode and DeepSeek Harness lineage plus Pi, Qwen Code and Hermes ideas. One local **engine** owns all state and agent processes. A **spend gate** is the only thing that holds provider keys or talks to model providers. **Workers** (one process per agent) run the Pi SDK. The **CLI** and the **Tauri desktop app** are equal clients of the same engine.
+
+Your own AI coding harness, designed from the OpenCode and DeepSeek Harness lineage plus Pi, Qwen Code and Hermes ideas. One local **engine** owns all state and agent processes. A **spend gate** is the only thing that holds provider keys or talks to model providers. **Workers** (one process per agent) run the Pi SDK. The **CLI** and the **Tauri desktop app** are equal clients of the same engine.
 
 **What it becomes:** your own Claude Code–style coding agent under the InfaixCode name. It covers `INFAIX.md` instructions, slash and custom commands, hooks, checkpoints/rewind, plan mode, subagents, MCP and headless JSON output. On top of that it adds a free-first multi-provider spend gate, desktop + CLI on one live session, parallel agents in worktrees, domain profiles, and long-term memory. It is built from DeepSeek Harness patterns, Hermes memory/skills ideas and the Qwen Code subagent format; the Pi SDK is a replaceable loop library. Nothing is copied from Claude Code. Feature spec: [`docs/HARNESS_FEATURES.md`](docs/HARNESS_FEATURES.md).
 
@@ -16,7 +17,7 @@ Once there is a release: download `InfaixCode-Setup-x.y.z.exe` from the [release
 | You are… | Read |
 |---|---|
 | An AI agent | [`AGENTS.md`](AGENTS.md) → [`docs/ai/HANDOFF.md`](docs/ai/HANDOFF.md) → [`docs/ai/STATE.md`](docs/ai/STATE.md) → [`docs/ai/TASKS.md`](docs/ai/TASKS.md) |
-|  a reviewer | [`docs/README.md`](docs/README.md) (document index) and [`docs/OPEN_DECISIONS.md`](docs/OPEN_DECISIONS.md) |
+| A reviewer | [`docs/README.md`](docs/README.md) (document index) and [`docs/OPEN_DECISIONS.md`](docs/OPEN_DECISIONS.md) |
 | Looking for the design | [`InfaixCode-Architecture-v2/InfaixCode-docs/`](InfaixCode-Architecture-v2/InfaixCode-docs/README.md) (moves to `docs/architecture/` once OD-02 is approved) |
 
 ## Layout today

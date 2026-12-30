@@ -355,6 +355,13 @@ fn text_edits(list: &Value) -> Vec<ServerEdit> {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // Those that npm installs run inside a cmd.exe, and ending that alone would leave the server behind.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            let _ = Command::new(format!("{windows}\\System32\\taskkill.exe")).args(["/T", "/F", "/PID", &self.child.id().to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000).status();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

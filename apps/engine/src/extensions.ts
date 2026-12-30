@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ApiError, ErrorCodes } from "#contracts";
-import { Zip, dataPath, ensureDir, keepWhole, readJsonOrSetAside, writeFileAtomic, writeJson } from "#platform";
+import { Zip, dataPath, ensureDir, keepWhole, readJsonOrSetAside, writeFileAtomic, writeJson, replaceFolder } from "#platform";
 
 const VSX = "https://open-vsx.org";
 const REGISTRY = "https://registry.modelcontextprotocol.io";
@@ -441,8 +441,7 @@ export class Extensions {
     fs.rmSync(fresh, { recursive: true, force: true });
     ensureDir(fresh);
     for (const [file, text] of write) writeFileAtomic(path.join(fresh, file), text);
-    fs.rmSync(dir, { recursive: true, force: true });
-    fs.renameSync(fresh, dir);
+    replaceFolder(fresh, dir);
     this.all = [...this.all.filter((other) => other.id !== id), row].sort((a, b) => a.title.localeCompare(b.title));
     this.save();
     return row;

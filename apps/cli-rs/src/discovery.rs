@@ -9,6 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const ENGINE_WAIT: Duration = Duration::from_secs(75);
+/// How long an engine that runs but does not answer is waited for.
+const BUSY_WAIT: Duration = Duration::from_secs(25);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[derive(Debug, Clone, Deserialize)]
@@ -51,6 +53,11 @@ pub fn read_discovery() -> Option<Discovery> {
         return None;
     }
     Some(discovery)
+}
+
+/// Whether a program takes connections there, also one that is too busy to answer.
+fn taken(port: u16) -> bool {
+    TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), HEALTH_TIMEOUT).is_ok()
 }
 
 pub fn health_ok(port: u16) -> bool {
@@ -181,7 +188,18 @@ pub fn ensure_engine() -> Result<Discovery, String> {
         if health_ok(existing.port) {
             return Ok(existing);
         }
-        let _ = fs::remove_file(discovery_path());
+        // Busy is not gone. Taking its file away would let a second engine start on the same data.
+        let patience = Instant::now() + BUSY_WAIT;
+        while taken(existing.port) && Instant::now() < patience {
+            thread::sleep(Duration::from_millis(300));
+            if health_ok(existing.port) {
+                return Ok(existing);
+            }
+        }
+        // With the port still taken, the new engine decides: it stops when the one in this file lives, and takes over when it does not.
+        if !taken(existing.port) {
+            let _ = fs::remove_file(discovery_path());
+        }
     }
     let repo_root = find_repo_root().ok_or_else(|| {
         "could not find the InfaixCode repo root (apps/engine/src/main.ts)".to_string()

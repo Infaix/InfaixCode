@@ -80,7 +80,7 @@ pub(crate) struct Activity {
     checkpoints: Vec<Checkpoint>,
     /// The session the trace belongs to.
     of: Option<String>,
-    loading: bool,
+    pub(crate) loading: bool,
     pub stale: bool,
     only: Only,
     picked: Option<String>,

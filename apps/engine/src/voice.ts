@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import { dataPath, ensureDir, platformName } from "#platform";
+import { dataPath, ensureDir, platformName, replaceFolder } from "#platform";
 import { ApiError, ErrorCodes } from "#contracts";
 
 interface Model {
@@ -178,8 +178,7 @@ async function fetchEngine(signal: AbortSignal): Promise<void> {
   const files = readTar(gunzipSync(fs.readFileSync(file), { maxOutputLength: 400_000_000 }));
   if (!LIBRARIES.some((name) => files.has(name))) throw bad("the engine package has no engine in it", 502);
   for (const [name, data] of files) fs.writeFileSync(path.join(fresh, name), data, { mode: 0o755 });
-  fs.rmSync(folder(`engine-${VERSION}`), { recursive: true, force: true });
-  fs.renameSync(fresh, folder(`engine-${VERSION}`));
+  replaceFolder(fresh, folder(`engine-${VERSION}`));
   fs.rmSync(file, { force: true });
 }
 

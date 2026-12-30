@@ -563,6 +563,9 @@ impl Shell {
         self.running.clear();
         self.starting = false;
         self.stopping = false;
+        // An answer that was on its way comes no more.
+        self.activity.loading = false;
+        self.activity.stale = true;
         self.load_errors.clear();
         self.set_status("starting engine");
     }

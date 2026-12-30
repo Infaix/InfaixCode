@@ -17,7 +17,46 @@ export function writeFileAtomic(file: string, data: string, opts: WriteOptions =
   } catch {
     // Windows may refuse POSIX modes; the file still exists and is not world-readable by default.
   }
-  fs.renameSync(tmp, file);
+  try {
+    renameOver(tmp, file);
+  } catch (err) {
+    // It holds everything that was to be saved, also keys, so it must not stay behind.
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+/** Windows refuses a rename while a virus scanner, the search index or an editor looks at the file. That is over in a moment. */
+export function renameOver(from: string, to: string, rename: (from: string, to: string) => void = fs.renameSync): void {
+  for (let wait = 5; ; wait *= 2) {
+    try {
+      return rename(from, to);
+    } catch (err) {
+      if (!["EPERM", "EACCES", "EBUSY"].includes((err as NodeJS.ErrnoException).code ?? "") || wait > 400) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+    }
+  }
+}
+
+/** Puts a finished folder in the place of another one. When that fails, the old one is back. */
+export function replaceFolder(fresh: string, dir: string, rename: (from: string, to: string) => void = renameOver): void {
+  const old = `${dir}.old`;
+  // The computer went off between the two steps last time: that copy is the only one.
+  if (!fs.existsSync(dir) && fs.existsSync(old)) rename(old, dir);
+  fs.rmSync(old, { recursive: true, force: true });
+  const had = fs.existsSync(dir);
+  if (had) rename(dir, old);
+  try {
+    rename(fresh, dir);
+  } catch (err) {
+    if (had) renameOver(old, dir);
+    throw err;
+  }
+  try {
+    fs.rmSync(old, { recursive: true, force: true });
+  } catch {
+    // still being looked at: it goes next time
+  }
 }
 
 export function readJson<T>(file: string): T | undefined {

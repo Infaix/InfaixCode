@@ -12,7 +12,10 @@ const DEFAULT_POLICY: BudgetPolicy = { allowPaid: false, maxUsdPerSession: 0, ma
 
 // shortcut: JSON policy instead of YAML; the gate is the only writer of spend state either way.
 export function loadPolicy(): BudgetPolicy {
-  return { ...DEFAULT_POLICY, ...(readJson<Partial<BudgetPolicy>>(policyPath()) ?? {}) };
+  const said = readJson<Partial<Record<keyof BudgetPolicy, unknown>>>(policyPath()) ?? {};
+  // People edit this file. A limit such as "50 USD" is no number, and nothing is ever more than that: it counts as 0.
+  const limit = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
+  return { ...DEFAULT_POLICY, allowPaid: said.allowPaid === true, maxUsdPerSession: limit(said.maxUsdPerSession), maxUsdPerDay: limit(said.maxUsdPerDay) };
 }
 
 function sum(db: DatabaseSync, sql: string, ...params: Array<string | number>): number {

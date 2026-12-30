@@ -451,6 +451,15 @@ Function .onInit
   Pop $0
   ${If} $0 != 0
     ; Not through Fail: the other setup is still using its folder.
+    ${If} $Update == 1
+      ; The app has closed for this and has to be able to say why nothing happened.
+      ClearErrors
+      FileOpen $1 "$EXEDIR\failed.txt" w
+      ${IfNot} ${Errors}
+        FileWrite $1 "Another InfaixCode setup was open."
+        FileClose $1
+      ${EndIf}
+    ${EndIf}
     MessageBox MB_OK|MB_ICONEXCLAMATION "The InfaixCode setup is already open." /SD IDOK
     SetErrorLevel 2
     Quit
@@ -558,6 +567,9 @@ Section "Uninstall"
   ${If} $0 == "1"
     nsExec::Exec '"${POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\app.old\packaging\windows\path.ps1" remove "$INSTDIR\app"'
     Pop $1
+    ${If} $1 != 0
+      !insertmacro UNLOG "the PATH still names $INSTDIR\app (code $1)"
+    ${EndIf}
     SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=3000
   ${EndIf}
   Push "$SMPROGRAMS\${APP_ID}.lnk"
