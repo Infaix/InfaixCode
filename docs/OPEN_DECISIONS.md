@@ -304,4 +304,4 @@ Status values: `open` · `recommended` (audit has a recommendation, awaiting Ced
 ### OD-39 — The repository has no licence
 - **Issue:** the repository is public and v1.0.0 can be installed by anybody, but there is no `LICENSE` file, so nobody is told what they may do with InfaixCode. The Rust packages, Node, the fonts, ECC and the skills inside the installer all allow shipping it; their texts are in `licenses\` of the program folder.
 - **Options:** (a) an open licence such as MIT or Apache-2.0; (b) a licence that lets people use it but not sell or change it; (c) no licence, and keep releases to people Cedric knows.
-- **Recommendation:** decide before the first public release. The installer shows the file as soon as it is there. **Status:** open.
+- **Recommendation:** decide before the first public release. The installer shows the file as soon as it is there. **Status:** decided by Cedric on 2026-12-30: (a), MIT, from version 1.0.1.

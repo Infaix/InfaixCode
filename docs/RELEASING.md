@@ -25,8 +25,10 @@ These three are yours to do. Nothing here does them for you.
    the secret `INFAIX_UPDATE_KEY` there, with the whole text of `update-key.pem`. Lost line breaks do not matter. If a part is missing, the
    build page says how many characters arrived; a whole key has 64 between its first and last line.
 
-3. **Choose a licence** and put it in a file named `LICENSE`. The installer shows it when it is there. Without one,
-   nobody is allowed to do anything with InfaixCode beyond what GitHub's terms say.
+3. **Choose a licence** and put it in a file named `LICENSE`. The installer shows it when it is there.
+
+   Done on 2026-12-30: MIT. The installer of 1.0.1 was made before that, so the first one that shows it is the next version.
+   The website shows the same text at `code.infaix.com/eula`; change both together.
 
 Optional: a Windows code signing certificate. Without one, SmartScreen says "Windows protected your PC" at the first
 start, and people have to press "More info" and "Run anyway". With one, set `INFAIX_SIGN_COMMAND` (below).

@@ -2,6 +2,7 @@
   "name": "infaixcode",
   "version": "1.0.1",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "InfaixCode - local AI coding harness (engine + spend gate + worker + CLI + web app)",
   "engines": {

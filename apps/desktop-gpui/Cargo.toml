@@ -3,6 +3,7 @@ name = "infaix-desktop-gpui"
 version = "1.0.1"
 description = "InfaixCode native desktop: Chat, Dev, Cowork"
 authors = ["Infaix"]
+license = "MIT"
 edition = "2024"
 publish = false
 

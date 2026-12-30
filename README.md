@@ -42,3 +42,7 @@ InfaixCode-Architecture-v2/InfaixCode-docs/   eight architecture documents (auth
 ```
 
 Planned monorepo layout (pnpm workspace, P1-01): `docs/REPO_AUDIT.md` §8.2 — not adopted yet (OD-18).
+
+## Licence
+
+InfaixCode is open source under the [MIT License](LICENSE), from version 1.0.1. Parts made by others keep their own licences; an installed copy has their texts in its `licenses` folder. The names INFAIX and InfaixCode and their logos are not part of the licence.
