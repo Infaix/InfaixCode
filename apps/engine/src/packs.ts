@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ApiError, ErrorCodes } from "#contracts";
-import { Zip, dataPath, ensureDir, keepWhole, readJsonOrSetAside, writeFileAtomic, writeJson } from "#platform";
+import { Zip, dataPath, ensureDir, keepWhole, readJsonOrSetAside, writeFileAtomic, writeJson, replaceFolder } from "#platform";
 import { download } from "./extensions.ts";
 import { parseFrontmatter } from "./skills.ts";
 
@@ -268,8 +268,7 @@ export function addPack(found: Found): Pack {
     writeFileAtomic(to, text.toString("utf8"));
   }
   // The new one is complete before the old one goes.
-  fs.rmSync(dir, { recursive: true, force: true });
-  fs.renameSync(fresh, dir);
+  replaceFolder(fresh, dir);
   const before = listPacks().find((pack) => pack.id.toLowerCase() === info.id.toLowerCase());
   const pack: Pack = { ...info, enabled: before?.enabled ?? true, installedAt: new Date().toISOString() };
   keepList([...listPacks().filter((other) => other !== before), pack].sort((a, b) => a.title.localeCompare(b.title)));

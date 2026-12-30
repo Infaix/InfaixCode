@@ -6,7 +6,7 @@ import type { ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { appendEvent, expireApprovals, getSettings, openDb } from "#store";
 import type { InfaixEvent } from "#contracts";
-import { redactDeep } from "#security";
+import { redactDeep, redactSecrets } from "#security";
 import {
   dataPath,
   ensureDir,
@@ -27,7 +27,7 @@ import { acquireLock, releaseLock, removeDiscovery, writeDiscovery } from "./dis
 import { sweepOutputs } from "./outputs.ts";
 import { createHandler, checkerFor, jobsFor, mcpFor, missionsFor, teamFor, waitsFor, type EngineState } from "./server.ts";
 import { stopChecks } from "./missions.ts";
-import { anyRun, shutdownRuns } from "./supervisor.ts";
+import { anyRun, logLine, shutdownRuns } from "./supervisor.ts";
 
 async function gateAlive(url: string): Promise<boolean> {
   try {
@@ -106,6 +106,7 @@ async function main(): Promise<void> {
         await fetch(`${gate.url}/admin/routes/${encodeURIComponent(token)}`, {
           method: "DELETE",
           headers: { authorization: `Bearer ${adminToken}` },
+          signal: AbortSignal.timeout(10_000),
         });
       } catch {
         // gate gone
@@ -131,7 +132,7 @@ async function main(): Promise<void> {
   teamFor(state).start();
 
   let shuttingDown = false;
-  const shutdown = () => {
+  const shutdown = (code = 0) => {
     if (shuttingDown) return;
     shuttingDown = true;
     teamFor(state).close();
@@ -150,11 +151,23 @@ async function main(): Promise<void> {
     } catch {
       // already closed
     }
-    process.exit(0);
+    process.exit(code);
   };
-  state.shutdown = shutdown;
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  state.shutdown = () => shutdown();
+  process.on("SIGINT", () => shutdown());
+  process.on("SIGTERM", () => shutdown());
+  const why = (err: unknown) => redactSecrets(err instanceof Error ? (err.stack ?? err.message) : String(err));
+  // One request or file that failed is no reason to stop every chat.
+  process.on("unhandledRejection", (err) => logLine(`[engine] not handled: ${why(err)}`));
+  // After this nobody knows what still works. It ends like a normal stop, so no agent, server or command stays behind.
+  process.on("uncaughtException", (err) => {
+    logLine(`[engine] stopped by an error: ${why(err)}`);
+    try {
+      shutdown(1);
+    } finally {
+      process.exit(1);
+    }
+  });
 }
 
 main().catch((err) => {

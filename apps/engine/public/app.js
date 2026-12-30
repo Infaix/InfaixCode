@@ -2453,8 +2453,12 @@ function sameTranscript(a, b) {
   return a.events.length === b.events.length && last(a.events) === last(b.events);
 }
 
+let opening = 0;
+
 async function openSession(id) {
   cancelPrefetch();
+  // A slow answer for the chat you left must not take the place of the one you are in: the next message would go there.
+  const mine = ++opening;
   const cached = state.transcripts.get(id);
   if (cached) {
     state.current = cached.session;
@@ -2466,6 +2470,7 @@ async function openSession(id) {
   let data = cached;
   try {
     data = await req(`/v1/sessions/${id}/transcript`);
+    if (mine !== opening) return;
     setStaleNote(messages, "");
     if (!cached || !sameTranscript(cached, data)) {
       state.transcripts.set(id, data);
@@ -2475,6 +2480,7 @@ async function openSession(id) {
       state.transcripts.set(id, data);
     }
   } catch (err) {
+    if (mine !== opening) return;
     if (!cached) {
       setRefreshing("transcript", false);
       throw err;
@@ -2485,6 +2491,7 @@ async function openSession(id) {
   state.current = data.session;
   $("#sessionTitle").textContent = data.session.title || "Session";
   await refreshSessions();
+  if (mine !== opening) return;
   void refreshChanges().catch(() => undefined);
   syncRunControls();
 
@@ -2494,10 +2501,12 @@ async function openSession(id) {
   if (state.projectId) {
     try {
       const projects = await req("/v1/projects");
+      if (mine !== opening) return;
       setProjectRoot((projects.find((p) => p.id === state.projectId) || {}).rootPath || "");
       state.filePath = "";
       void refreshFiles();
       const trust = await req(`/v1/projects/${state.projectId}/trust`);
+      if (mine !== opening) return;
       $("#trustToggle").checked = Boolean(trust.trusted);
       $("#trustLabel").classList.remove("hidden");
     } catch {
@@ -2519,10 +2528,13 @@ async function openSession(id) {
 
   // Load todos
   try {
-    state.todos = await req(`/v1/sessions/${id}/todos`);
+    const todos = await req(`/v1/sessions/${id}/todos`);
+    if (mine !== opening) return;
+    state.todos = todos;
     renderTodos();
     $("#todoPanel").classList.toggle("hidden", !state.todos.length);
   } catch {
+    if (mine !== opening) return;
     state.todos = [];
     $("#todoPanel").classList.add("hidden");
   }
@@ -2924,7 +2936,12 @@ async function followEvents(signal) {
         rest = blocks.pop();
         for (const block of blocks) {
           const data = block.split("\n").find((line) => line.startsWith("data: "));
-          if (!data) continue;
+          if (!data) {
+            // Only a place in the stream: where to go on from after a break.
+            const place = block.split("\n").find((line) => line.startsWith("id: "));
+            if (place) last = place.slice(4);
+            continue;
+          }
           try {
             const event = JSON.parse(data.slice(6));
             // Only stored events can be found again after a break.

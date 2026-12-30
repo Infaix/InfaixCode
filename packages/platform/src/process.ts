@@ -95,6 +95,8 @@ export function findCommand(name: string, envPath = process.env.PATH ?? process.
 export function killTree(child: ChildProcess | undefined): void {
   if (!child || child.pid === undefined || child.killed) return;
   if (isWindows()) {
+    // One that has ended has no tree any more, and Windows may have given its number to another program.
+    if (child.exitCode !== null || child.signalCode !== null) return;
     try {
       spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).on("error", () => child.kill());
     } catch {

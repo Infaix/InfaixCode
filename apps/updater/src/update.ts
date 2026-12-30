@@ -317,8 +317,14 @@ export async function stopEngine(report: Report, force = false): Promise<"stoppe
   const engine = recorded("engine.json");
   const gate = recorded("gate.json");
   // Both are asked before either is stopped, so a refusal leaves everything running.
-  const [engineUp, gateUp] = await Promise.all([answers(engine.port, "infaix-engine"), answers(gate.port, "infaix-gate")]);
-  if (engineUp) {
+  // Something that takes the connection and never answers hangs. Only force ends that; the port shows that it still runs.
+  const up = (at: { port?: number }, service: string) => answers(at.port, service).catch((err: unknown) => {
+    if (force) return "hangs" as const;
+    throw err;
+  });
+  const [engineUp, gateUp] = await Promise.all([up(engine, "infaix-engine"), up(gate, "infaix-gate")]);
+  if (engineUp === "hangs") await stopProcess(engine.pid);
+  else if (engineUp) {
     let status = 0;
     try {
       const reply = await fetch(`http://127.0.0.1:${engine.port}/v1/shutdown`, { method: "POST", headers: { authorization: `Bearer ${engine.token}` }, signal: AbortSignal.timeout(5000) });

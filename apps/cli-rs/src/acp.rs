@@ -148,9 +148,11 @@ fn prompt(
         json!({ "text": text }),
     )?;
 
-    let deadline = Instant::now() + Duration::from_secs(120);
+    // A turn may take hours. After a quiet minute the engine is asked whether it still works on this one.
+    let mut quiet = Instant::now();
+    let mut missed = 0;
     let mut cancelled = false;
-    while Instant::now() < deadline {
+    loop {
         while let Ok(line) = line_rx.try_recv() {
             let Ok(message) = serde_json::from_str::<Value>(line.trim()) else { continue };
             if message.get("method").and_then(Value::as_str) == Some("session/cancel") {
@@ -160,6 +162,7 @@ fn prompt(
         }
         match rx.recv_timeout(Duration::from_millis(80)) {
             Ok(event) => {
+                quiet = Instant::now();
                 if event.get("sessionId").and_then(Value::as_str).is_some_and(|id| id != engine_id) {
                     continue;
                 }
@@ -186,11 +189,24 @@ fn prompt(
                     return Ok(json!({ "stopReason": stop }));
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) if quiet.elapsed() < Duration::from_secs(60) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                quiet = Instant::now();
+                // Twice, because the end of a turn can be on its way while this is asked.
+                missed = if still_running(client, &engine_id) { 0 } else { missed + 1 };
+                if missed >= 2 {
+                    break;
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     Err("run did not settle".into())
+}
+
+fn still_running(client: &Client, session: &str) -> bool {
+    let Ok(rows) = client.get("/v1/sessions") else { return false };
+    rows.as_array().into_iter().flatten().any(|row| row["id"] == session && row["running"] == true)
 }
 
 fn ask_permission(

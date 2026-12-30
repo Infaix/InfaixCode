@@ -21,6 +21,14 @@ pub fn parse_sse_block(block: &str) -> Option<Value> {
     serde_json::from_str(&data).ok()
 }
 
+/// A block without data only says where the stream is, so a break before the first event loses nothing.
+fn place_in_stream(block: &str) -> Option<String> {
+    if block.lines().any(|line| line.starts_with("data:")) {
+        return None;
+    }
+    block.lines().find_map(|line| line.strip_prefix("id:")).map(|id| id.trim().to_string()).filter(|id| !id.is_empty())
+}
+
 pub fn spawn_sse(port: u16, token: String, since: Option<String>, tx: Sender<Value>) {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
@@ -29,7 +37,8 @@ pub fn spawn_sse(port: u16, token: String, since: Option<String>, tx: Sender<Val
             .http_status_as_error(false)
             .build()
             .into();
-        let mut last_id = since;
+        // Without a place to start from the engine would send the oldest events of every chat.
+        let mut last_id = since.or_else(|| Some("now".into()));
         let mut announced = false;
         loop {
             let mut url = format!("http://127.0.0.1:{port}/v1/events");
@@ -57,6 +66,9 @@ pub fn spawn_sse(port: u16, token: String, since: Option<String>, tx: Sender<Val
             for line in reader.lines() {
                 let Ok(line) = line else { break };
                 if line.is_empty() {
+                    if let Some(place) = place_in_stream(&block) {
+                        last_id = Some(place);
+                    }
                     if let Some(event) = parse_sse_block(&block) {
                         if event.get("durable").and_then(Value::as_bool).unwrap_or(false) {
                             if let Some(id) = event.get("id").and_then(Value::as_str) {
@@ -99,6 +111,13 @@ mod tests {
         let event = parse_sse_block("id: 1\ndata: {\"type\":\"agent.settled\",\"payload\":{\"ok\":true}}\n").unwrap();
         assert_eq!(event["type"], "agent.settled");
         assert_eq!(event["payload"]["ok"], true);
+    }
+
+    #[test]
+    fn remembers_a_place_without_an_event() {
+        assert_eq!(place_in_stream("id: 01ABC\n").as_deref(), Some("01ABC"));
+        assert_eq!(place_in_stream("id: 01ABC\ndata: {}\n"), None, "live events are not stored, so they are no place to go on from");
+        assert_eq!(place_in_stream(": ping\n"), None);
     }
 
     #[test]

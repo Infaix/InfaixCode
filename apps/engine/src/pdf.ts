@@ -821,7 +821,7 @@ function parseCMap(text: string): { map: Map<number, string>; lens: number[] } {
     const t = toks[i++];
     if (t === "begincodespacerange") {
       while (i < toks.length && toks[i] !== "endcodespacerange") {
-        if (isHexToken(toks[i])) lens.add(hexBytes(toks[i]));
+        if (isHexToken(toks[i]) && hexBytes(toks[i]) > 0) lens.add(hexBytes(toks[i]));
         i++;
       }
     } else if (t === "beginbfchar") {
@@ -1204,6 +1204,8 @@ function matrixOf(doc: Doc, v: Val | undefined): M | undefined {
 // Runs a form XObject with its own matrix and resources. The form may be nested at most ten deep.
 function doXObject(ctx: Ctx, name: string, res: Dict | undefined, depth: number): void {
   if (depth >= MAX_FORM_DEPTH) return;
+  // Short forms inside each other never get to the check in runContent.
+  if (outOfTime(ctx.doc)) return void (ctx.halt = true);
   const xobjects = resolveDict(ctx.doc, res?.get("XObject"));
   const rec = asRec(ctx.doc, xobjects?.get(name));
   const dict = rec ? dictOf(rec.val) : undefined;

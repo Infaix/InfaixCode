@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveWithin } from "#security";
 import type { ToolResult, ToolSpec } from "../types.ts";
-import { readForEdit } from "../edit-text.ts";
+import { readForEdit, likeBefore } from "../edit-text.ts";
 
 interface NotebookEditArgs {
   path: string;
@@ -82,7 +82,7 @@ export function run(args: Record<string, unknown>, ctx: { projectRoot: string })
     let notebook: Notebook;
 
     try {
-      notebook = JSON.parse(fileContent);
+      notebook = JSON.parse(fileContent.replace(/^\ufeff/, ""));
     } catch {
       return { ok: false, output: "invalid JSON in notebook file" };
     }
@@ -153,7 +153,7 @@ export function run(args: Record<string, unknown>, ctx: { projectRoot: string })
     const formatted = JSON.stringify(notebook, null, indentation);
     const trailing = fileContent.endsWith("\n") ? "\n" : "";
 
-    fs.writeFileSync(filePath, formatted + trailing, "utf8");
+    fs.writeFileSync(filePath, likeBefore(fileContent, formatted + trailing), "utf8");
 
     return { ok: true, output: `edited ${path.relative(ctx.projectRoot, filePath)}` };
   } catch (err) {

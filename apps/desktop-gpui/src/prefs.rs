@@ -168,6 +168,10 @@ pub const ROUNDS_MIN: u8 = 1;
 pub const ROUNDS_MAX: u8 = 50;
 
 pub fn file() -> Option<PathBuf> {
+    // The tests save settings too. They must not touch those of the person who runs them.
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("infaix-prefs-{}", std::process::id())).join("desktop.json"));
+    }
     if let Ok(dir) = std::env::var("INFAIX_HOME") {
         return Some(PathBuf::from(dir).join("desktop.json"));
     }

@@ -17,7 +17,7 @@ Written 2026-12-17 after the P1-11…P3-10 build. Read this whole file once (10 
 3. Check the toolchain and the baseline:
    ```bash
    node --version            # v24.x (repo .nvmrc = 24; last run: 24.19.0)
-   npm test                  # expect: fully green (includes real-process e2e, Rust CLI suite, keys-folder and file-browse tests)
+   npm test                  # Node 24.19.0, cli-rs built once before, nothing heavy beside it; expect: fully green (includes real-process e2e, Rust CLI suite, keys-folder and file-browse tests)
    ```
    If the baseline is not green, stop and fix or report that first — do not build on a red tree.
 4. Pick one ticket from §6, set it to `doing` in `docs/ai/TASKS.md` with the date, and work only that ticket. Use the matching prompt in `docs/ai/AGENT_PROMPTS.md` (A spike · B build · C security review · D doc maintenance · E is the starter prompt Cedric pastes to begin a session like this one).

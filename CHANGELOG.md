@@ -21,6 +21,12 @@ Every release needs its own part here. The update button shows these lines, so w
 - Fixed: the agent can no longer damage files saved in an older text encoding, or replace a file it read only in part
 - Fixed: saved keys stayed as plain text on computers with many PowerShell modules
 - Fixed: a message in the Cowork room was lost when it could not be sent
+- Much faster search: in a project with 20,000 files the app stood still for 27 seconds, now it goes on working
+- Fixed: after a break in the connection, chats could miss messages when more than a thousand things had happened
+- Fixed: very long chats could not be opened, and a busy engine could be started a second time
+- Fixed: settings, keys and extensions stay whole when a virus scanner holds a file at the wrong moment
+- Fixed: an update can end an engine that hangs, once you agree
+- Fixed: a mistake in the file with your spending limits now means no paid models, instead of no limit
 - Fixed about fifty more bugs found in a review of the whole app
 
 ## 1.0.0

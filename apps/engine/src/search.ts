@@ -139,15 +139,9 @@ function prepared(root: unknown, input: SearchInput): SearchJob {
   const wanted = pattern(typeof input.query === "string" ? input.query.slice(0, 2000) : "", { regex: input.regex === true, exact: input.exact === true, word: input.word === true });
   const only = globs(typeof input.include === "string" ? input.include : "");
   const without = globs(typeof input.exclude === "string" ? input.exclude : "");
-  const files = projectFiles(real).filter((file) => {
-    if ((only && !only(file)) || without?.(file)) return false;
-    try {
-      assertNotKeysFolder(path.join(real, file));
-      return true;
-    } catch {
-      return false;
-    }
-  });
+  // Keys are kept out where a file is read, in the worker and in openProjectFile: asking for each of thousands of files here
+  // held up every chat for half a minute.
+  const files = projectFiles(real).filter((file) => (!only || only(file)) && !without?.(file));
   return { root: real, files, ...wanted, limit: LIMIT };
 }
 

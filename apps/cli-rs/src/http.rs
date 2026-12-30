@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ureq::Agent;
 
+/// The library stops at 10 MB, and a long chat is longer than that.
+const MOST_BYTES: u64 = 512 * 1024 * 1024;
+
 pub struct Client {
     pub discovery: Discovery,
     agent: Agent,
@@ -90,6 +93,8 @@ impl Client {
         let status = response.status().as_u16();
         let text = response
             .body_mut()
+            .with_config()
+            .limit(MOST_BYTES)
             .read_to_string()
             .map_err(|err| err.to_string())?;
         Ok((status, text))

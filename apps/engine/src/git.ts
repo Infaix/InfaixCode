@@ -218,6 +218,9 @@ function environment(reading: boolean): NodeJS.ProcessEnv {
   } as NodeJS.ProcessEnv;
 }
 
+/** How long the rest of the output may take once Git itself has ended. */
+const HELD_MS = 5_000;
+
 export function start(program: string, cwd: string, args: string[], opts: { input?: string; ms: number; reading: boolean }): Promise<Ran> {
   const file = findProgram(program);
   if (!file) return Promise.reject(bad(program === "git" ? "Git is not installed on this computer. Get it from git-scm.com, then try again." : `${program} is not installed on this computer`));
@@ -243,6 +246,11 @@ export function start(program: string, cwd: string, args: string[], opts: { inpu
     child.on("error", (cause) => {
       clearTimeout(timer);
       reject(bad(`${program} did not start: ${cause.message}`));
+    });
+    // A sign-in helper that Git started can live on and hold the pipes. Without this the next Git command would wait for ever.
+    child.on("exit", () => {
+      // In two steps: when the engine itself stood still, what waits in the pipes is read between them.
+      setTimeout(() => setTimeout(() => (child.stdout.destroy(), child.stderr.destroy()), 250), HELD_MS).unref();
     });
     child.on("close", (code) => {
       clearTimeout(timer);

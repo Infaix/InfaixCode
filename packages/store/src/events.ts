@@ -74,6 +74,11 @@ export function lastEventId(db: Db, sessionId: string): string | undefined {
   return (db.prepare("SELECT max(id) AS id FROM events WHERE session_id = ?").get(sessionId) as { id: string | null } | undefined)?.id ?? undefined;
 }
 
+/** The newest event of all chats. */
+export function newestEventId(db: Db): string | undefined {
+  return (db.prepare("SELECT max(id) AS id FROM events").get() as { id: string | null } | undefined)?.id ?? undefined;
+}
+
 export function getEvent(db: Db, id: string): InfaixEvent | undefined {
   const row = db.prepare("SELECT * FROM events WHERE id = ?").get(id) as unknown as EventRow | undefined;
   return row ? rowToEvent(row) : undefined;
